@@ -973,6 +973,18 @@ void st_init_extensions(struct pipe_screen *screen,
         { PIPE_FORMAT_ATC_RGB,
           PIPE_FORMAT_ATC_RGBA_EXPLICIT,
           PIPE_FORMAT_ATC_RGBA_INTERPOLATED } },
+
+      { { o(IMG_texture_compression_pvrtc) },
+        { PIPE_FORMAT_PVRTC1_RGB_2BPP,
+          PIPE_FORMAT_PVRTC1_RGB_4BPP,
+          PIPE_FORMAT_PVRTC1_RGBA_2BPP,
+          PIPE_FORMAT_PVRTC1_RGBA_4BPP } },
+
+      { { o(EXT_pvrtc_sRGB) },
+        { PIPE_FORMAT_PVRTC1_SRGB_2BPP,
+          PIPE_FORMAT_PVRTC1_SRGB_4BPP,
+          PIPE_FORMAT_PVRTC1_SRGBA_2BPP,
+          PIPE_FORMAT_PVRTC1_SRGBA_4BPP } },
    };
 
    /* Required: sampler support */

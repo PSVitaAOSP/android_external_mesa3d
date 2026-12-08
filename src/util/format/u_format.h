@@ -91,6 +91,9 @@ enum util_format_layout {
 
    UTIL_FORMAT_LAYOUT_FXT1 = 10,
 
+   /** PowerVR texture compression */
+   UTIL_FORMAT_LAYOUT_PVRTC,
+
    /**
     * Everything else that doesn't fit in any of the above layouts.
     */
@@ -541,6 +544,7 @@ util_format_is_compressed(enum pipe_format format)
    case UTIL_FORMAT_LAYOUT_ASTC:
    case UTIL_FORMAT_LAYOUT_ATC:
    case UTIL_FORMAT_LAYOUT_FXT1:
+   case UTIL_FORMAT_LAYOUT_PVRTC:
       /* XXX add other formats in the future */
       return true;
    default:

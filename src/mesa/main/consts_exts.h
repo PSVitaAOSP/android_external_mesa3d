@@ -181,6 +181,7 @@ struct gl_extensions
    GLboolean EXT_packed_float;
    GLboolean EXT_protected_textures;
    GLboolean EXT_provoking_vertex;
+   GLboolean EXT_pvrtc_sRGB;
    GLboolean EXT_render_snorm;
    GLboolean EXT_semaphore;
    GLboolean EXT_semaphore_fd;
@@ -248,6 +249,7 @@ struct gl_extensions
    GLboolean ATI_texture_env_combine3;
    GLboolean ATI_fragment_shader;
    GLboolean GREMEDY_string_marker;
+   GLboolean IMG_texture_compression_pvrtc;
    GLboolean INTEL_blackhole_render;
    GLboolean INTEL_conservative_rasterization;
    GLboolean INTEL_performance_query;

@@ -1506,6 +1506,61 @@
   channels: [X128]
   swizzles: [X, Y, Z, W]
 
+# PowerVR texture compression, version 1 (IMG_texture_compression_pvrtc):
+# 8-byte blocks of 4x4 texels (4bpp) or 8x4 (2bpp), a level's blocks in
+# Morton order, a texel filtered from four blocks' colours.  A level holds at
+# least 2x2 blocks (the extension's image sizes), so a block here is a 2x2
+# square of them, 32 bytes: a level's bytes are the stream an application
+# passes, in order.
+- name: PVRTC1_RGB_2BPP
+  layout: pvrtc
+  colorspace: RGB
+  block: {width: 16, height: 8, depth: 1}
+  channels: [X256]
+  swizzles: [X, Y, Z, 1]
+- name: PVRTC1_RGB_4BPP
+  layout: pvrtc
+  colorspace: RGB
+  block: {width: 8, height: 8, depth: 1}
+  channels: [X256]
+  swizzles: [X, Y, Z, 1]
+- name: PVRTC1_RGBA_2BPP
+  layout: pvrtc
+  colorspace: RGB
+  block: {width: 16, height: 8, depth: 1}
+  channels: [X256]
+  swizzles: [X, Y, Z, W]
+- name: PVRTC1_RGBA_4BPP
+  layout: pvrtc
+  colorspace: RGB
+  block: {width: 8, height: 8, depth: 1}
+  channels: [X256]
+  swizzles: [X, Y, Z, W]
+- name: PVRTC1_SRGB_2BPP
+  layout: pvrtc
+  colorspace: SRGB
+  block: {width: 16, height: 8, depth: 1}
+  channels: [X256]
+  swizzles: [X, Y, Z, 1]
+- name: PVRTC1_SRGB_4BPP
+  layout: pvrtc
+  colorspace: SRGB
+  block: {width: 8, height: 8, depth: 1}
+  channels: [X256]
+  swizzles: [X, Y, Z, 1]
+- name: PVRTC1_SRGBA_2BPP
+  layout: pvrtc
+  colorspace: SRGB
+  block: {width: 16, height: 8, depth: 1}
+  channels: [X256]
+  swizzles: [X, Y, Z, W]
+- name: PVRTC1_SRGBA_4BPP
+  layout: pvrtc
+  colorspace: SRGB
+  block: {width: 8, height: 8, depth: 1}
+  channels: [X256]
+  swizzles: [X, Y, Z, W]
+
 
 # Straightforward D3D10-like formats (also used for
 # vertex buffer element description)

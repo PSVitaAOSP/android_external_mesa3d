@@ -126,7 +126,7 @@ def get_channel_bits(fmat, chan_name):
       elif fmat.layout == 'astc':
          bits = 16 if 'RGBA' in fmat.name else 8
          return bits if fmat.has_channel(chan_name) else 0
-      elif fmat.layout == 'atc':
+      elif fmat.layout in ('atc', 'pvrtc'):
          return 8 if fmat.has_channel(chan_name) else 0
       elif fmat.layout == 'other' and any(s in fmat.name for s in {'RG_RB', 'GR_BR', 'RB_RG', 'BR_GR'}):
          return 8 if fmat.has_channel(chan_name) else 0

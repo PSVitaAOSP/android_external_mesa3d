@@ -98,6 +98,9 @@ endif
 if with_imagination_vk or with_tools.contains('imagination')
   subdir('imagination')
 endif
+if with_gallium_psp2sgx or with_psp2sgx_vk
+  subdir('sony')
+endif
 if with_any_intel
   subdir('intel')
 endif
@@ -129,6 +132,10 @@ if with_gallium
 endif
 if with_gallium_or_lvp
   subdir('gallium')
+endif
+# sgxv runs on the psp2sgx gallium driver
+if with_psp2sgx_vk
+  subdir('sony/vulkan')
 endif
 # These require libgallium (shared_glapi_lib)
 if with_gallium and (with_glx != 'disabled' or with_egl)

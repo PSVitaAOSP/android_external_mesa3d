@@ -88,6 +88,7 @@ static const struct drm_driver_descriptor *driver_descriptors[] = {
    &ethosu_driver_descriptor,
    &tegra_driver_descriptor,
    &lima_driver_descriptor,
+   &psp2sgx_driver_descriptor,
    &zink_driver_descriptor,
    &kmsro_driver_descriptor,
 };
@@ -395,6 +396,9 @@ pipe_loader_get_compatible_render_capable_device_fds(int kms_only_fd, unsigned i
 #endif
 #if defined GALLIUM_VC4
       "vc4",
+#endif
+#if defined GALLIUM_PSP2SGX
+      "psp2sgx",
 #endif
 #if defined GALLIUM_ZINK
       "zink",

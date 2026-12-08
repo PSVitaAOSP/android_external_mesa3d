@@ -234,8 +234,15 @@ st_DrawTex(struct gl_context *ctx, GLfloat x, GLfloat y, GLfloat z,
             SET_ATTRIB(2, tex_attr, s1, t1, 0.0f, 1.0f);  /* upper right */
             SET_ATTRIB(3, tex_attr, s0, t1, 0.0f, 1.0f);  /* upper left */
 
-            slots[tex_attr] = st->screen->caps.tgsi_texcoord ?
-               VARYING_SLOT_TEX0 : VARYING_SLOT_VAR0;
+            /*
+             * OES_draw_texture is ES 1 only, so the fragment program is the
+             * fixed-function one, which reads VARYING_SLOT_TEX0 whatever
+             * tgsi_texcoord says.  VAR0 stood in for the TGSI-era GENERIC 0;
+             * as a NIR slot it links to nothing (psp2sgx dropped every
+             * glDrawTex draw: no boot animation in QEMU, only the clear's
+             * edges around its rectangle on the DevKit).
+             */
+            slots[tex_attr] = VARYING_SLOT_TEX0;
 
             tex_attr++;
          }

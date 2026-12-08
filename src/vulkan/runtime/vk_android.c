@@ -676,6 +676,7 @@ vk_ahb_format_to_image_format(uint32_t ahb_format)
       return VK_FORMAT_R16G16B16A16_SFLOAT;
    case AHARDWAREBUFFER_FORMAT_R10G10B10A2_UNORM:
       return VK_FORMAT_A2B10G10R10_UNORM_PACK32;
+#if ANDROID_API_LEVEL >= 28
    case AHARDWAREBUFFER_FORMAT_D16_UNORM:
       return VK_FORMAT_D16_UNORM;
    case AHARDWAREBUFFER_FORMAT_D24_UNORM:
@@ -688,6 +689,7 @@ vk_ahb_format_to_image_format(uint32_t ahb_format)
       return VK_FORMAT_D32_SFLOAT_S8_UINT;
    case AHARDWAREBUFFER_FORMAT_S8_UINT:
       return VK_FORMAT_S8_UINT;
+#endif
 #if ANDROID_API_LEVEL >= 33
    case AHARDWAREBUFFER_FORMAT_R8_UNORM:
       return VK_FORMAT_R8_UNORM;
@@ -721,6 +723,7 @@ vk_image_format_to_ahb_format(VkFormat vk_format)
       return AHARDWAREBUFFER_FORMAT_R16G16B16A16_FLOAT;
    case VK_FORMAT_A2B10G10R10_UNORM_PACK32:
       return AHARDWAREBUFFER_FORMAT_R10G10B10A2_UNORM;
+#if ANDROID_API_LEVEL >= 28
    case VK_FORMAT_D16_UNORM:
       return AHARDWAREBUFFER_FORMAT_D16_UNORM;
    case VK_FORMAT_X8_D24_UNORM_PACK32:
@@ -733,6 +736,7 @@ vk_image_format_to_ahb_format(VkFormat vk_format)
       return AHARDWAREBUFFER_FORMAT_D32_FLOAT_S8_UINT;
    case VK_FORMAT_S8_UINT:
       return AHARDWAREBUFFER_FORMAT_S8_UINT;
+#endif
 #if ANDROID_API_LEVEL >= 33
    case VK_FORMAT_R8_UNORM:
       return AHARDWAREBUFFER_FORMAT_R8_UNORM;
@@ -763,8 +767,10 @@ vk_image_usage_to_ahb_usage(const VkImageCreateFlags2KHR vk_create,
    if (vk_usage & VK_IMAGE_USAGE_STORAGE_BIT)
       ahb_usage |= AHARDWAREBUFFER_USAGE_GPU_DATA_BUFFER;
 
+#if ANDROID_API_LEVEL >= 28
    if (vk_create & VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT)
       ahb_usage |= AHARDWAREBUFFER_USAGE_GPU_CUBE_MAP;
+#endif
 
    if (vk_create & VK_IMAGE_CREATE_PROTECTED_BIT)
       ahb_usage |= AHARDWAREBUFFER_USAGE_PROTECTED_CONTENT;

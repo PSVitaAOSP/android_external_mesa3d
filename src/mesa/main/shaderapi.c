@@ -158,7 +158,17 @@ _mesa_get_shader_flags(void)
    return flags;
 }
 
+#include "util/detect_os.h"
+
 #define ANDROID_SHADER_CAPTURE 0
+
+#if DETECT_OS_ANDROID
+#include <unistd.h>
+/* psp2sgx bring-up: where every process's programs go when the directory
+ * exists (the device's init does not create it); Android's services and
+ * apps take no environment of ours */
+#define PSP2SGX_SHADER_CAPTURE_PATH "/data/local/tmp/mesa-shaders"
+#endif
 
 #if ANDROID_SHADER_CAPTURE
 #include "util/u_process.h"
@@ -178,6 +188,10 @@ _mesa_get_shader_capture_path(void)
    if (!read_env_var) {
       path = os_get_option_secure("MESA_SHADER_CAPTURE_PATH");
       read_env_var = true;
+#if DETECT_OS_ANDROID
+      if (!path && access(PSP2SGX_SHADER_CAPTURE_PATH, W_OK) == 0)
+         path = PSP2SGX_SHADER_CAPTURE_PATH;
+#endif
 
 #if ANDROID_SHADER_CAPTURE
       if (!path) {

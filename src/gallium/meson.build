@@ -125,6 +125,12 @@ if with_gallium_etnaviv
 else
   driver_etnaviv = declare_dependency()
 endif
+if with_gallium_psp2sgx
+  subdir('winsys/psp2sgx/drm')
+  subdir('drivers/psp2sgx')
+else
+  driver_psp2sgx = declare_dependency()
+endif
 if with_gallium_kmsro
   subdir('winsys/kmsro/drm')
 else

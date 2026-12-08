@@ -51,12 +51,22 @@ MESA_VK_LIB_SUFFIX_broadcom := broadcom
 MESA_VK_LIB_SUFFIX_panfrost := panfrost
 MESA_VK_LIB_SUFFIX_virtio := virtio
 MESA_VK_LIB_SUFFIX_swrast := lvp
+MESA_VK_LIB_SUFFIX_psp2sgx := psp2sgx
 
 include $(CLEAR_VARS)
 
 LOCAL_SHARED_LIBRARIES := libc libdl libdrm libm liblog libcutils libz libc++ libnativewindow libsync libhardware
-LOCAL_STATIC_LIBRARIES := libexpat libarect libelf
-LOCAL_HEADER_LIBRARIES := libnativebase_headers hwvulkan_headers
+LOCAL_STATIC_LIBRARIES := libexpat libarect
+LOCAL_HEADER_LIBRARIES := libnativebase_headers
+# libelf is for the radeon drivers only, and Android 8.1 has no vendor
+# libelf. A Vulkan driver's hardware/hwvulkan.h is in 8.1's vulkan_headers
+# (frameworks/native/vulkan/include, after Mesa's own vulkan/ headers)
+ifneq ($(filter r300 r600 radeonsi,$(BOARD_MESA3D_GALLIUM_DRIVERS)),)
+LOCAL_STATIC_LIBRARIES += libelf
+endif
+ifneq ($(strip $(BOARD_MESA3D_VULKAN_DRIVERS)),)
+LOCAL_HEADER_LIBRARIES += vulkan_headers
+endif
 MESON_GEN_PKGCONFIGS := log cutils expat hardware libdrm:$(LIBDRM_VERSION) nativewindow sync zlib:1.2.11 libelf
 LOCAL_CFLAGS += $(BOARD_MESA3D_CFLAGS)
 

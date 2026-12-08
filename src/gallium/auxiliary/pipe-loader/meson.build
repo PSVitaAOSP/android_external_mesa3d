@@ -45,6 +45,9 @@ endif
 if with_gallium_ethosu
   renderonly_drivers_c_args += '-DGALLIUM_ETHOSU'
 endif
+if with_gallium_psp2sgx
+  renderonly_drivers_c_args += '-DGALLIUM_PSP2SGX'
+endif
 if with_gallium_zink
   renderonly_drivers_c_args += '-DGALLIUM_ZINK'
 endif

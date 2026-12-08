@@ -181,6 +181,9 @@ dri_set_tex_buffer2(struct dri_context *ctx, GLint target,
 PUBLIC int
 dri_query_renderer_string(struct dri_screen *_screen, int param,
                            const char **value);
+PUBLIC void
+dri_preload_glsl_builtins(void);
+
 PUBLIC int
 dri_query_renderer_integer(struct dri_screen *_screen, int param,
                             unsigned int *value);
