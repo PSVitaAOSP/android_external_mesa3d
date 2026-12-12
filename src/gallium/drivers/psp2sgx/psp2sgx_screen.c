@@ -20,6 +20,7 @@
 #include "pipe/p_state.h"
 #include "renderonly/renderonly.h"
 #include "util/detect_os.h"
+#include "util/disk_cache.h"
 #include "util/log.h"
 #include "util/format/u_format.h"
 #include "util/hash_table.h"
@@ -44,6 +45,7 @@ static const struct debug_named_value debug_options[] = {
    { "bo", PSP2SGX_DEBUG_BO, "Log every BO created (from the cache or the kernel) and each resource" },
    { "ptla", PSP2SGX_DEBUG_PTLA, "Log every 2D copy: its surfaces, coordinates and command words" },
    { "spill", PSP2SGX_DEBUG_SPILL, "Log each program compiled again spilling quads to scratch: its scratch an instance and the compile time" },
+   { "nocache", PSP2SGX_DEBUG_NOCACHE, "Skip the disk shader cache: compile every variant" },
    DEBUG_NAMED_VALUE_END
 };
 
@@ -688,6 +690,12 @@ debug_output(unsigned debug)
 #endif
 }
 
+static struct disk_cache *
+psp2sgx_get_disk_shader_cache(struct pipe_screen *pscreen)
+{
+   return psp2sgx_screen(pscreen)->disk_cache;
+}
+
 static void
 psp2sgx_screen_destroy(struct pipe_screen *pscreen)
 {
@@ -695,6 +703,8 @@ psp2sgx_screen_destroy(struct pipe_screen *pscreen)
 
    if (screen->debug_out && screen->debug_out != stderr)
       fclose(screen->debug_out);
+
+   disk_cache_destroy(screen->disk_cache);
 
    for (unsigned s = 0; s < 2; s++) {
       for (unsigned i = 0; i < screen->code[s].num_chunks; i++)
@@ -799,12 +809,25 @@ psp2sgx_screen_create_renderonly(int fd, struct renderonly *ro)
    slab_create_parent(&screen->transfer_pool, sizeof(struct psp2sgx_transfer),
                       16);
 
+   /* the disk shader cache: on Android there is no writable cache directory,
+    * so it works through the EGL_ANDROID_blob_cache callbacks the framework
+    * installs (each app's code_cache). The driver id invalidates the cached
+    * variants when the driver or the compiler changes (BoardConfig.mk passes
+    * it as a bare token; stringify it here). */
+#ifndef PSP2SGX_BUILD_ID
+#define PSP2SGX_BUILD_ID unknown
+#endif
+#define PSGX_STR2(x) #x
+#define PSGX_STR(x) PSGX_STR2(x)
+   screen->disk_cache = disk_cache_create("psp2sgx", PSGX_STR(PSP2SGX_BUILD_ID), 0);
+
    pscreen = &screen->base;
    pscreen->destroy = psp2sgx_screen_destroy;
    pscreen->get_name = psp2sgx_get_name;
    pscreen->get_vendor = psp2sgx_get_vendor;
    pscreen->get_device_vendor = psp2sgx_get_device_vendor;
    pscreen->get_screen_fd = psp2sgx_get_screen_fd;
+   pscreen->get_disk_shader_cache = psp2sgx_get_disk_shader_cache;
    pscreen->is_format_supported = psp2sgx_is_format_supported;
    pscreen->context_create = psp2sgx_context_create;
    pscreen->nir_options[MESA_SHADER_VERTEX] = sgx_nir_options();
