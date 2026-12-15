@@ -78,6 +78,9 @@ struct psp2sgx_screen {
    /* the disk shader cache: st/mesa's linked NIR and the compiled variants
     * (psp2sgx_program.c), stored through EGL_ANDROID_blob_cache */
    struct disk_cache *disk_cache;
+
+   /* cached pre-signalled sync_file fd for idle fence exports */
+   int signalled_fd;
 };
 
 #define PSP2SGX_DEBUG_SHADERS   (1 << 0)        /* print IR and words */
