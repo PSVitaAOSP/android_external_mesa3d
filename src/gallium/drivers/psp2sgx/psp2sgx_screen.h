@@ -15,6 +15,7 @@
 #include "util/list.h"
 #include "util/simple_mtx.h"
 #include "util/slab.h"
+#include "util/u_queue.h"
 
 struct psp2sgx_bo;
 struct disk_cache;
@@ -84,6 +85,9 @@ struct psp2sgx_screen {
 
    /* cached pre-signalled sync_file fd for idle fence exports */
    int signalled_fd;
+
+   /* parallel shader compilation queue (KHR_parallel_shader_compile) */
+   struct util_queue compiler_queue;
 };
 
 #define PSP2SGX_DEBUG_SHADERS   (1 << 0)        /* print IR and words */

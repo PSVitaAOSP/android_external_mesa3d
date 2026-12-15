@@ -179,6 +179,9 @@ struct psp2sgx_job {
    bool zs_used, zs_store;
    /* a draw or clear wrote it: a program that samples it waits for the store */
    bool zs_written;
+   /* invalidate_resource(COLOR) called while draws were already queued on cbuf:
+    * keep loading for this job, then mark cbuf color_invalid for the next job */
+   bool color_invalidate_after;
 
    /* the scene's background record slot the render uses, or -1 */
    int bg_slot, bg_slot2;       /* the background records' slots (bg_slot2: the reload) */

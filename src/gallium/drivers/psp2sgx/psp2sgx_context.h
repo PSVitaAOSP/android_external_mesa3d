@@ -46,6 +46,7 @@ struct psp2sgx_program {
    uint16_t tex_units;          /* the sampler units it reads */
    uint16_t shadow_units;       /* those it reads with a comparison */
    uint32_t flat_mask;          /* fragment: its flat varyings (sgx_key vs.flat_mask) */
+   uint8_t clip_dist_mask;      /* vertex: VARYING_SLOT_CLIP_DIST0 components written */
    /* transform feedback: the buffers its outputs go to, their strides in
     * bytes (the NIR's xfb_info) */
    uint8_t xfb_buffers;

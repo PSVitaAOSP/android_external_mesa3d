@@ -245,6 +245,8 @@ vs_key(struct psp2sgx_context *ctx, struct sgx_key *key)
    }
    key->vs.flat_mask = ctx->fs ? ctx->fs->flat_mask : 0;
    key->vs.compute = ctx->vs && ctx->vs->compute;
+   key->vs.depth_clamp = ctx->rasterizer && ctx->rasterizer->base.depth_clamp;
+   key->vs.clip_halfz = ctx->rasterizer && ctx->rasterizer->base.clip_halfz;
    tex_key(ctx, ctx->vs, 0, key);
 }
 
@@ -323,6 +325,7 @@ fs_key(struct psp2sgx_context *ctx, struct sgx_key *key)
     * viewport turns y (unlike cull_mode's winding: gltest face:fbo and face:pb, DevKit omx6) */
    if (ctx->fs->reads_face)
       key->fs.face_swap = ctx->rasterizer->base.front_ccw;
+   key->fs.clip_dist_mask = ctx->vs ? ctx->vs->clip_dist_mask : 0;
    key->fs.color_fmt = fmt && fmt->srgb ? SGX_COLOR_U8888_SRGB : SGX_COLOR_U8888;
    if (fmt && fmt->pbe && fmt->word) {
       key->fs.color_fmt = SGX_COLOR_WORD;

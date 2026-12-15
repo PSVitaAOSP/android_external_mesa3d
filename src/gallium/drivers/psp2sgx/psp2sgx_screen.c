@@ -704,9 +704,48 @@ psp2sgx_get_disk_shader_cache(struct pipe_screen *pscreen)
 }
 
 static void
+psp2sgx_set_max_shader_compiler_threads(struct pipe_screen *pscreen,
+                                        unsigned max_threads)
+{
+   struct psp2sgx_screen *screen = psp2sgx_screen(pscreen);
+
+   if (max_threads == 0)
+      max_threads = 1;
+   else if (max_threads > 3)
+      max_threads = 3;
+   util_queue_adjust_num_threads(&screen->compiler_queue, max_threads, false);
+}
+
+static bool
+psp2sgx_is_parallel_shader_compilation_finished(struct pipe_screen *pscreen,
+                                                void *shader,
+                                                mesa_shader_stage shader_type)
+{
+   (void)pscreen;
+   (void)shader;
+   (void)shader_type;
+   return true;
+}
+
+static void
+psp2sgx_driver_thread_add_job(struct pipe_screen *pscreen,
+                              void *job,
+                              struct util_queue_fence *fence,
+                              pipe_driver_thread_func execute,
+                              pipe_driver_thread_func cleanup,
+                              const size_t job_size)
+{
+   struct psp2sgx_screen *screen = psp2sgx_screen(pscreen);
+
+   util_queue_add_job(&screen->compiler_queue, job, fence, execute, cleanup, job_size);
+}
+
+static void
 psp2sgx_screen_destroy(struct pipe_screen *pscreen)
 {
    struct psp2sgx_screen *screen = psp2sgx_screen(pscreen);
+
+   util_queue_destroy(&screen->compiler_queue);
 
    if (screen->debug_out && screen->debug_out != stderr)
       fclose(screen->debug_out);
@@ -832,6 +871,8 @@ psp2sgx_screen_create_renderonly(int fd, struct renderonly *ro)
 #define PSGX_STR2(x) #x
 #define PSGX_STR(x) PSGX_STR2(x)
    screen->disk_cache = disk_cache_create("psp2sgx", PSGX_STR(PSP2SGX_BUILD_ID), 0);
+   util_queue_init(&screen->compiler_queue, "sgx_sh", 32, 2,
+                   UTIL_QUEUE_INIT_RESIZE_IF_FULL, NULL);
 
    pscreen = &screen->base;
    pscreen->destroy = psp2sgx_screen_destroy;
@@ -840,6 +881,10 @@ psp2sgx_screen_create_renderonly(int fd, struct renderonly *ro)
    pscreen->get_device_vendor = psp2sgx_get_device_vendor;
    pscreen->get_screen_fd = psp2sgx_get_screen_fd;
    pscreen->get_disk_shader_cache = psp2sgx_get_disk_shader_cache;
+   pscreen->set_max_shader_compiler_threads = psp2sgx_set_max_shader_compiler_threads;
+   pscreen->is_parallel_shader_compilation_finished =
+      psp2sgx_is_parallel_shader_compilation_finished;
+   pscreen->driver_thread_add_job = psp2sgx_driver_thread_add_job;
    pscreen->is_format_supported = psp2sgx_is_format_supported;
    pscreen->context_create = psp2sgx_context_create;
    pscreen->nir_options[MESA_SHADER_VERTEX] = sgx_nir_options();

@@ -117,6 +117,11 @@ program_create(struct pipe_context *pctx, const struct pipe_shader_state *cso,
                               BITFIELD64_BIT(FRAG_RESULT_SAMPLE_MASK));
    }
    prog->writes_memory = nir->info.writes_memory;
+   if (nir->info.stage == MESA_SHADER_VERTEX &&
+       (nir->info.outputs_written & VARYING_BIT_CLIP_DIST0)) {
+      unsigned n = nir->info.clip_distance_array_size;
+      prog->clip_dist_mask = n ? (uint8_t)((1u << MIN2(n, 4u)) - 1u) : 0xf;
+   }
    if (nir->info.stage == MESA_SHADER_VERTEX)
       prog->writes_psiz = (nir->info.outputs_written & VARYING_BIT_PSIZ) != 0;
    if (nir->info.stage == MESA_SHADER_TESS_CTRL) {
