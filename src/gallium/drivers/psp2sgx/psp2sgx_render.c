@@ -1576,10 +1576,12 @@ psp2sgx_render_emit(struct psp2sgx_job *job, struct util_dynarray *ops)
    /* the samples of a pixel: the colour buffer's, which a depth buffer
     * beside it shares (a complete framebuffer's attachments agree), the
     * depth buffer's alone, or a framebuffer without attachments' own */
-   samples = MAX2(job->cbuf.texture ? job->cbuf.texture->nr_samples :
-                  job->zsbuf.texture ? job->zsbuf.texture->nr_samples : job->samples, 1);
+   samples = MAX2(job->cbuf.texture ? MAX2(job->cbuf.nr_samples, job->cbuf.texture->nr_samples) :
+                  job->zsbuf.texture ? MAX2(job->zsbuf.nr_samples, job->zsbuf.texture->nr_samples) :
+                  job->samples, 1);
    assert(samples == 1 || samples == 2 || samples == 4);
-   assert(!job->zsbuf.texture || MAX2(job->zsbuf.texture->nr_samples, 1) == samples);
+   assert(!job->zsbuf.texture ||
+          MAX2(MAX2(job->zsbuf.nr_samples, job->zsbuf.texture->nr_samples), 1) == samples);
    aa = samples == 4 ? 2 : samples - 1;
    tiling_setup(&t, job->width, job->height, samples);
    sc = get_scene(ctx, &t);
@@ -1609,7 +1611,6 @@ psp2sgx_render_emit(struct psp2sgx_job *job, struct util_dynarray *ops)
             tx1 = MIN2((crsc->dmg_x1 - 1) / 32, t.tx - 1);
             ty0 = MIN2(crsc->dmg_y0 / 32, t.ty - 1);
             ty1 = MIN2((crsc->dmg_y1 - 1) / 32, t.ty - 1);
-            crsc->has_damage = false;
          }
       }
       region = tx0 << 24 | tx1 << 16 | ty0 << 8 | ty1;  /* TARNDCLIP */
@@ -1686,8 +1687,14 @@ psp2sgx_render_emit(struct psp2sgx_job *job, struct util_dynarray *ops)
     * wiped every tile the later render drew in (a: DevKit, Android round
     * 54: the notification shade showed the wallpaper in the tiles around
     * its icons and text). */
-   load = !job->clear_color && psp2sgx_rt_format(job->cbuf.format) &&
-          psp2sgx_rt_format(job->cbuf.format)->pbe;
+   {
+      struct psp2sgx_resource *crsc = job->cbuf.texture ? psp2sgx_resource(job->cbuf.texture) : NULL;
+      load = !job->clear_color && !(crsc && crsc->color_invalid) &&
+             psp2sgx_rt_format(job->cbuf.format) &&
+             psp2sgx_rt_format(job->cbuf.format)->pbe;
+      if (crsc)
+         crsc->color_invalid = false;
+   }
    readable = psp2sgx_rt_format(job->cbuf.format) &&
               psp2sgx_rt_format(job->cbuf.format)->pbe &&
               psp2sgx_rt_texture_words(&job->cbuf, job->width, job->height, tex);

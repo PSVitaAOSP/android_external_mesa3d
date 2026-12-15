@@ -278,6 +278,8 @@ init_screen_caps(struct pipe_screen *pscreen)
    /* sample shading: the pixel program in the per-sample phase (sgx_vec.cpp SampleRate),
     * which with EXT_gpu_shader5 gives OES_sample_shading and OES_sample_variables */
    caps->sample_shading = true;
+   /* EXT_multisampled_render_to_texture: on-tile 4x MSAA resolved by EOT SCALE_AA */
+   caps->surface_sample_count = true;
    /* 3D textures as slices the program reads two at a time (sgx_nir.c
     * lower_tex3d), each slice a 2D image: the 2D limit (ES 3.1's image
     * atomics take 3D images 320 wide) */
@@ -322,7 +324,8 @@ init_screen_caps(struct pipe_screen *pscreen)
    caps->texture_transfer_modes = 0;
    caps->user_vertex_buffers = false;
    caps->texture_shadow_map = false;
-   caps->buffer_map_persistent_coherent = false;
+   /* CDRAM and shmem BOs are write-combined (CPU->GPU coherent on submit) */
+   caps->buffer_map_persistent_coherent = true;
    caps->dithering = false;
    caps->max_dual_source_render_targets = 0;
    caps->min_texel_offset = caps->max_texel_offset = 0;

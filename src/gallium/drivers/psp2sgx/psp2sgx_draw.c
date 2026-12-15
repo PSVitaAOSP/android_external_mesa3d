@@ -366,28 +366,45 @@ fs_key(struct psp2sgx_context *ctx, struct sgx_key *key)
       }
    }
    key->fs.colormask = rt->colormask & 0xf;
+   if (no_alpha && (key->fs.colormask & 0x7) == 0x7)
+      key->fs.colormask = 0xf;
    if (rt->blend_enable) {
-      key->fs.blend_enable = true;
-      key->fs.rgb_func = (uint8_t)rt->rgb_func;
-      key->fs.rgb_src = (uint8_t)fix_dst_alpha(rt->rgb_src_factor, no_alpha);
-      key->fs.rgb_dst = (uint8_t)fix_dst_alpha(rt->rgb_dst_factor, no_alpha);
-      key->fs.alpha_func = (uint8_t)rt->alpha_func;
-      key->fs.alpha_src = (uint8_t)fix_dst_alpha(rt->alpha_src_factor, no_alpha);
-      key->fs.alpha_dst = (uint8_t)fix_dst_alpha(rt->alpha_dst_factor, no_alpha);
+      const uint8_t rgb_src = (uint8_t)fix_dst_alpha(rt->rgb_src_factor, no_alpha);
+      const uint8_t rgb_dst = (uint8_t)fix_dst_alpha(rt->rgb_dst_factor, no_alpha);
+      const uint8_t alpha_src = (uint8_t)fix_dst_alpha(rt->alpha_src_factor, no_alpha);
+      const uint8_t alpha_dst = (uint8_t)fix_dst_alpha(rt->alpha_dst_factor, no_alpha);
+      const bool noop_blend =
+         rt->rgb_func == PIPE_BLEND_ADD &&
+         rgb_src == PIPE_BLENDFACTOR_ONE && rgb_dst == PIPE_BLENDFACTOR_ZERO &&
+         (no_alpha ||
+          (rt->alpha_func == PIPE_BLEND_ADD &&
+           alpha_src == PIPE_BLENDFACTOR_ONE && alpha_dst == PIPE_BLENDFACTOR_ZERO));
+      if (!noop_blend) {
+         key->fs.blend_enable = true;
+         key->fs.rgb_func = (uint8_t)rt->rgb_func;
+         key->fs.rgb_src = rgb_src;
+         key->fs.rgb_dst = rgb_dst;
+         key->fs.alpha_func = (uint8_t)rt->alpha_func;
+         key->fs.alpha_src = alpha_src;
+         key->fs.alpha_dst = alpha_dst;
+      }
    }
    /* a translucent draw into a multisampled target blends per sample
     * (sgx_vec.cpp SampleBlend); the targets that take samples are the
     * PBE's U8888 ones (psp2sgx_screen.c) */
-   if (fmt && fmt->pbe && !fmt->word && cbuf->texture->nr_samples > 1 && !key->fs.rt_samples &&
+   const unsigned cbuf_ns = cbuf->texture ? MAX2(cbuf->nr_samples, cbuf->texture->nr_samples) : 0;
+   if (fmt && fmt->pbe && !fmt->word && cbuf_ns > 1 && !key->fs.rt_samples &&
        (key->fs.blend_enable || key->fs.colormask != 0xf || ctx->fs->reads_target))
-      key->fs.samples = (uint8_t)cbuf->texture->nr_samples;
+      key->fs.samples = (uint8_t)cbuf_ns;
    /* sample shading (glMinSampleShading over one sample, or a program reading a sample's
     * index, position or `sample` inputs) into a multisampled framebuffer: the program runs
     * per sample (sgx_vec.cpp SampleRate) */
    {
-      const unsigned ns = cbuf->texture ? cbuf->texture->nr_samples :
+      const unsigned ns = cbuf->texture ? cbuf_ns :
                           ctx->framebuffer.zsbuf.texture ?
-                          ctx->framebuffer.zsbuf.texture->nr_samples : ctx->framebuffer.samples;
+                          MAX2(ctx->framebuffer.zsbuf.nr_samples,
+                               ctx->framebuffer.zsbuf.texture->nr_samples) :
+                          ctx->framebuffer.samples;
 
       const unsigned drop = ns > 1 ? ~ctx->sample_mask & ((1u << ns) - 1) : 0;
       /* a texture keeping its samples is stored at pixel rate, each covered sample, but

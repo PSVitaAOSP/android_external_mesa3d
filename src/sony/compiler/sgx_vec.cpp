@@ -3351,15 +3351,20 @@ Tx::Intrinsic(nir_intrinsic_instr *in)
                            ConstOffset(&in->src[1]);
       if (loc >= 64)
          Refuse("output location out of range");
-      if (sh->pds_tex_f16 && in->src[0].ssa == &pds_tex->def) {
-         /* FindPdsTex chose this store: the texel packed as it is */
-         if (out_map[loc] < 0 || comp != 0 || mask != 0xf || has_color)
-            Refuse("the F16 texel's store is not the whole colour");
-         color = V(in->src[0].ssa).op;
-         Ref(color);
-         color_f16 = true;
-         has_color = true;
-         return;
+      if (key->stage == SGX_STAGE_FRAGMENT && out_map[loc] == 0 &&
+          comp == 0 && mask == 0xf && !has_color &&
+          key->fs.color_fmt == SGX_COLOR_U8888 && !DirectTargets()) {
+         const Operand &raw = V(in->src[0].ssa).op;
+         usse_blend hwb = {};
+         if (raw.f16 && raw.mod == Mod::None && raw.swz == XYZW &&
+             ((!key->fs.blend_enable && (key->fs.colormask & 0xf) == 0xf) ||
+              HwBlend(key, &hwb))) {
+            color = raw;
+            Ref(color);
+            color_f16 = true;
+            has_color = true;
+            return;
+         }
       }
       Operand v = Value(in->src[0].ssa);
 
@@ -3772,6 +3777,7 @@ Tx::Tex(nir_tex_instr *tex)
 
       texel.reg = Reg::Pa(static_cast<uint8_t>(texel_pa));
       texel.swz = XYZW;
+      texel.f16 = sh->pds_tex_f16;
       Define(&tex->def, texel);
       return;
    }
@@ -4701,43 +4707,13 @@ Tx::FindPdsTex()
       }
    }
 
-   /* The texel in F16, two words, when it goes to the colour output as it
-    * is and the epilogue packs it so: an F32 texel costs the shading about
-    * 40% more than an F16 one (DevKit tbk80, gpubench's tex).  Every format
-    * the driver samples has channels of 8 bits or fewer, which an F16 read
-    * returns exactly (the SGX hardware notes). */
-   usse_blend hwb = {};
-   nir_instr *user = nullptr;
-   unsigned uses = 0;
-
-   if (!HwBlend(key, &hwb) && (key->fs.blend_enable || (key->fs.colormask & 0xf) != 0xf))
-      return;
-   if (key->fs.color_fmt != SGX_COLOR_U8888 || DirectTargets() ||
-       key->tex.tex_kind[pds_tex->texture_index] != SGX_TEX_NARROW)
-      return;
-   if (!pds_same.empty())
-      return;
-   nir_foreach_use_including_if(src, &pds_tex->def) {
-      uses++;
-      if (!nir_src_is_if(src))
-         user = nir_src_use_instr(src);
-   }
-   if (uses != 1 || !user || user->type != nir_instr_type_intrinsic)
-      return;
-   nir_intrinsic_instr *st = nir_instr_as_intrinsic(user);
-   if (st->intrinsic != nir_intrinsic_store_output || st->src[0].ssa != &pds_tex->def ||
-       nir_intrinsic_component(st) != 0 || st->num_components != 4 ||
-       (nir_intrinsic_write_mask(st) & 0xf) != 0xf)
-      return;
-   const unsigned out = static_cast<unsigned>(nir_intrinsic_base(st)) + ConstOffset(&st->src[1]);
-   nir_foreach_shader_out_variable(var, s) {
-      /* gl_FragColor beside targets the program stores: those take the texel too */
-      if (var->data.driver_location == out &&
-          ((var->data.location == FRAG_RESULT_COLOR && key->fs.rt[1] == SGX_RT_PBE &&
-            key->fs.rt[2] == SGX_RT_PBE && key->fs.rt[3] == SGX_RT_PBE) ||
-           var->data.location == FRAG_RESULT_DATA0))
-         sh->pds_tex_f16 = true;
-   }
+   /* The texel in F16, two words: an F32 texel costs the shading about
+    * 40% more than an F16 one (DevKit tbk80, gpubench's tex).  Every
+    * SGX_TEX_NARROW format has channels of 8 bits or fewer (or F16),
+    * which an F16 read returns cleanly; F16 ALU consumes it directly
+    * while F32 consumers unpack via memoized ToF32(). */
+   if (key->tex.tex_kind[pds_tex->texture_index] == SGX_TEX_NARROW)
+      sh->pds_tex_f16 = true;
 }
 
 /* The reads of every value */
@@ -6188,6 +6164,12 @@ Tx::FragmentEnd()
    /* the program's own targets keep a discarded sample's texel by storing it back */
    const bool keep_direct = keep && k->fs.rt[0] != SGX_RT_PBE;
 
+   if (keep && color_f16) {
+      Operand f32 = ToF32(color, 4);
+      Unref(color);
+      color = f32;
+      color_f16 = false;
+   }
    if (keep) {
       if (keep_direct ? color_f16 :
           DirectTargets() || k->fs.color_fmt == SGX_COLOR_WORD || color_f16)
