@@ -12,11 +12,15 @@
 
 #include "compiler/nir/nir.h"
 #include "compiler/nir/nir_builder.h"
+#include "compiler/nir/nir_serialize.h"
 #include "compiler/spirv/nir_spirv.h"
+#include "util/blob.h"
 #include "util/log.h"
+#include "util/mesa-blake3.h"
 #include "util/set.h"
 #include "vk_nir_convert_ycbcr.h"
 #include "vk_pipeline.h"
+#include "vk_pipeline_cache.h"
 #include "vk_sampler.h"
 
 #include "sgxv_private.h"
@@ -669,12 +673,139 @@ split_io_structs(nir_shader *nir)
    return progress;
 }
 
+struct sgxv_cached_shader {
+   struct vk_pipeline_cache_object base;
+   blake3_hash key;
+   struct sgxv_tex_units units;
+   uint32_t nir_size;
+   uint8_t nir_data[];
+};
+
+static bool
+sgxv_cached_shader_serialize(struct vk_pipeline_cache_object *object, struct blob *blob)
+{
+   struct sgxv_cached_shader *s = container_of(object, struct sgxv_cached_shader, base);
+
+   blob_write_bytes(blob, &s->units, sizeof(s->units));
+   blob_write_uint32(blob, s->nir_size);
+   blob_write_bytes(blob, s->nir_data, s->nir_size);
+   return !blob->out_of_memory;
+}
+
+static void
+sgxv_cached_shader_destroy(struct vk_device *device, struct vk_pipeline_cache_object *object)
+{
+   struct sgxv_cached_shader *s = container_of(object, struct sgxv_cached_shader, base);
+
+   vk_pipeline_cache_object_finish(&s->base);
+   vk_free(&device->alloc, s);
+}
+
+static struct vk_pipeline_cache_object *
+sgxv_cached_shader_deserialize(struct vk_pipeline_cache *cache, const void *key_data,
+                               size_t key_size, struct blob_reader *blob);
+
+static const struct vk_pipeline_cache_object_ops sgxv_cached_shader_ops = {
+   .serialize = sgxv_cached_shader_serialize,
+   .deserialize = sgxv_cached_shader_deserialize,
+   .destroy = sgxv_cached_shader_destroy,
+};
+
+static struct vk_pipeline_cache_object *
+sgxv_cached_shader_deserialize(struct vk_pipeline_cache *cache, const void *key_data,
+                               size_t key_size, struct blob_reader *blob)
+{
+   struct sgxv_tex_units units;
+   uint32_t nir_size;
+
+   if (key_size != sizeof(blake3_hash))
+      return NULL;
+   blob_copy_bytes(blob, &units, sizeof(units));
+   nir_size = blob_read_uint32(blob);
+   if (blob->overrun)
+      return NULL;
+   const void *nir_bytes = blob_read_bytes(blob, nir_size);
+   if (!nir_bytes || blob->overrun)
+      return NULL;
+
+   struct sgxv_cached_shader *s =
+      vk_alloc(&cache->base.device->alloc, sizeof(*s) + nir_size, 8,
+               VK_SYSTEM_ALLOCATION_SCOPE_CACHE);
+   if (!s)
+      return NULL;
+   memcpy(s->key, key_data, sizeof(s->key));
+   vk_pipeline_cache_object_init(cache->base.device, &s->base, &sgxv_cached_shader_ops,
+                                 s->key, sizeof(s->key));
+   s->units = units;
+   s->nir_size = nir_size;
+   memcpy(s->nir_data, nir_bytes, nir_size);
+   s->base.data_size = sizeof(units) + sizeof(nir_size) + nir_size;
+   return &s->base;
+}
+
+static void
+hash_shader_key(const VkPipelineShaderStageCreateInfo *stage,
+                const struct vk_pipeline_layout *layout,
+                const struct vk_input_attachment_location_state *ial,
+                blake3_hash out_key)
+{
+   blake3_hash stage_hash;
+   struct mesa_blake3 ctx;
+   static const uint32_t magic = 0x53475856u; /* "SGXV" v1 */
+
+   vk_pipeline_hash_shader_stage(0, stage, NULL, stage_hash);
+   _mesa_blake3_init(&ctx);
+   _mesa_blake3_update(&ctx, &magic, sizeof(magic));
+   _mesa_blake3_update(&ctx, stage_hash, sizeof(stage_hash));
+   _mesa_blake3_update(&ctx, &layout->set_count, sizeof(layout->set_count));
+   for (uint32_t set = 0; set < layout->set_count; set++) {
+      const struct sgxv_descriptor_set_layout *l = layout->set_layouts[set] ?
+         container_of(layout->set_layouts[set], struct sgxv_descriptor_set_layout, vk) : NULL;
+      uint32_t bcount = l ? l->binding_count : 0;
+      _mesa_blake3_update(&ctx, &bcount, sizeof(bcount));
+      for (uint32_t b = 0; l && b < l->binding_count; b++) {
+         const struct sgxv_descriptor_set_binding_layout *bl = &l->bindings[b];
+         _mesa_blake3_update(&ctx, &bl->type, sizeof(bl->type));
+         _mesa_blake3_update(&ctx, &bl->count, sizeof(bl->count));
+         _mesa_blake3_update(&ctx, &bl->first, sizeof(bl->first));
+         uint8_t has_imm = bl->immutable_samplers != NULL;
+         _mesa_blake3_update(&ctx, &has_imm, sizeof(has_imm));
+      }
+   }
+   if (ial)
+      _mesa_blake3_update(&ctx, ial, sizeof(*ial));
+   _mesa_blake3_final(&ctx, out_key);
+}
+
 VkResult
-sgxv_shader_to_nir(struct sgxv_device *dev, const VkPipelineShaderStageCreateInfo *stage,
+sgxv_shader_to_nir(struct sgxv_device *dev, struct vk_pipeline_cache *cache,
+                   const VkPipelineShaderStageCreateInfo *stage,
                    const struct vk_pipeline_layout *layout,
                    const struct vk_input_attachment_location_state *ial, nir_shader **out,
                    struct sgxv_tex_units *units)
 {
+   blake3_hash cache_key;
+
+   if (cache) {
+      bool cache_hit = false;
+      hash_shader_key(stage, layout, ial, cache_key);
+      struct vk_pipeline_cache_object *obj =
+         vk_pipeline_cache_lookup_object(cache, cache_key, sizeof(cache_key),
+                                         &sgxv_cached_shader_ops, &cache_hit);
+      if (obj) {
+         struct sgxv_cached_shader *s = container_of(obj, struct sgxv_cached_shader, base);
+         struct blob_reader reader;
+
+         blob_reader_init(&reader, s->nir_data, s->nir_size);
+         nir_shader *nir = nir_deserialize(NULL, sgx_nir_options(), &reader);
+         *units = s->units;
+         vk_pipeline_cache_object_unref(&dev->vk, obj);
+         if (nir) {
+            *out = nir;
+            return VK_SUCCESS;
+         }
+      }
+   }
    const struct spirv_to_nir_options spirv_options = {
       .environment = NIR_SPIRV_VULKAN,
       .ubo_addr_format = nir_address_format_32bit_index_offset,
@@ -813,6 +944,29 @@ sgxv_shader_to_nir(struct sgxv_device *dev, const VkPipelineShaderStageCreateInf
                          _mesa_shader_stage_to_string(nir->info.stage), st.error);
       ralloc_free(nir);
       return result;
+   }
+   if (cache) {
+      struct blob blob;
+      blob_init(&blob);
+      nir_serialize(&blob, nir, false);
+      if (!blob.out_of_memory) {
+         struct sgxv_cached_shader *s =
+            vk_alloc(&dev->vk.alloc, sizeof(*s) + blob.size, 8,
+                     VK_SYSTEM_ALLOCATION_SCOPE_CACHE);
+         if (s) {
+            memcpy(s->key, cache_key, sizeof(cache_key));
+            vk_pipeline_cache_object_init(&dev->vk, &s->base, &sgxv_cached_shader_ops,
+                                          s->key, sizeof(s->key));
+            s->units = *units;
+            s->nir_size = (uint32_t)blob.size;
+            memcpy(s->nir_data, blob.data, blob.size);
+            s->base.data_size = sizeof(s->units) + sizeof(s->nir_size) + s->nir_size;
+            struct vk_pipeline_cache_object *added =
+               vk_pipeline_cache_add_object(cache, &s->base);
+            vk_pipeline_cache_object_unref(&dev->vk, added);
+         }
+      }
+      blob_finish(&blob);
    }
    *out = nir;
    return VK_SUCCESS;

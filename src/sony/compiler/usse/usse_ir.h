@@ -297,9 +297,10 @@ public:
     /// Op::Sample2D with three coordinates (u[2] = 3): Encoder::SampleCube; `bias` as
     /// Sample2D's.
     void SampleCube(Reg dst, Reg coord, uint8_t sampler_sa, uint8_t drc,
-                    const Reg* bias = nullptr);
+                    const Reg* bias = nullptr, uint8_t fconv = 3);
     /// SampleCube in LOD replace (Encoder::SampleCubeLod): b[0] set, bias clear.
-    void SampleCubeLod(Reg dst, Reg coord, uint8_t sampler_sa, Reg lod, uint8_t drc);
+    void SampleCubeLod(Reg dst, Reg coord, uint8_t sampler_sa, Reg lod, uint8_t drc,
+                       uint8_t fconv = 3);
     /// Sample2D with the level from gradients (`grad`: du/dx, dv/dx, du/dy, dv/dy, a quad):
     /// needs no neighbouring instance, so it takes skip-invalid as any other instruction.
     void Sample2DGrad(Reg dst, Reg coord, uint8_t sampler_sa, Reg grad, uint8_t drc,

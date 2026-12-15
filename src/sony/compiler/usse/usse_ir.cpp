@@ -570,13 +570,15 @@ void Builder::Test(Cond cond, uint8_t pred_n, Src src1, uint8_t chan, Src src2, 
     i.ctl = static_cast<uint32_t>(alu);
 }
 
-void Builder::SampleCube(Reg dst, Reg coord, uint8_t sampler_sa, uint8_t drc, const Reg* bias) {
-    Sample2D(dst, coord, sampler_sa, bias, drc, false, 3, bias != nullptr);
+void Builder::SampleCube(Reg dst, Reg coord, uint8_t sampler_sa, uint8_t drc, const Reg* bias,
+                         uint8_t fconv) {
+    Sample2D(dst, coord, sampler_sa, bias, drc, false, fconv, bias != nullptr);
     insts.back().u[2] = 3;
 }
 
-void Builder::SampleCubeLod(Reg dst, Reg coord, uint8_t sampler_sa, Reg lod, uint8_t drc) {
-    Sample2D(dst, coord, sampler_sa, &lod, drc, false, 3);
+void Builder::SampleCubeLod(Reg dst, Reg coord, uint8_t sampler_sa, Reg lod, uint8_t drc,
+                            uint8_t fconv) {
+    Sample2D(dst, coord, sampler_sa, &lod, drc, false, fconv);
     insts.back().u[2] = 3;
 }
 
@@ -584,6 +586,7 @@ void Builder::Sample2D(Reg dst, Reg coord, uint8_t sampler_sa, const Reg* lod, u
                        uint8_t fconv, bool bias) {
     Inst& i = Push(Op::Sample2D);
     i.bias = bias;
+    i.dst.mask = (fconv == 2) ? 0x3 : 0xf;
     i.reg[0] = dst;
     i.reg[1] = coord;
     i.u[0] = sampler_sa;
@@ -5339,12 +5342,13 @@ void Lowering::Encode(Encoder& e, LowerResult& result) {
         case Op::Sample2D: {
             const Reg lod = Map(i.src[0].reg);
             if (i.u[2] == 3 && i.b[0] && !i.bias) {
-                e.SampleCubeLod(Map(i.reg[0]), Map(i.reg[1]), i.u[0], lod, i.u[1]);
+                e.SampleCubeLod(Map(i.reg[0]), Map(i.reg[1]), i.u[0], lod, i.u[1],
+                                static_cast<uint8_t>(i.ctl));
                 break;
             }
             if (i.u[2] == 3) {
                 e.SampleCube(Map(i.reg[0]), Map(i.reg[1]), i.u[0], i.u[1],
-                             i.b[0] ? &lod : nullptr);
+                             i.b[0] ? &lod : nullptr, static_cast<uint8_t>(i.ctl));
                 break;
             }
             if (i.grad && i.reg_state) {

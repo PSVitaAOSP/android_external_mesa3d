@@ -86,10 +86,13 @@ struct Cmp {
 struct Val {
    bool set = false;
    bool pending = false;        /* a comparison nothing has asked the value of */
+   bool has_alt = false;        /* memoized ToF32 (if op.f16) or ToF16 (if !op.f16) */
    uint8_t comps = 0;
    unsigned uses = 0;           /* reads left */
    unsigned seq = 0;            /* its definition's place in the translation */
+   unsigned def_block = 0;      /* block in which the value was defined */
    Operand op;
+   Operand alt;
    Cmp cmp;
 };
 
@@ -457,7 +460,9 @@ private:
    void DefineCmp(nir_def *d, Cond cond, const Operand &a, const Operand &b, uint8_t kind = 0);
    Operand RawValue(nir_def *d);
    Operand Value(nir_def *d);
+   Operand Value16(nir_def *d);
    Operand AluSrcRaw(nir_alu_instr *alu, unsigned i, unsigned comps);
+   Operand AluSrc16(nir_alu_instr *alu, unsigned i, unsigned comps);
    Operand AluSrc(nir_alu_instr *alu, unsigned i, unsigned comps);
    bool AluCmp(nir_alu_instr *alu, unsigned i, unsigned comps, Cmp &out);
    void Release(nir_def *d);
@@ -552,8 +557,10 @@ private:
    };
    std::vector<Loop> loops;
    unsigned defs = 0;                    /* values defined so far */
+   unsigned cur_block = 0;               /* current NIR block counter */
    std::vector<nir_def *> pending_defs;  /* comparisons since the last branch */
    std::vector<Operand> read_temps;      /* comparisons' values for one instruction */
+   std::vector<nir_def *> block_alts;    /* cross-block memoized alt conversions */
    bool flow = false;                    /* the program branches */
    /* stores translated since the last fence: a storage load after them fences first */
    bool stores_unfenced = false;
@@ -884,6 +891,8 @@ Tx::Define(nir_def *d, const Operand &o)
    v.pending = false;
    v.comps = d->num_components;
    v.seq = defs++;
+   v.def_block = cur_block;
+   v.has_alt = false;
    v.op = o;
    if (!v.uses)
       Unref(v.op);      /* nothing reads it */
@@ -931,13 +940,49 @@ Tx::RawValue(nir_def *d)
 Operand
 Tx::Value(nir_def *d)
 {
+   Val &v = V(d);
    Operand o = RawValue(d);
 
    if (o.f16) {
+      if (v.has_alt)
+         return v.alt;
       Operand f32 = ToF32(o, d->num_components);
-      if (f32.quad >= 0)
-         read_temps.push_back(f32);
+      if (f32.quad >= 0) {
+         if (v.uses > 1 && !v.pending) {
+            v.alt = f32;
+            v.has_alt = true;
+            if (cur_block != v.def_block)
+               block_alts.push_back(d);
+         } else {
+            read_temps.push_back(f32);
+         }
+      }
       return f32;
+   }
+   return o;
+}
+
+Operand
+Tx::Value16(nir_def *d)
+{
+   Val &v = V(d);
+   Operand o = RawValue(d);
+
+   if (!o.f16) {
+      if (v.has_alt)
+         return v.alt;
+      Operand f16 = ToF16(o, d->num_components);
+      if (f16.quad >= 0) {
+         if (v.uses > 1 && !v.pending) {
+            v.alt = f16;
+            v.has_alt = true;
+            if (cur_block != v.def_block)
+               block_alts.push_back(d);
+         } else {
+            read_temps.push_back(f16);
+         }
+      }
+      return f16;
    }
    return o;
 }
@@ -960,6 +1005,17 @@ Operand
 Tx::AluSrcRaw(nir_alu_instr *alu, unsigned i, unsigned comps)
 {
    Operand v = RawValue(alu->src[i].src.ssa);
+   Operand o = v;
+
+   for (unsigned c = 0; c < 4; c++)
+      o.swz[c] = v.swz[alu->src[i].swizzle[c < comps ? c : 0]];
+   return o;
+}
+
+Operand
+Tx::AluSrc16(nir_alu_instr *alu, unsigned i, unsigned comps)
+{
+   Operand v = Value16(alu->src[i].src.ssa);
    Operand o = v;
 
    for (unsigned c = 0; c < 4; c++)
@@ -1017,6 +1073,10 @@ void
 Tx::Drop(Val &v)
 {
    Unref(v.op);
+   if (v.has_alt) {
+      Unref(v.alt);
+      v.has_alt = false;
+   }
    Unref(v.cmp.a);
    Unref(v.cmp.b);
 }
@@ -1094,6 +1154,7 @@ Tx::ToF16(const Operand &o, unsigned comps)
       c.quad = -1;
       return c;
    }
+   FlushWait();
    if (o.f16) {
       Operand r = Fresh(2);
       const uint8_t m16 = comps > 2 ? 3 : 1;
@@ -1132,6 +1193,7 @@ Tx::ToF32(const Operand &o, unsigned comps)
       c.quad = -1;
       return c;
    }
+   FlushWait();
    if (!o.f16) {
       Operand r = Fresh(comps);
       Materialize(I0, o);
@@ -1264,44 +1326,74 @@ Tx::TryAlu16(nir_alu_instr *alu)
       return true;
    }
    case nir_op_fadd:
-      Define(d, Binary16(VecOp::Add, AluSrcRaw(alu, 0, n), AluSrcRaw(alu, 1, n), n));
+      Define(d, Binary16(VecOp::Add, AluSrc16(alu, 0, n), AluSrc16(alu, 1, n), n));
       return true;
    case nir_op_fsub: {
-      Operand b = AluSrcRaw(alu, 1, n);
+      Operand b = AluSrc16(alu, 1, n);
       b.mod = Negated(b.mod);
-      Define(d, Binary16(VecOp::Add, b, AluSrcRaw(alu, 0, n), n));
+      Define(d, Binary16(VecOp::Add, b, AluSrc16(alu, 0, n), n));
       return true;
    }
    case nir_op_fmul:
-      Define(d, Binary16(VecOp::Mul, AluSrcRaw(alu, 0, n), AluSrcRaw(alu, 1, n), n));
+      Define(d, Binary16(VecOp::Mul, AluSrc16(alu, 0, n), AluSrc16(alu, 1, n), n));
       return true;
    case nir_op_fmin:
-      Define(d, Binary16(VecOp::Min, AluSrcRaw(alu, 0, n), AluSrcRaw(alu, 1, n), n));
+      Define(d, Binary16(VecOp::Min, AluSrc16(alu, 0, n), AluSrc16(alu, 1, n), n));
       return true;
    case nir_op_fmax:
-      Define(d, Binary16(VecOp::Max, AluSrcRaw(alu, 0, n), AluSrcRaw(alu, 1, n), n));
+      Define(d, Binary16(VecOp::Max, AluSrc16(alu, 0, n), AluSrc16(alu, 1, n), n));
       return true;
    case nir_op_ffract: {
-      Operand a = AluSrcRaw(alu, 0, n);
+      Operand a = AluSrc16(alu, 0, n);
       Define(d, Binary16(VecOp::Frc, a, a, n));
       return true;
    }
    case nir_op_ffma: {
-      Operand prod = Binary16(VecOp::Mul, AluSrcRaw(alu, 0, n), AluSrcRaw(alu, 1, n), n);
-      Operand sum = Binary16(VecOp::Add, prod, AluSrcRaw(alu, 2, n), n);
+      Operand a = AluSrc16(alu, 0, n);
+      Operand b = AluSrc16(alu, 1, n);
+      Operand c = AluSrc16(alu, 2, n);
+      auto is_mad16_swz = [](const Swizzle &s, bool first) {
+         if (s == XYZW)
+            return true;
+         if (s[0] == s[1] && s[0] == s[2] && s[0] == s[3] && !IsConst(s[0]))
+            return true;
+         if (first && s == Swizzle{Ch::Z, Ch::W, Ch::X, Ch::Y})
+            return true;
+         return false;
+      };
+      auto can_src0 = [&](const Operand &o) {
+         return o.f16 && o.mod == Mod::None &&
+                (o.reg.bank == Bank::Temp || o.reg.bank == Bank::PrimAttr ||
+                 o.reg.bank == Bank::Virtual) &&
+                is_mad16_swz(o.swz, true);
+      };
+      auto can_src12 = [&](const Operand &o) {
+         return o.f16 && o.mod == Mod::None &&
+                o.reg.bank != Bank::Internal &&
+                (o.reg.bank != Bank::Const || o.reg.n == 0) &&
+                is_mad16_swz(o.swz, false);
+      };
+      if (!can_src0(a) && can_src0(b))
+         std::swap(a, b);
+      if (can_src0(a) && can_src12(b) && can_src12(c)) {
+         Operand r = Fresh(2);
+         const uint8_t m16 = n > 2 ? 3 : 1;
+         r.f16 = true;
+         r.swz = XYZW;
+         e.Mad16({Pair(r.reg, 0), m16}, Direct16(a), Direct16(b), Direct16(c));
+         Define(d, r);
+         return true;
+      }
+      Operand prod = Binary16(VecOp::Mul, a, b, n);
+      Operand sum = Binary16(VecOp::Add, prod, c, n);
       Unref(prod);
       Define(d, sum);
       return true;
    }
    case nir_op_fdot4: {
       std::vector<Operand> tmps;
-      Operand a = AluSrcRaw(alu, 0, 4);
-      if (!a.f16) {
-         a = ToF16(a, 4);
-         if (a.quad >= 0)
-            tmps.push_back(a);
-      }
-      const Src sb = Materialize16(AluSrcRaw(alu, 1, 4), 4, tmps);
+      Operand a = AluSrc16(alu, 0, 4);
+      const Src sb = Materialize16(AluSrc16(alu, 1, 4), 4, tmps);
       Operand r = Fresh(2);
       r.f16 = true;
       r.swz = XXXX;
@@ -3648,7 +3740,8 @@ Tx::Tex(nir_tex_instr *tex)
       Refuse("sampler unit out of range");
    const bool issued = Issued(tex);
    const uint8_t kind = key->tex.tex_kind[tex->texture_index];
-   /* the raw texel for 32-bit integer channels (an F32 read returns 0) */
+   /* the raw texel for 32-bit integer channels (an F32 read returns 0);
+    * USSE2 SMP fconv=2 is not F16, so non-PDS reads always use F32 (fconv=3) */
    const uint8_t fconv =
       kind == SGX_TEX_RAW || kind == SGX_TEX_RAW_PLANES || kind == SGX_TEX_RAW_1010102 ? 0 : 3;
    const bool planes = kind == SGX_TEX_PLANES || kind == SGX_TEX_RAW_PLANES;
@@ -3688,13 +3781,15 @@ Tx::Tex(nir_tex_instr *tex)
          level = BiasLevel(tex);
       else if (replace)
          level = ExplicitLevel(tex);
-      r = Fresh(4);
+      r = Fresh(fconv == 2 ? 2 : 4);
+      if (fconv == 2)
+         r.f16 = true;
       if (replace)
          e.SampleCubeLod(r.reg, copy.reg, static_cast<uint8_t>(SaSampler(tex->texture_index, tex->backend_flags & SGX_TEX_FETCH)),
-                         level.reg, 0);
+                         level.reg, 0, fconv);
       else
          e.SampleCube(r.reg, copy.reg, static_cast<uint8_t>(SaSampler(tex->texture_index, tex->backend_flags & SGX_TEX_FETCH)), 0,
-                      tex->op == nir_texop_txb ? &level.reg : nullptr);
+                      tex->op == nir_texop_txb ? &level.reg : nullptr, fconv);
       wait_pending = true;
       if (tex->op == nir_texop_txb || replace)
          Unref(level);
@@ -3723,7 +3818,9 @@ Tx::Tex(nir_tex_instr *tex)
       coord = copy;
       at = copy.reg;
    }
-   r = Fresh(4);
+   r = Fresh(fconv == 2 ? 2 : 4);
+   if (fconv == 2)
+      r.f16 = true;
    if (planes) {
       /* two planes of two channels at the same point: never filtered
        * (ES 3.0 filters no 32-bit channel), so the two reads are exact */
@@ -6716,6 +6813,7 @@ Tx::CfJump(nir_jump_instr *jump)
 void
 Tx::CfBlock(nir_block *block)
 {
+   cur_block++;
    nir_foreach_instr(instr, block) {
       switch (instr->type) {
       case nir_instr_type_alu:
@@ -6748,6 +6846,14 @@ Tx::CfBlock(nir_block *block)
          Unref(t);
       read_temps.clear();
    }
+   for (nir_def *d : block_alts) {
+      Val &v = V(d);
+      if (v.has_alt) {
+         Unref(v.alt);
+         v.has_alt = false;
+      }
+   }
+   block_alts.clear();
 }
 
 } // namespace
