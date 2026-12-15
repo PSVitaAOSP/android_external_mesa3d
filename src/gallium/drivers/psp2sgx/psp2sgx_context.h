@@ -99,6 +99,9 @@ struct psp2sgx_program {
    uint32_t tess_pmask;
    uint32_t tcs_id;
    bool tes;
+   /* true if nir_blob was already run through sgx_nir_prepare*(); false when
+    * raw NIR was kept so disk-cache hits skip sgx_nir_prepare(). */
+   bool nir_prepared;
    uint8_t tess_prim, tess_spacing;
    bool tess_cw, tess_points;
 };

@@ -95,14 +95,17 @@ make_vertex_elements(struct pipe_context *pctx, const struct sgxv_pipeline *pipe
 }
 
 static void *
-make_shader(struct pipe_context *pctx, const nir_shader *nir)
+make_shader(struct pipe_context *pctx, nir_shader **nir_ptr)
 {
+   nir_shader *nir = *nir_ptr;
+   const mesa_shader_stage stage = nir->info.stage;
    const struct pipe_shader_state cso = {
       .type = PIPE_SHADER_IR_NIR,
-      .ir.nir = nir_shader_clone(NULL, nir),       /* the program takes it over */
+      .ir.nir = nir,       /* the program takes ownership directly */
    };
 
-   switch (nir->info.stage) {
+   *nir_ptr = NULL;
+   switch (stage) {
    case MESA_SHADER_VERTEX: return pctx->create_vs_state(pctx, &cso);
    case MESA_SHADER_TESS_CTRL: return pctx->create_tcs_state(pctx, &cso);
    case MESA_SHADER_TESS_EVAL: return pctx->create_tes_state(pctx, &cso);
@@ -120,25 +123,26 @@ sgxv_pipeline_make(struct sgxv_device *dev, struct sgxv_pipeline *pipeline)
    if (pipeline->made)
       return;
    if (pipeline->compute) {
-      const nir_shader *nir = pipeline->nir[MESA_SHADER_COMPUTE];
+      nir_shader *nir = pipeline->nir[MESA_SHADER_COMPUTE];
       const struct pipe_compute_state cso = {
          .ir_type = PIPE_SHADER_IR_NIR,
-         .prog = nir_shader_clone(NULL, nir),       /* the program takes it over */
+         .prog = nir,       /* the program takes ownership directly */
          .static_shared_mem = nir->info.shared_size,
       };
 
+      pipeline->nir[MESA_SHADER_COMPUTE] = NULL;
       pipeline->cs = pctx->create_compute_state(pctx, &cso);
       pipeline->made = true;
       return;
    }
-   pipeline->vs = make_shader(pctx, pipeline->nir[MESA_SHADER_VERTEX]);
+   pipeline->vs = make_shader(pctx, &pipeline->nir[MESA_SHADER_VERTEX]);
    if (pipeline->nir[MESA_SHADER_TESS_CTRL]) {
-      pipeline->tcs = make_shader(pctx, pipeline->nir[MESA_SHADER_TESS_CTRL]);
-      pipeline->tes = make_shader(pctx, pipeline->nir[MESA_SHADER_TESS_EVAL]);
+      pipeline->tcs = make_shader(pctx, &pipeline->nir[MESA_SHADER_TESS_CTRL]);
+      pipeline->tes = make_shader(pctx, &pipeline->nir[MESA_SHADER_TESS_EVAL]);
    }
    if (pipeline->nir[MESA_SHADER_GEOMETRY])
-      pipeline->gs = make_shader(pctx, pipeline->nir[MESA_SHADER_GEOMETRY]);
-   pipeline->fs = make_shader(pctx, pipeline->nir[MESA_SHADER_FRAGMENT]);
+      pipeline->gs = make_shader(pctx, &pipeline->nir[MESA_SHADER_GEOMETRY]);
+   pipeline->fs = make_shader(pctx, &pipeline->nir[MESA_SHADER_FRAGMENT]);
    pipeline->blend = make_blend(pctx, &pipeline->state);
    pipeline->velems = make_vertex_elements(pctx, pipeline);
    pipeline->made = true;

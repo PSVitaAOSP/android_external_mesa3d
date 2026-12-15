@@ -427,8 +427,8 @@ sgxv_CreateImage(VkDevice _device, const VkImageCreateInfo *pCreateInfo,
 
       assert(image->plane_count == 1);
       assert(plane->templ.last_level == 0 && plane->templ.array_size == 1);
-      assert((uint32_t)anb->stride * util_format_get_blocksize(plane->templ.format) ==
-             plane->layout.stride[0]);
+      plane->layout.stride[0] =
+         (uint32_t)anb->stride * util_format_get_blocksize(plane->templ.format);
       plane->layout.size = plane->layout.stride[0] * plane->templ.height0;
       result = vk_android_import_anb(&dev->vk, pCreateInfo, pAllocator, &image->vk);
       if (result != VK_SUCCESS) {
@@ -538,12 +538,31 @@ sgxv_queue_submit(struct vk_queue *vk_queue, struct vk_queue_submit *submit)
    VkResult result;
    int fd;
 
-   result = vk_sync_wait_many(&dev->vk, submit->wait_count, submit->waits,
-                              VK_SYNC_WAIT_COMPLETE, UINT64_MAX);
-   if (result != VK_SUCCESS)
-      return result;
-
+   result = VK_SUCCESS;
    simple_mtx_lock(&dev->lock);
+   for (uint32_t i = 0; i < submit->wait_count && result == VK_SUCCESS; i++) {
+      int wait_fd = -1;
+      VkResult wres = vk_sync_export_sync_file(&dev->vk, submit->waits[i].sync, &wait_fd);
+
+      if (wres == VK_SUCCESS) {
+         if (wait_fd >= 0) {
+            struct pipe_fence_handle *wait_fence = NULL;
+
+            dev->pctx->create_fence_fd(dev->pctx, &wait_fence, wait_fd, PIPE_FD_TYPE_NATIVE_SYNC);
+            close(wait_fd);
+            if (wait_fence) {
+               dev->pctx->fence_server_sync(dev->pctx, wait_fence, 0);
+               dev->pscreen->fence_reference(dev->pscreen, &wait_fence, NULL);
+            }
+         }
+      } else {
+         simple_mtx_unlock(&dev->lock);
+         result = vk_sync_wait(&dev->vk, submit->waits[i].sync,
+                               submit->waits[i].wait_value,
+                               VK_SYNC_WAIT_COMPLETE, UINT64_MAX);
+         simple_mtx_lock(&dev->lock);
+      }
+   }
    for (uint32_t i = 0; i < submit->command_buffer_count && result == VK_SUCCESS; i++) {
       struct sgxv_cmd_buffer *cmd =
          container_of(submit->command_buffers[i], struct sgxv_cmd_buffer, vk);

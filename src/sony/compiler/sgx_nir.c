@@ -1319,6 +1319,44 @@ clamp_frag_depth(nir_builder *b, nir_intrinsic_instr *in, void *data)
    return true;
 }
 
+/* Widen 16-bit integer division/modulo to 32-bit before nir_lower_idiv so
+ * lower_ufind_msb_instr (32-bit) and nir_lower_idiv produce exact results
+ * without extra 16-bit sign-extension register pressure on ivec4. */
+static bool
+widen_int16_div_instr(nir_builder *b, nir_alu_instr *alu, void *data)
+{
+   if (alu->def.bit_size != 16)
+      return false;
+   bool is_unsigned = false;
+   switch (alu->op) {
+   case nir_op_idiv:
+   case nir_op_imod:
+   case nir_op_irem:
+      break;
+   case nir_op_udiv:
+   case nir_op_umod:
+      is_unsigned = true;
+      break;
+   default:
+      return false;
+   }
+   b->cursor = nir_before_instr(&alu->instr);
+   nir_def *a = nir_ssa_for_alu_src(b, alu, 0);
+   nir_def *c = nir_ssa_for_alu_src(b, alu, 1);
+   nir_def *a32 = is_unsigned ? nir_u2u32(b, a) : nir_i2i32(b, a);
+   nir_def *c32 = is_unsigned ? nir_u2u32(b, c) : nir_i2i32(b, c);
+   nir_def *res32 = nir_build_alu2(b, alu->op, a32, c32);
+   nir_def *res16 = is_unsigned ? nir_u2u16(b, res32) : nir_i2i16(b, res32);
+   nir_def_replace(&alu->def, res16);
+   return true;
+}
+
+static bool
+widen_int16_div(nir_shader *s)
+{
+   return nir_shader_alu_pass(s, widen_int16_div_instr, nir_metadata_control_flow, NULL);
+}
+
 static void
 prepare(nir_shader *s, bool outputs_at_end)
 {
@@ -1377,13 +1415,14 @@ prepare(nir_shader *s, bool outputs_at_end)
    }
    /* flrp is a pass of its own now, not nir_opt_algebraic's */
    if (!s->info.flrp_lowered) {
-      NIR_PASS(_, s, nir_lower_flrp, 32, false);
+      NIR_PASS(_, s, nir_lower_flrp, 32 | 16, false);
       s->info.flrp_lowered = true;
    }
    optimize(s);
    NIR_PASS(_, s, fold_io_offsets);
    /* division and remainder from the reciprocal and corrections; their
     * umul_high by nir_lower_alu (lower_mul_high) */
+   NIR_PASS(_, s, widen_int16_div);
    NIR_PASS(_, s, nir_lower_idiv, &idiv);
    NIR_PASS(_, s, nir_lower_alu);
    optimize(s);
@@ -4142,9 +4181,25 @@ sgx_nir_prepare_tess(nir_shader *s)
    prepare(s, false);
 }
 
+static bool
+has_control_flow(const nir_shader *s)
+{
+   nir_function_impl *impl = nir_shader_get_entrypoint((nir_shader *)s);
+
+   foreach_list_typed(nir_cf_node, node, node, &impl->body) {
+      if (node->type != nir_cf_node_block)
+         return true;
+   }
+   return false;
+}
+
 void
 sgx_nir_prepare(nir_shader *s)
 {
+   if (!has_control_flow(s)) {
+      prepare(s, false);
+      return;
+   }
    nir_shader *again = nir_shader_clone(NULL, s);
 
    prepare(s, false);
