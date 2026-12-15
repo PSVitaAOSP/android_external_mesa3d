@@ -676,8 +676,20 @@ psp2sgx_job_draw(struct psp2sgx_job *job, const struct psp2sgx_draw *d)
       job->code_bo[1] = d->fs->code_bo;
    }
    /* 1. fragment secondary program: constants and texture state */
-   fs_sec = secondary_pds(job, d->fs_sa_address, fs->num_sa,
-                          doutu0(screen, 1, st->dummy_fs, 0), &fs_sec_units);
+   if (job->last_fs_sec && job->last_fs_sa == d->fs_sa_address &&
+       job->last_fs_num_sa == fs->num_sa) {
+      fs_sec = job->last_fs_sec;
+      fs_sec_units = job->last_fs_sec_units;
+   } else {
+      fs_sec = secondary_pds(job, d->fs_sa_address, fs->num_sa,
+                             doutu0(screen, 1, st->dummy_fs, 0), &fs_sec_units);
+      if (fs_sec) {
+         job->last_fs_sa = d->fs_sa_address;
+         job->last_fs_num_sa = fs->num_sa;
+         job->last_fs_sec = fs_sec;
+         job->last_fs_sec_units = fs_sec_units;
+      }
+   }
 
    /* 2. fragment primary program: start the program, iterate the varyings
     *    into the primary attributes one after the other (b: DOUTU first,
@@ -699,50 +711,65 @@ psp2sgx_job_draw(struct psp2sgx_job *job, const struct psp2sgx_draw *d)
    const bool pds_tex = fs->pds_tex_unit >= 0;
    const unsigned uses = fs->num_varyings - (pds_tex && !fs->pds_tex_coord_read);
 
-   pds_init(&b);
-   k = pds_pair(&b, 0, doutu0(screen, 1, d->fs->code_va, fs->num_temps),
-                DOUTU1_SDSOFT | (uses ? DOUTU1_ITERATORSDEP : 0) |
-                (pds_tex ? DOUTU1_TEXTUREDEP : 0) |
-                (fs->per_instance ? DOUTU1_PERINSTANCE : 0));
-   pds_word(&b, 1, 0);                  /* DOUTU word 2 */
-   pds_emit(&b, pds_doutu(k, 0));
-   for (i = 0; i < fs->num_varyings; i++) {
-      const unsigned words = fs->varyings[i].components;
-      const bool tex = pds_tex && i == 0;
-      const bool use = !tex || fs->pds_tex_coord_read;
-      uint32_t douti = DOUTI_USEISSUE_NONE;
+   if (job->last_fs_variant == d->fs && job->last_fs_prim &&
+       (!fs->num_varyings || memcmp(job->last_fs_link, d->fs_link, fs->num_varyings) == 0) &&
+       (!pds_tex || memcmp(job->last_pds_tex, d->pds_tex, sizeof(job->last_pds_tex)) == 0)) {
+      fs_prim = job->last_fs_prim;
+      fs_prim_units = job->last_fs_prim_units;
+   } else {
+      pds_init(&b);
+      k = pds_pair(&b, 0, doutu0(screen, 1, d->fs->code_va, fs->num_temps),
+                   DOUTU1_SDSOFT | (uses ? DOUTU1_ITERATORSDEP : 0) |
+                   (pds_tex ? DOUTU1_TEXTUREDEP : 0) |
+                   (fs->per_instance ? DOUTU1_PERINSTANCE : 0));
+      pds_word(&b, 1, 0);                  /* DOUTU word 2 */
+      pds_emit(&b, pds_doutu(k, 0));
+      for (i = 0; i < fs->num_varyings; i++) {
+         const unsigned words = fs->varyings[i].components;
+         const bool tex = pds_tex && i == 0;
+         const bool use = !tex || fs->pds_tex_coord_read;
+         uint32_t douti = DOUTI_USEISSUE_NONE;
 
-      if (use) {
-         douti = (d->fs_link[i] == PSP2SGX_LINK_POSITION ?
-                  DOUTI_USEISSUE_POSITION : DOUTI_USEISSUE_TC(d->fs_link[i])) |
-                 (words == 2 ? DOUTI_USEDIM_2D : DOUTI_USEDIM_4D) |
-                 DOUTI_USEPERSPECTIVE | DOUTI_GOURAUD;
-         if (i == fs->num_varyings - 1)
-            douti |= DOUTI_USELASTISSUE;
-      }
-      if (!tex) {
-         douti |= DOUTI_TEXISSUE_NONE;
-         pds_emit(&b, pds_douti(1, pds_word(&b, 1, douti), words));
-         continue;
-      }
-      douti |= DOUTI_TEXISSUE_TC(d->fs_link[i]) | DOUTI_TEXPROJ_RHW | DOUTI_TEXLASTISSUE;
-      const unsigned w = pds_word(&b, 1, douti);
-      const unsigned t01 = pds_pair(&b, 0, d->pds_tex[0], d->pds_tex[1]);
-      const unsigned t23 = pds_pair(&b, 1, d->pds_tex[2], d->pds_tex[3]);
+         if (use) {
+            douti = (d->fs_link[i] == PSP2SGX_LINK_POSITION ?
+                     DOUTI_USEISSUE_POSITION : DOUTI_USEISSUE_TC(d->fs_link[i])) |
+                    (words == 2 ? DOUTI_USEDIM_2D : DOUTI_USEDIM_4D) |
+                    DOUTI_USEPERSPECTIVE | DOUTI_GOURAUD;
+            if (i == fs->num_varyings - 1)
+               douti |= DOUTI_USELASTISSUE;
+         }
+         if (!tex) {
+            douti |= DOUTI_TEXISSUE_NONE;
+            pds_emit(&b, pds_douti(1, pds_word(&b, 1, douti), words));
+            continue;
+         }
+         douti |= DOUTI_TEXISSUE_TC(d->fs_link[i]) | DOUTI_TEXPROJ_RHW | DOUTI_TEXLASTISSUE;
+         const unsigned w = pds_word(&b, 1, douti);
+         const unsigned t01 = pds_pair(&b, 0, d->pds_tex[0], d->pds_tex[1]);
+         const unsigned t23 = pds_pair(&b, 1, d->pds_tex[2], d->pds_tex[3]);
 
-      pds_emit(&b, pds_douti_issue(1, w, use ? words : 0, fs->pds_tex_f16 ? 2 : 4));
-      pds_emit(&b, pds_doutt(t01, t23, fs->pds_tex_f16 ? PDS_FCONV_F16 : PDS_FCONV_F32));
+         pds_emit(&b, pds_douti_issue(1, w, use ? words : 0, fs->pds_tex_f16 ? 2 : 4));
+         pds_emit(&b, pds_doutt(t01, t23, fs->pds_tex_f16 ? PDS_FCONV_F16 : PDS_FCONV_F32));
+      }
+      pds_emit(&b, PDS_HALT);
+      fs_prim = put_pds(job, &b, 16, &fs_prim_units);
+      if (fs_prim) {
+         job->last_fs_variant = d->fs;
+         if (fs->num_varyings)
+            memcpy(job->last_fs_link, d->fs_link, fs->num_varyings);
+         if (pds_tex)
+            memcpy(job->last_pds_tex, d->pds_tex, sizeof(job->last_pds_tex));
+         job->last_fs_prim = fs_prim;
+         job->last_fs_prim_units = fs_prim_units;
+      }
    }
-   pds_emit(&b, PDS_HALT);
-   fs_prim = put_pds(job, &b, 16, &fs_prim_units);
    if (!fs_sec || !fs_prim)
       return false;
 
    /* 3. the MTE state packet, every group but TERMINATE (a: Sony's first
     *    packet of a scene, header 0xdfff) */
-   state = psp2sgx_job_alloc(job, false, STATE_WORDS * 4, 16, &state_va);
-   if (!state)
-      return false;
+   uint32_t state_buf[STATE_WORDS];
+   state = state_buf;
    switch (d->prim) {
    case MESA_PRIM_POINTS:
       obj = 3;                  /* SPRITEUV (b: GLES2 points) */
@@ -872,22 +899,47 @@ psp2sgx_job_draw(struct psp2sgx_job *job, const struct psp2sgx_draw *d)
 
    /* ... and the program that loads it (b: the runtime state copy
     *    program; 32 bytes of data as Sony's (a)) */
-   pds_init(&b);
-   k = pds_pair(&b, 0, state_va, pds_doutd1(0, STATE_WORDS));
-   i = pds_pair(&b, 0, doutu0(screen, 0, st->copy_state, 0), 0);
-   pds_word(&b, 1, 0);
-   pds_emit(&b, pds_doutd(k));
-   pds_emit(&b, pds_doutu(i, 0));
-   pds_emit(&b, PDS_HALT);
-   copy_pds = put_pds(job, &b, 16, &copy_units);
+   if (job->has_last_state && memcmp(state_buf, job->last_state, sizeof(state_buf)) == 0) {
+      copy_pds = job->last_copy_pds;
+      copy_units = job->last_copy_units;
+   } else {
+      state = psp2sgx_job_alloc(job, false, STATE_WORDS * 4, 16, &state_va);
+      if (!state)
+         return false;
+      memcpy(state, state_buf, sizeof(state_buf));
+      pds_init(&b);
+      k = pds_pair(&b, 0, state_va, pds_doutd1(0, STATE_WORDS));
+      i = pds_pair(&b, 0, doutu0(screen, 0, st->copy_state, 0), 0);
+      pds_word(&b, 1, 0);
+      pds_emit(&b, pds_doutd(k));
+      pds_emit(&b, pds_doutu(i, 0));
+      pds_emit(&b, PDS_HALT);
+      copy_pds = put_pds(job, &b, 16, &copy_units);
+      if (copy_pds) {
+         memcpy(job->last_state, state_buf, sizeof(state_buf));
+         job->last_copy_pds = copy_pds;
+         job->last_copy_units = copy_units;
+         job->has_last_state = true;
+      }
+   }
 
    /* 4. vertex secondaries */
    if (vs->num_sa) {
-      vs_sec = secondary_pds(job, d->vs_sa_address, vs->num_sa,
-                             doutu0(screen, 0, st->dummy_vs, 0),
-                             &vs_sec_units);
-      if (!vs_sec)
-         return false;
+      if (job->last_vs_sec && job->last_vs_sa == d->vs_sa_address &&
+          job->last_vs_num_sa == vs->num_sa) {
+         vs_sec = job->last_vs_sec;
+         vs_sec_units = job->last_vs_sec_units;
+      } else {
+         vs_sec = secondary_pds(job, d->vs_sa_address, vs->num_sa,
+                                doutu0(screen, 0, st->dummy_vs, 0),
+                                &vs_sec_units);
+         if (!vs_sec)
+            return false;
+         job->last_vs_sa = d->vs_sa_address;
+         job->last_vs_num_sa = vs->num_sa;
+         job->last_vs_sec = vs_sec;
+         job->last_vs_sec_units = vs_sec_units;
+      }
    }
 
    /* 5. the vertex program: per attribute, address + index * stride (b:

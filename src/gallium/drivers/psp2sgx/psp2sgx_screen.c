@@ -805,6 +805,9 @@ psp2sgx_screen_create_renderonly(int fd, struct renderonly *ro)
    simple_mtx_init(&screen->code_lock, mtx_plain);
    simple_mtx_init(&screen->handles_lock, mtx_plain);
    list_inithead(&screen->bo_cache);
+   for (unsigned h = 0; h < 2; h++)
+      for (unsigned b = 0; b < PSP2SGX_BO_CACHE_BUCKETS; b++)
+         list_inithead(&screen->bo_buckets[h][b]);
    screen->bo_handles = _mesa_hash_table_u64_create(NULL);
    if (!screen->bo_handles)
       goto fail;
