@@ -174,9 +174,15 @@ find_bo(struct psp2sgx_job *job, struct psp2sgx_bo *bo)
    unsigned n = util_dynarray_num_elements(&job->bos, struct psp2sgx_bo *);
    struct psp2sgx_bo **bos = job->bos.data;
 
-   for (unsigned i = 0; i < n; i++)
-      if (bos[i] == bo)
+   if (bo->last_job == job && bo->last_job_idx < n && bos[bo->last_job_idx] == bo)
+      return (int)bo->last_job_idx;
+   for (unsigned i = 0; i < n; i++) {
+      if (bos[i] == bo) {
+         bo->last_job = job;
+         bo->last_job_idx = i;
          return (int)i;
+      }
+   }
    return -1;
 }
 
@@ -190,6 +196,8 @@ psp2sgx_job_add_bo(struct psp2sgx_job *job, struct psp2sgx_bo *bo, bool write)
          ((uint8_t *)job->bo_flags.data)[i] = 1;
       return;
    }
+   bo->last_job = job;
+   bo->last_job_idx = util_dynarray_num_elements(&job->bos, struct psp2sgx_bo *);
    util_dynarray_append_typed(&job->bos, struct psp2sgx_bo *,
                               psp2sgx_bo_reference(bo));
    util_dynarray_append_typed(&job->bo_flags, uint8_t, write ? 1 : 0);

@@ -38,6 +38,9 @@ struct psp2sgx_bo {
    /* in the screen's cache of idle BOs */
    struct list_head cache_link;
    int64_t cache_time;
+   /* O(1) hint for psp2sgx_job find_bo() */
+   void *last_job;
+   uint32_t last_job_idx;
 };
 
 struct psp2sgx_bo *psp2sgx_bo_create(struct psp2sgx_screen *screen,

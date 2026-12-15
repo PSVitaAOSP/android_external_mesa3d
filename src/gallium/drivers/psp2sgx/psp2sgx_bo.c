@@ -61,6 +61,8 @@ cache_get(struct psp2sgx_screen *screen, uint32_t size, uint32_t flags)
    list_for_each_entry(struct psp2sgx_bo, bo, &screen->bo_cache, cache_link) {
       if (bo->size != size || bo->flags != flags)
          continue;
+      if ((flags & PSP2SGX_BO_CDRAM) && !bo->cdram)
+         continue;
       if (!psp2sgx_bo_wait(bo, PSP2SGX_BO_WAIT_WRITE, 0)) {
          if (++checked >= 4)
             break;
@@ -93,8 +95,8 @@ psp2sgx_bo_create(struct psp2sgx_screen *screen, uint32_t size, uint32_t flags,
    size = (size + 4095) & ~4095u;
    if (!size)
       size = 4096;
-   if (screen->cdram_size)
-      flags |= PSP2SGX_BO_CDRAM;
+   /* Kernel tries CDRAM first and falls back to shmem on -ENOMEM unless
+    * PSP2SGX_BO_CDRAM is explicitly requested (scanout/VIP). */
    if (heap == PSP2SGX_BO_HEAP_GENERAL || heap == PSP2SGX_BO_HEAP_PDS) {
       bo = cache_get(screen, size, flags);
       if (bo) {
