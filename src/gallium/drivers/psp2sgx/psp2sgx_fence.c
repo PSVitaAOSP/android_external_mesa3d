@@ -6,6 +6,7 @@
 #include <fcntl.h>
 #include <poll.h>
 #include <unistd.h>
+#include <xf86drm.h>
 
 #include "util/os_time.h"
 #include "util/u_inlines.h"
@@ -14,6 +15,7 @@
 #include "psp2sgx_bo.h"
 #include "psp2sgx_context.h"
 #include "psp2sgx_fence.h"
+#include "psp2sgx_screen.h"
 
 struct pipe_fence_handle *
 psp2sgx_fence_create(int fd)
@@ -71,8 +73,20 @@ fence_finish(struct pipe_screen *pscreen, struct pipe_context *ctx,
 static int
 fence_get_fd(struct pipe_screen *pscreen, struct pipe_fence_handle *f)
 {
-   if (f->fd < 0)
-      return -1;        /* signalled: EGL reports EGL_NO_NATIVE_FENCE_FD */
+   if (f->fd < 0) {
+      /* Already signalled (e.g. flushed on an idle context before any GPU
+       * job): export a pre-signalled sync_file fd rather than returning -1,
+       * which EGL_ANDROID_native_fence_sync consumers treat as an error. */
+      struct psp2sgx_screen *screen = psp2sgx_screen(pscreen);
+      uint32_t syncobj = 0;
+      int fd = -1;
+
+      if (drmSyncobjCreate(screen->fd, DRM_SYNCOBJ_CREATE_SIGNALED, &syncobj) == 0) {
+         drmSyncobjExportSyncFile(screen->fd, syncobj, &fd);
+         drmSyncobjDestroy(screen->fd, syncobj);
+      }
+      return fd;
+   }
    return fcntl(f->fd, F_DUPFD_CLOEXEC, 3);
 }
 
