@@ -94,6 +94,7 @@ struct sgxv_device {
    struct pipe_screen *pscreen; /* psp2sgx's, on the device's own render node file */
    struct pipe_context *pctx;   /* the queues': a submit replays its commands on it */
    simple_mtx_t lock;           /* pctx, and the state objects made on it */
+   struct list_head pipelines;  /* live pipelines (for VkPipelineCache lifetime) */
    /* SGXV_QUEUES at most, of the one family: their submits take the context in turn */
    struct sgxv_queue queues[SGXV_QUEUES];
    uint32_t num_queues;
@@ -106,6 +107,18 @@ struct sgxv_device {
    /* the programs of a packed depth-stencil image's copies (sgxv_execute.c zs_program),
     * [mode][array] */
    void *zs_copy[3][2];
+   /* cached rasterizer & depth-stencil-alpha CSOs (protected by dev->lock) */
+#define SGXV_CSO_CACHE_SIZE 32
+   struct {
+      struct pipe_rasterizer_state state;
+      void *cso;
+   } rast_cache[SGXV_CSO_CACHE_SIZE];
+   unsigned rast_cache_next;
+   struct {
+      struct pipe_depth_stencil_alpha_state state;
+      void *cso;
+   } dsa_cache[SGXV_CSO_CACHE_SIZE];
+   unsigned dsa_cache_next;
 };
 
 VK_DEFINE_HANDLE_CASTS(sgxv_device, vk.base, VkDevice, VK_OBJECT_TYPE_DEVICE)
@@ -312,6 +325,8 @@ struct sgxv_tex_units {
 /* Pipelines */
 struct sgxv_pipeline {
    struct vk_object_base base;
+   struct list_head dev_link;
+   struct vk_pipeline_cache *cache;
    struct vk_pipeline_layout *layout;
    bool compute;
    struct nir_shader *nir[MESA_SHADER_COMPUTE + 1];     /* the graphics stages, or compute */

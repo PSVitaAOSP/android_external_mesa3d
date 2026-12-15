@@ -153,6 +153,11 @@ static void
 pipeline_destroy(struct sgxv_device *dev, struct sgxv_pipeline *pipeline,
                  const VkAllocationCallbacks *pAllocator)
 {
+   if (pipeline->dev_link.next) {
+      simple_mtx_lock(&dev->lock);
+      list_del(&pipeline->dev_link);
+      simple_mtx_unlock(&dev->lock);
+   }
    if (pipeline->made && pipeline->compute) {
       simple_mtx_lock(&dev->lock);
       if (pipeline->cs)
@@ -366,6 +371,11 @@ graphics_pipeline_create(struct sgxv_device *dev, struct vk_pipeline_cache *cach
          (uint8_t)(var->data.location - VERT_ATTRIB_GENERIC0);
       pipeline->num_attribs = MAX2(pipeline->num_attribs, var->data.driver_location + 1);
    }
+   pipeline->cache = cache;
+   simple_mtx_lock(&dev->lock);
+   sgxv_pipeline_make(dev, pipeline);
+   list_addtail(&pipeline->dev_link, &dev->pipelines);
+   simple_mtx_unlock(&dev->lock);
 
    *pPipeline = sgxv_pipeline_to_handle(pipeline);
    return VK_SUCCESS;
@@ -420,6 +430,11 @@ compute_pipeline_create(struct sgxv_device *dev, struct vk_pipeline_cache *cache
    }
    for (unsigned i = 0; i < 3; i++)
       pipeline->workgroup_size[i] = pipeline->nir[MESA_SHADER_COMPUTE]->info.workgroup_size[i];
+   pipeline->cache = cache;
+   simple_mtx_lock(&dev->lock);
+   sgxv_pipeline_make(dev, pipeline);
+   list_addtail(&pipeline->dev_link, &dev->pipelines);
+   simple_mtx_unlock(&dev->lock);
    *pPipeline = sgxv_pipeline_to_handle(pipeline);
    return VK_SUCCESS;
 }

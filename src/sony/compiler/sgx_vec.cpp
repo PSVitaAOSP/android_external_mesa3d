@@ -1403,6 +1403,26 @@ Tx::TryAlu16(nir_alu_instr *alu)
       Define(d, r);
       return true;
    }
+   case nir_op_frcp:
+   case nir_op_frsq:
+   case nir_op_fexp2:
+   case nir_op_flog2: {
+      if (n != 1)
+         return false;
+      Operand s = AluSrc16(alu, 0, 1);
+      if (!s.f16 || s.reg.bank == Bank::Const || s.reg.bank == Bank::Internal || IsConst(s.swz[0]))
+         return false;
+      const CompOp op = alu->op == nir_op_frcp ? CompOp::Rcp :
+                        alu->op == nir_op_frsq ? CompOp::Rsq :
+                        alu->op == nir_op_fexp2 ? CompOp::Exp : CompOp::Log;
+      Operand r = Fresh(2);
+      r.f16 = true;
+      r.swz = XXXX;
+      e.Comp16(op, {Pair(r.reg, 0), 0x1}, {Pair(s.reg, 0), XYZW, s.mod},
+               static_cast<uint8_t>(s.swz[0]), true, true);
+      Define(d, r);
+      return true;
+   }
    default:
       return false;
    }
@@ -6405,6 +6425,7 @@ Tx::FragmentEnd()
    }
 
    SpillScratch();
+   e.dual_issue = true;
    Encoder enc;
    const Ir::LowerResult lowered = e.Lower(enc, 2);
 
@@ -6549,6 +6570,7 @@ Tx::VertexEnd()
       e.AddClass({Bank::PrimAttr, static_cast<uint8_t>(sh->sysval_pa + 4u), 64});
 
    SpillScratch();
+   e.dual_issue = true;
    Encoder enc;
    const Ir::LowerResult lowered = e.Lower(enc, 2);
 
