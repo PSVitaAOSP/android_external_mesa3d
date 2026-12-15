@@ -320,6 +320,8 @@ struct psp2sgx_context {
    unsigned dispatched;         /* dispatch draws that went into jobs */
    unsigned sample_mask;
    uint32_t dirty;
+   struct psp2sgx_program *cached_vs_prog, *cached_fs_prog;
+   struct psp2sgx_variant *cached_vs_variant, *cached_fs_variant;
 
    /* the render the draws go to, built until a flush */
    struct psp2sgx_job *job;
