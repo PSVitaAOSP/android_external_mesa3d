@@ -491,6 +491,42 @@ resource_destroy(struct pipe_screen *pscreen, struct pipe_resource *prsc)
    FREE(rsc);
 }
 
+static void
+resource_set_damage_region(struct pipe_screen *pscreen, struct pipe_resource *prsc,
+                           unsigned nrects, const struct pipe_box *rects)
+{
+   struct psp2sgx_resource *rsc = psp2sgx_resource(prsc);
+
+   if (!nrects || !rects) {
+      rsc->has_damage = false;
+      return;
+   }
+   unsigned x0 = prsc->width0, y0 = prsc->height0, x1 = 0, y1 = 0;
+   for (unsigned i = 0; i < nrects; i++) {
+      if (rects[i].width <= 0 || rects[i].height <= 0)
+         continue;
+      const unsigned rx0 = (unsigned)MAX2(rects[i].x, 0);
+      const unsigned ry0 = (unsigned)MAX2(rects[i].y, 0);
+      const unsigned rx1 = (unsigned)MIN2(rects[i].x + rects[i].width, (int)prsc->width0);
+      const unsigned ry1 = (unsigned)MIN2(rects[i].y + rects[i].height, (int)prsc->height0);
+      if (rx0 < rx1 && ry0 < ry1) {
+         if (rx0 < x0) x0 = rx0;
+         if (ry0 < y0) y0 = ry0;
+         if (rx1 > x1) x1 = rx1;
+         if (ry1 > y1) y1 = ry1;
+      }
+   }
+   if (x0 < x1 && y0 < y1) {
+      rsc->has_damage = true;
+      rsc->dmg_x0 = x0;
+      rsc->dmg_y0 = y0;
+      rsc->dmg_x1 = x1;
+      rsc->dmg_y1 = y1;
+   } else {
+      rsc->has_damage = false;
+   }
+}
+
 void
 psp2sgx_resource_screen_init(struct pipe_screen *pscreen)
 {
@@ -498,6 +534,7 @@ psp2sgx_resource_screen_init(struct pipe_screen *pscreen)
    pscreen->resource_from_handle = resource_from_handle;
    pscreen->resource_get_handle = resource_get_handle;
    pscreen->resource_destroy = resource_destroy;
+   pscreen->set_damage_region = resource_set_damage_region;
 }
 
 /* ---- transfers ---- */

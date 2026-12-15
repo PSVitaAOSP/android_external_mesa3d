@@ -5314,6 +5314,63 @@ void Lowering::Encode(Encoder& e, LowerResult& result) {
                (n + 2 >= insts.size() || internal_live_after[n + 2] == 0) &&
                (n + 3 >= insts.size() || internal_live_after[n + 3] == 0);
     };
+    // 1-instruction lookahead: if insts[n] can dual-issue with insts[n+2] and
+    // insts[n+1] is independent of insts[n+2] (no barrier, no register overlap),
+    // swap insts[n+1] and insts[n+2] so the emitter pairs them.
+    if (dual_issue && insts.size() >= 3) {
+        RefList r1, r2;
+        auto disjoint_insts = [&](std::size_t a, std::size_t b) {
+            const Inst& ia = insts[a];
+            const Inst& ib = insts[b];
+            if (IsBarrier(ia) || IsBarrier(ib) || ia.sync || ib.sync ||
+                ia.pred != Pred::None || ib.pred != Pred::None ||
+                ia.op == Op::KillUnlessP1 || ib.op == Op::KillUnlessP1 ||
+                ia.op == Op::DepthF || ib.op == Op::DepthF ||
+                ia.op == Op::Test || ib.op == Op::Test ||
+                ia.op == Op::EndVertex || ib.op == Op::EndVertex) {
+                return false;
+            }
+            Refs(const_cast<Inst&>(ia), r1);
+            Refs(const_cast<Inst&>(ib), r2);
+            for (const Ref& x : r1) {
+                if (x.reg->bank == Bank::Internal) {
+                    return false;
+                }
+                if (x.reg->bank == Bank::Const) {
+                    continue;
+                }
+                for (const Ref& y : r2) {
+                    if (y.reg->bank == Bank::Internal) {
+                        return false;
+                    }
+                    if ((x.def || y.def) && x.reg->bank == y.reg->bank &&
+                        x.reg->n < y.reg->n + 4 && y.reg->n < x.reg->n + 4) {
+                        return false;
+                    }
+                }
+            }
+            return true;
+        };
+        for (std::size_t n = 0; n + 2 < insts.size(); n++) {
+            DualOp d0, d1, d2;
+            if (insts[n].sync || !dual_of(insts[n], d0)) {
+                continue;
+            }
+            if ((!skip_auto || skip[n] == skip[n + 1]) && !insts[n + 1].sync &&
+                dual_of(insts[n + 1], d1) && dual_apart(d0, d1)) {
+                n++;
+                continue;
+            }
+            if ((!skip_auto || (skip[n] == skip[n + 2] && skip[n + 1] == skip[n + 2])) &&
+                !insts[n + 2].sync && internal_live_after[n] == 0 &&
+                internal_live_after[n + 1] == 0 && internal_live_after[n + 2] == 0 &&
+                dual_of(insts[n + 2], d2) && dual_apart(d0, d2) &&
+                disjoint_insts(n + 1, n + 2)) {
+                std::swap(insts[n + 1], insts[n + 2]);
+                n++;
+            }
+        }
+    }
     for (std::size_t n = 0; n < insts.size(); n++) {
         const Inst& i = insts[n];
         if (skip_auto) {

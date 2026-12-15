@@ -1600,7 +1600,20 @@ psp2sgx_render_emit(struct psp2sgx_job *job, struct util_dynarray *ops)
    psp2sgx_job_add_bo(job, eot_chunk, false);
 
    /* ---- close the control stream ---- */
-   region = 0u << 24 | (t.tx - 1) << 16 | 0u << 8 | (t.ty - 1);  /* TARNDCLIP */
+   {
+      unsigned tx0 = 0, tx1 = t.tx - 1, ty0 = 0, ty1 = t.ty - 1;
+      if (job->cbuf.texture) {
+         struct psp2sgx_resource *crsc = psp2sgx_resource(job->cbuf.texture);
+         if (crsc->has_damage) {
+            tx0 = MIN2(crsc->dmg_x0 / 32, t.tx - 1);
+            tx1 = MIN2((crsc->dmg_x1 - 1) / 32, t.tx - 1);
+            ty0 = MIN2(crsc->dmg_y0 / 32, t.ty - 1);
+            ty1 = MIN2((crsc->dmg_y1 - 1) / 32, t.ty - 1);
+            crsc->has_damage = false;
+         }
+      }
+      region = tx0 << 24 | tx1 << 16 | ty0 << 8 | ty1;  /* TARNDCLIP */
+   }
 
    /* the dummy vertex secondary block (a: Sony's 0x0800e100) */
    dummy_pds = secondary_pds(job, 0, 0, doutu0(screen, 0, st->dummy_vs, 0),
