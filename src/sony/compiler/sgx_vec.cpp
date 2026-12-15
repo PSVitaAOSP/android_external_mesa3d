@@ -151,21 +151,29 @@ LoadConstIsInt16(const nir_load_const_instr *lc)
 {
    if (lc->def.bit_size != 16)
       return false;
+   bool saw_int = false;
    nir_foreach_use(src, &lc->def) {
       nir_instr *u = nir_src_use_instr(src);
       if (!u || u->type != nir_instr_type_alu)
          continue;
       nir_alu_instr *alu = nir_instr_as_alu(u);
+      if (alu->op == nir_op_mov || alu->op == nir_op_vec2 ||
+          alu->op == nir_op_vec3 || alu->op == nir_op_vec4)
+         continue;
       const nir_op_info &info = nir_op_infos[alu->op];
       for (unsigned i = 0; i < info.num_inputs; i++) {
          if (&alu->src[i].src == src) {
+            if (alu->op == nir_op_bcsel && i > 0)
+               continue;
             nir_alu_type bt = nir_alu_type_get_base_type(info.input_types[i]);
+            if (bt == nir_type_float)
+               return false;
             if (bt == nir_type_int || bt == nir_type_uint)
-               return true;
+               saw_int = true;
          }
       }
    }
-   return false;
+   return saw_int;
 }
 
 /* A load_const's value as LoadConst takes it */
@@ -1388,19 +1396,6 @@ Tx::TryAlu16(nir_alu_instr *alu)
       Operand sum = Binary16(VecOp::Add, prod, c, n);
       Unref(prod);
       Define(d, sum);
-      return true;
-   }
-   case nir_op_fdot4: {
-      std::vector<Operand> tmps;
-      Operand a = AluSrc16(alu, 0, 4);
-      const Src sb = Materialize16(AluSrc16(alu, 1, 4), 4, tmps);
-      Operand r = Fresh(2);
-      r.f16 = true;
-      r.swz = XXXX;
-      e.Vec16(VecOp::Dp, {Pair(r.reg, 0), 0x1}, Direct16(a), sb);
-      for (Operand &t : tmps)
-         Unref(t);
-      Define(d, r);
       return true;
    }
    case nir_op_frcp:
