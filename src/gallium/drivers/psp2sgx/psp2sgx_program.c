@@ -358,6 +358,9 @@ delete_program(struct pipe_context *pctx, void *hwcso)
       if (v->code_va)
          psp2sgx_free_code(psp2sgx_context(pctx)->screen, prog->stage, v->code_va,
                            v->shader->num_instrs * 8);
+      if (v->sec_va)
+         psp2sgx_free_code(psp2sgx_context(pctx)->screen, prog->stage, v->sec_va,
+                           v->sec_size);
       sgx_shader_free(v->shader);
       FREE(v);
    }
@@ -511,7 +514,7 @@ dump_variant(const struct psp2sgx_program *prog, const struct nir_shader *nir,
 
 /* A compiled variant's flat form: everything the draws and the upload read,
  * without the debug listing. Bump the version when the layout changes. */
-#define SHADER_CACHE_VERSION 1
+#define SHADER_CACHE_VERSION 2
 
 static void
 shader_serialize(struct blob *b, const struct sgx_shader *sh)
@@ -561,6 +564,10 @@ shader_serialize(struct blob *b, const struct sgx_shader *sh)
    blob_write_uint8(b, sh->uses_kill);
    blob_write_uint8(b, sh->writes_depth);
    blob_write_uint8(b, sh->per_instance);
+   blob_write_uint32(b, sh->num_sec_instrs);
+   if (sh->num_sec_instrs)
+      blob_write_bytes(b, sh->sec_code, sh->num_sec_instrs * sizeof(uint64_t));
+   blob_write_uint32(b, sh->gxp_sec_regs);
 }
 
 static struct sgx_shader *
@@ -639,6 +646,16 @@ shader_deserialize(const void *data, size_t size)
    sh->uses_kill = blob_read_uint8(&reader);
    sh->writes_depth = blob_read_uint8(&reader);
    sh->per_instance = blob_read_uint8(&reader);
+   sh->num_sec_instrs = blob_read_uint32(&reader);
+   if (sh->num_sec_instrs > (1 << 16))
+      goto fail;
+   if (sh->num_sec_instrs) {
+      sh->sec_code = malloc(sh->num_sec_instrs * sizeof(uint64_t));
+      if (!sh->sec_code)
+         goto fail;
+      blob_copy_bytes(&reader, sh->sec_code, sh->num_sec_instrs * sizeof(uint64_t));
+   }
+   sh->gxp_sec_regs = blob_read_uint32(&reader);
    if (reader.overrun || sh->num_varyings > SGX_MAX_VARYINGS)
       goto fail;
    return sh;
@@ -820,6 +837,34 @@ upload:
                                        v->shader->code,
                                        v->shader->num_instrs * 8,
                                        v->shader->num_temps, &v->code_bo);
+      if (v->code_va && v->shader->sec_code && v->shader->num_sec_instrs > 0) {
+         /* BRN31988 PDS DMA fence after PHAS (DDK finalise.c AddFixForBRN31988),
+          * aligned to a 256-byte USSE I-cache line so tst+ldad never split across lines. */
+         static const uint64_t brn31988[4] = {
+            0xf800094000000000ull, 0x48830280a00c0000ull,
+            0xe9833084a0000000ull, 0xf920000000000000ull,
+         };
+         const unsigned n = v->shader->num_sec_instrs;
+         uint64_t *buf = malloc((n + 4) * sizeof(uint64_t));
+
+         if (buf) {
+            buf[0] = v->shader->sec_code[0];
+            memcpy(buf + 1, brn31988, sizeof(brn31988));
+            if (n > 1)
+               memcpy(buf + 5, v->shader->sec_code + 1, (n - 1) * sizeof(uint64_t));
+            v->sec_size = (n + 4) * 8;
+            v->sec_va = psp2sgx_upload_code_aligned(screen, prog->stage, buf, v->sec_size, 0,
+                                                    256, &v->sec_bo);
+            free(buf);
+         }
+         if (!v->sec_va) {
+            psp2sgx_free_code(screen, prog->stage, v->code_va, v->shader->num_instrs * 8);
+            v->code_va = 0;
+            v->code_bo = NULL;
+            v->sec_size = 0;
+            v->sec_bo = NULL;
+         }
+      }
       if (!v->code_va) {
          sgx_shader_free(v->shader);
          v->shader = NULL;
