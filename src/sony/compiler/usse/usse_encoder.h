@@ -234,6 +234,10 @@ public:
     /// dst.x = src0.x * src1 + src2 on signed 16-bit lanes (mad.i16): src1 is a register
     /// holding the 16-bit multiplier in each lane, src2 a register or an 8-bit immediate.
     void MadI16(Reg dst, Reg src0, Reg src1, IOp src2);
+    /// Write SGX543 index1 (IL) register: index1 = src0.lo16 * mul + add (mad.i16 index1, ...).
+    void SetIndex1(Reg src0, uint8_t mul, uint8_t add);
+    /// Read SA word at sa[index1 + off] into dst via VBW OR (or.u32 dst, sa[index1 + off], 0x0).
+    void ReadSaIndexed(Reg dst, uint8_t off);
     /// dst = src0.lo16 * imm16 + src2 on signed 32-bit words (mad.i32, the compiler's form
     /// for scaling a uniform index to a byte offset): imm is 7 bits.
     void MadI32(Reg dst, Reg src0, uint8_t imm, Reg src2);
@@ -243,7 +247,8 @@ public:
     /// IMA32, the 32-bit integer multiply-add (the PowerVR compiler's add, subtract, move and,
     /// in two steps, multiply on this core): step 0 dst = src0 * lo16(src1) + src2, step 1
     /// dst = (src0 * hi16(src1) << 16) + src2, the low 32 bits; `neg2` negates source 2.
-    void Ima32(Reg dst, Reg src0, IOp src1, IOp src2, uint8_t step, bool neg2, bool is_signed);
+    void Ima32(Reg dst, Reg src0, IOp src1, IOp src2, uint8_t step, bool neg2, bool is_signed,
+               Pred pred = Pred::None);
     /// dst (one register) = (uint16) src.<comp> from an f32, rounded to nearest.
     void PackU16(Reg dst, Reg src, uint8_t comp);
     /// dst (one 32-bit register) = (int16) src.<comp> from an f32, rounded to nearest (SGX543
@@ -310,7 +315,7 @@ public:
               bool nosched = false);
     /// Four-wide f32 move src -> dst through the pack unit: reads two consecutive
     /// 64-bit halves (lo = src, hi = the register after it).
-    void MoveF32x4(Dst dst, Reg lo, Reg hi, bool nosched = false);
+    void MoveF32x4(Dst dst, Reg lo, Reg hi, bool nosched = false, uint8_t sel = PackSelIdentity);
     /// pack.f32.f16 dst.xyzw, src: the four F16 lanes of the pair at `src` as F32.
     void UnpackF16x4(Dst dst, Reg src);
     /// Four f32 in (lo, hi) packed to half4 at dst; `sel` the source lane of each (two bits a

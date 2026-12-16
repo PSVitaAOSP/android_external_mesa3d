@@ -747,6 +747,70 @@ void Encoder::MadI16(Reg dst, Reg src0, Reg src1, IOp src2) {
     Push(Checked(word, bad, "I16MAD"), 54, 0, 0);
 }
 
+void Encoder::SetIndex1(Reg src0, uint8_t mul, uint8_t add) {
+    src0 = Map(src0);
+    uint64_t s0b = 0;
+    switch (src0.bank) {
+    case Bank::Temp: s0b = 0; break;
+    case Bank::PrimAttr: s0b = 1; break;
+    default: Fail("usse: SetIndex1's source is a temporary or a primary attribute");
+    }
+    if (mul > 127 || add > 127) {
+        Fail("usse: SetIndex1 immediates are 7 bits");
+    }
+    int bad = 0;
+    // EURASIA_USE1_D1EXTBANK_INDEX (dest_bank_ext=1, dest_bank=2), dest_n=1 (index1 / IL).
+    const uint64_t word = sgxd_usse_i16mad(
+        sgxd_usse_i16mad_fields{
+            .skipinv = skip_invalid ? 1u : 0u,
+            .dest_bank_ext = 1,
+            .src1_bank_ext = 1,
+            .src2_bank_ext = 1,
+            .mode = 2,
+            .src2_format = 1,
+            .src1_format = 1,
+            .src0_bank = static_cast<uint32_t>(s0b),
+            .dest_bank = 2,
+            .src1_bank = 2,
+            .src2_bank = 2,
+            .dest_n = 1,
+            .src0_n = static_cast<uint32_t>(SingleNum(src0, 7)),
+            .src1_n = mul,
+            .src2_n = add,
+        },
+        &bad);
+    Push(Checked(word, bad, "I16MAD_IDX"), 54, 0, 0);
+}
+
+void Encoder::ReadSaIndexed(Reg dst, uint8_t off) {
+    dst = Map(dst);
+    const auto [db, dext] = DestBank(dst.bank);
+    if (off > 31) {
+        Fail("usse: indexed SA offset is 5 bits (0..31)");
+    }
+    int bad = 0;
+    // VBW OR: src1_ext=1, src1_bank=0 (SGXVEC_USE0_S1EXTBANK_INDEXED_IL = index1),
+    // src1_n = (3 << 5) | off (bank 3 = EURASIA_USE_INDEX_BANK_SECATTR).
+    const uint64_t word = sgxd_usse_vbw(
+        sgxd_usse_vbw_fields{
+            .op1 = 2,
+            .pred = 0,
+            .skipinv = skip_invalid ? 1u : 0u,
+            .dest_ext = static_cast<uint32_t>(dext),
+            .src1_ext = 1,
+            .src2_ext = 1,
+            .op2 = 1,
+            .dest_bank = static_cast<uint32_t>(db),
+            .src1_bank = 0,
+            .src2_bank = 2,
+            .dest_n = static_cast<uint32_t>(SingleNum(dst, 7)),
+            .src1_n = static_cast<uint32_t>((3u << 5) | off),
+            .src2_n = 0,
+        },
+        &bad);
+    Push(Checked(word, bad, "VBW_IDX"), 54, 0, 0);
+}
+
 void Encoder::MadI32(Reg dst, Reg src0, uint8_t imm, Reg src2) {
     dst = Map(dst);
     src0 = Map(src0);
@@ -826,7 +890,7 @@ void Encoder::MadU32(Reg dst, Reg src0, Reg src1, Reg src2) {
 }
 
 void Encoder::Ima32(Reg dst, Reg src0, IOp src1, IOp src2, uint8_t step, bool neg2,
-                    bool is_signed) {
+                    bool is_signed, Pred pred) {
     dst = Map(dst);
     src0 = Map(src0);
     const auto [db, dext] = DestBank(dst.bank);
@@ -855,6 +919,7 @@ void Encoder::Ima32(Reg dst, Reg src0, IOp src1, IOp src2, uint8_t step, bool ne
     int bad = 0;
     const uint64_t word = sgxd_usse_i32mad2(
         sgxd_usse_i32mad2_fields{
+            .pred = static_cast<uint32_t>(ExtPred(pred)),
             .sn = step,
             .dest_bank_ext = static_cast<uint32_t>(dext),
             .src1_bank_ext = static_cast<uint32_t>(s1[1]),
@@ -1243,8 +1308,19 @@ void Encoder::Mad2(Dst dst, Src src0, Src src1, Src src2, Pred pred, bool nosche
     if (dst.mask & ~3u) {
         Fail("usse: vmad2 writes a pair");
     }
-    if (pred != Pred::None) {
-        Fail("usse: vmad2 predication is unverified");
+    uint64_t svpred = 0;
+    switch (pred) {
+    case Pred::None:
+        svpred = 0;
+        break;
+    case Pred::P0:
+        svpred = 1;
+        break;
+    case Pred::NotP0:
+        svpred = 2;
+        break;
+    default:
+        Fail("usse: vmad2 predication only supports p0 / !p0");
     }
     uint64_t s0b = 0;
     switch (src0.reg.bank) {
@@ -1272,7 +1348,7 @@ void Encoder::Mad2(Dst dst, Src src0, Src src1, Src src2, Pred pred, bool nosche
     const auto [s1b, s1ext] = Src12Bank(src1.reg.bank);
     const auto [s2b, s2ext] = Src12Bank(src2.reg.bank);
     Push(Pack(PatVmad2, {
-        {'d', 0}, {'p', 0}, {'s', skip_invalid ? 1u : 0u}, {'r', sw0 >> 2}, {'y', 0},
+        {'d', 0}, {'p', svpred}, {'s', skip_invalid ? 1u : 0u}, {'r', sw0 >> 2}, {'y', 0},
         {'c', src0.mod == Mod::Abs ? 1u : 0u}, {'b', s1ext}, {'a', s2ext}, {'w', sw2},
         {'i', sw1 >> 2}, {'n', 0}, {'e', dst.mask}, {'m', 0}, {'o', 0}, {'k', s0b}, {'t', db},
         {'f', s1b}, {'g', s2b}, {'h', DoubledNum(dst.reg, 6)}, {'z', sw1 & 3}, {'j', sw0 & 3},
@@ -1536,12 +1612,12 @@ void Encoder::UnpackF16x4(Dst dst, Reg src) {
     Push(PackMove(6, dst, src, src, skip_invalid, 5), 54, ReadsAll(src), Writes(dst, Pred::None));
 }
 
-void Encoder::MoveF32x4(Dst dst, Reg lo, Reg hi, bool nosched) {
+void Encoder::MoveF32x4(Dst dst, Reg lo, Reg hi, bool nosched, uint8_t sel) {
     dst.reg = Map(dst.reg);
     lo = Map(lo);
     hi = Map(hi);
 
-    Push(PackMove(6, dst, lo, hi, skip_invalid), 54, ReadsAll(lo) | ReadsAll(hi),
+    Push(PackMove(6, dst, lo, hi, skip_invalid, 6, 0, sel), 54, ReadsAll(lo) | ReadsAll(hi),
          Writes(dst, Pred::None));
 }
 

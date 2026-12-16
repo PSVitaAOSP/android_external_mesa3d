@@ -6990,6 +6990,7 @@ typedef struct nir_opt_peephole_select_options {
    bool indirect_load_ok;
    bool expensive_alu_ok;
    bool discard_ok;
+   bool skip_dont_flatten;
 } nir_opt_peephole_select_options;
 
 bool nir_opt_peephole_select(nir_shader *shader,

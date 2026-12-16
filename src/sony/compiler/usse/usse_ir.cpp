@@ -43,19 +43,16 @@ struct Ref {
 class RefList {
 public:
     void clear() {
-        count = 0;
+        items.clear();
     }
     void push_back(const Ref& r) {
-        if (count == items.size()) {
-            Fail("more than four registers in an instruction");
-        }
-        items[count++] = r;
+        items.push_back(r);
     }
     [[nodiscard]] std::size_t size() const {
-        return count;
+        return items.size();
     }
     [[nodiscard]] bool empty() const {
-        return count == 0;
+        return items.empty();
     }
     const Ref& operator[](std::size_t k) const {
         return items[k];
@@ -64,18 +61,26 @@ public:
         return items.data();
     }
     const Ref* end() const {
-        return items.data() + count;
+        return items.data() + items.size();
     }
 
 private:
-    std::array<Ref, 4> items{};
-    std::size_t count = 0;
+    std::vector<Ref> items;
 };
 
 /// The registers an instruction touches, in a fixed order; `hi` of a four-wide move is
 /// unused when `lo` is internal, and a load or sample defines a whole quad.
-void Refs(Inst& i, RefList& out) {
+void Refs(Inst& i, RefList& out, std::vector<std::vector<CopyEntry>>* pc = nullptr) {
     out.clear();
+    if (i.op == Op::ParallelCopy) {
+        if (pc != nullptr && i.ctl < pc->size()) {
+            for (CopyEntry& ce : (*pc)[i.ctl]) {
+                out.push_back({&ce.dst, true});
+                out.push_back({&ce.src.reg, false});
+            }
+        }
+        return;
+    }
     switch (i.op) {
     case Op::Vec:
     case Op::Vec16:
@@ -200,6 +205,10 @@ void Refs(Inst& i, RefList& out) {
         out.push_back({&i.dst.reg, true});
         out.push_back({&i.reg[0], false});
         break;
+    case Op::LoadSaIndexed:
+        out.push_back({&i.reg[0], true});
+        out.push_back({&i.reg[1], false});
+        break;
     default:
         break;
     }
@@ -229,6 +238,7 @@ bool PureWrite(const Inst& i) {
     case Op::Sop3:
     case Op::PackU8:
     case Op::UnpackU8:
+    case Op::LoadSaIndexed:
         return true;
     default:
         return false; // loads and samples have waits paired with them; tests write predicates
@@ -260,9 +270,10 @@ const char* OpName(Op op) {
         "test",     "sample2d",     "lda32",
         "bitwise",  "mad_i16",      "mad_i32",
         "pack_s16", "mad2",         "unpack_u8",
-        "sta32",    "idf",          "sop2",
-        "sop3",     "pack_u8",      "unpack_u8n",
-        "mad16",    "comp16",
+        "sta32",    "idf",          "lock",
+        "sop2",     "sop3",         "pack_u8",
+        "unpack_u8n", "mad16",      "comp16",
+        "par_copy",   "ld_sa_idx",
     };
     const auto n = static_cast<std::size_t>(op);
     return n < sizeof(names) / sizeof(names[0]) ? names[n] : "?";
@@ -341,6 +352,7 @@ bool IsBarrier(const Inst& i) {
     case Op::Lock:
     case Op::Sample2D:
     case Op::Phas:
+    case Op::ParallelCopy:
         return true;
     default:
         return false;
@@ -520,6 +532,12 @@ void Builder::MoveF32x4(Dst dst, Reg lo, Reg hi, bool) {
     i.reg[1] = hi;
 }
 
+void Builder::MoveF32x2(Dst dst, Reg lo, Reg hi, uint8_t sel) {
+    MoveF32x4(dst, lo, hi);
+    insts.back().b[1] = true;
+    insts.back().u[0] = sel;
+}
+
 void Builder::UnpackF16x4(Dst dst, Reg src) {
     // From a fixed pair (an issued F16 iterator) or a virtual one (an F16 texture read): the
     // liveness reads the one pair (MoveF32x4's b[0]).
@@ -537,9 +555,10 @@ void Builder::PackF16(Dst dst, Reg lo, Reg hi, bool) {
     i.reg[1] = hi;
 }
 
-void Builder::PackF16X(Dst dst, Reg src) {
+void Builder::PackF16X(Dst dst, Reg src, uint8_t lane) {
     PackF16(dst, src, src);
     insts.back().b[1] = true;
+    insts.back().u[0] = lane;
 }
 
 void Builder::MoveInternal(Dst dst, Src src, Pred pred, bool) {
@@ -643,6 +662,12 @@ void Builder::Sample2DPoint(Reg dst, Reg coord, uint8_t sampler_sa, uint8_t drc,
     insts.back().dst.mask = static_cast<uint8_t>((1u << lanes) - 1);
 }
 
+void Builder::SetLastSampleMask(uint8_t mask) {
+    if (!insts.empty() && insts.back().op == Op::Sample2D) {
+        insts.back().dst.mask = mask;
+    }
+}
+
 void Builder::Lda32(Reg dst, Reg base_sa, const Reg* offset_reg, uint8_t offset_words,
                     uint8_t count, uint8_t drc, bool bypass, bool local) {
     // Liveness and allocation work on quads: a wider load's other quads would get homes
@@ -729,7 +754,7 @@ void Builder::MadU32(Reg dst, Reg src0, Reg src1, Reg src2) {
 }
 
 void Builder::Ima32(Reg dst, Reg src0, IOp src1, IOp src2, uint8_t step, bool neg2,
-                    bool is_signed) {
+                    bool is_signed, Pred pred) {
     Inst& i = Push(Op::MadI32);
     i.ctl = 1;
     i.reg[0] = dst;
@@ -739,6 +764,7 @@ void Builder::Ima32(Reg dst, Reg src0, IOp src1, IOp src2, uint8_t step, bool ne
     i.u[1] = step;
     i.b[1] = neg2;
     i.u[2] = is_signed ? 1 : 0;
+    i.pred = pred;
 }
 
 void Builder::PackU16(Reg dst, Reg src, uint8_t comp) {
@@ -760,6 +786,25 @@ void Builder::UnpackInt(Reg dst, Reg src, uint8_t select, uint8_t format) {
     i.reg[1] = src;
     i.u[0] = select;
     i.u[1] = format;
+}
+
+void Builder::ParallelCopy(std::vector<CopyEntry> entries) {
+    if (entries.empty()) {
+        return;
+    }
+    const uint32_t idx = static_cast<uint32_t>(par_copies.size());
+    par_copies.push_back(std::move(entries));
+    Inst& i = Push(Op::ParallelCopy);
+    i.ctl = idx;
+}
+
+void Builder::LoadSaIndexed(Reg dst, Reg idx, uint8_t mul, uint8_t base_sa, uint8_t count) {
+    Inst& i = Push(Op::LoadSaIndexed);
+    i.reg[0] = dst;
+    i.reg[1] = idx;
+    i.u[0] = mul;
+    i.u[1] = base_sa;
+    i.u[2] = count;
 }
 
 void Builder::Sop2(Reg dst, Reg src1, Reg src2, const SopCtl& c, bool end) {
@@ -810,30 +855,53 @@ void Builder::AddClass(RegClass cls) {
 
 namespace {
 
-/// The virtual quads a program may hold: 64 words of planes (MaxVirtualQuads / 64 a lane).
-constexpr uint32_t MaxVirtualQuads = 256;
-constexpr unsigned QuadWords = MaxVirtualQuads / 64;
-using QuadPlane = std::array<uint64_t, QuadWords>;
+/// Maximum virtual quads representable in 16-bit Reg::n (4 registers per quad).
+constexpr uint32_t MaxVirtualQuads = 16384;
 
-/// A lane set of every virtual quad, one plane a lane: bit q of lane[l] is lane l of quad q.
-struct QuadLanes {
-    std::array<QuadPlane, 4> lane{};
+/// Dynamic flat bit-matrix of virtual quad lanes: rows = insts.size(), 4 lanes per row,
+/// qwords = max(1, (quad_count + 63) / 64) 64-bit words per lane.
+struct QuadLanesTable {
+    std::size_t rows = 0;
+    uint32_t qwords = 0;
+    std::vector<uint64_t> data; // [(row * 4 + lane) * qwords + w]
 
-    void Add(uint32_t q, unsigned lanes) {
+    void Reset(std::size_t n, uint32_t qw) {
+        rows = n;
+        qwords = qw;
+        data.assign(n * 4 * static_cast<std::size_t>(qw), 0);
+    }
+    void Clear() {
+        rows = 0;
+        qwords = 0;
+        data.clear();
+    }
+    uint64_t* Lane(std::size_t i, unsigned l) {
+        return data.data() + (i * 4 + l) * qwords;
+    }
+    const uint64_t* Lane(std::size_t i, unsigned l) const {
+        return data.data() + (i * 4 + l) * qwords;
+    }
+    void Add(std::size_t i, uint32_t q, unsigned lanes) {
+        const uint32_t w = q >> 6;
+        const uint64_t b = 1ull << (q & 63u);
+        uint64_t* base = data.data() + i * 4 * qwords + w;
         for (unsigned l = 0; l < 4; l++) {
-            lane[l][q / 64] |= static_cast<uint64_t>((lanes >> l) & 1) << (q % 64);
+            if ((lanes >> l) & 1u) {
+                base[l * qwords] |= b;
+            }
         }
     }
-    uint8_t Of(uint32_t q) const {
-        const unsigned w = q / 64, b = q % 64;
-        return static_cast<uint8_t>((lane[0][w] >> b & 1) | (lane[1][w] >> b & 1) << 1 |
-                                    (lane[2][w] >> b & 1) << 2 | (lane[3][w] >> b & 1) << 3);
+    uint8_t Of(std::size_t i, uint32_t q) const {
+        const uint32_t w = q >> 6;
+        const uint32_t b = q & 63u;
+        const uint64_t* base = data.data() + i * 4 * qwords + w;
+        return static_cast<uint8_t>(((base[0 * qwords] >> b) & 1u) |
+                                    (((base[1 * qwords] >> b) & 1u) << 1) |
+                                    (((base[2 * qwords] >> b) & 1u) << 2) |
+                                    (((base[3 * qwords] >> b) & 1u) << 3));
     }
-    bool operator==(const QuadLanes& o) const {
-        return lane == o.lane;
-    }
-    bool operator!=(const QuadLanes& o) const {
-        return !(*this == o);
+    bool HasLane(std::size_t i, uint32_t q, unsigned l) const {
+        return ((Lane(i, l)[q >> 6] >> (q & 63u)) & 1u) != 0;
     }
 };
 
@@ -858,7 +926,7 @@ struct Interval {
 };
 
 struct LoweringScratch {
-    std::vector<QuadLanes> live, uses, defs, live_in;
+    QuadLanesTable live, uses, defs, live_in, writes, reached_in, reached_out;
     std::vector<Interval> intervals;
     std::vector<bool> split;
     std::vector<std::array<Interval, 2>> halves;
@@ -866,9 +934,11 @@ struct LoweringScratch {
 
 class Lowering {
 public:
-    Lowering(std::vector<Inst>& insts_, const std::vector<RegClass>& classes_, LoweringScratch& s)
-        : insts{insts_}, classes{classes_}, live{s.live}, uses{s.uses}, defs{s.defs},
-          live_in{s.live_in}, intervals{s.intervals}, split{s.split}, halves{s.halves} {}
+    Lowering(std::vector<Inst>& insts_, std::vector<std::vector<CopyEntry>>& par_copies_,
+             const std::vector<RegClass>& classes_, LoweringScratch& s)
+        : insts{insts_}, par_copies{par_copies_}, classes{classes_}, live{s.live}, uses{s.uses},
+          defs{s.defs}, live_in{s.live_in}, writes{s.writes}, reached_in{s.reached_in},
+          reached_out{s.reached_out}, intervals{s.intervals}, split{s.split}, halves{s.halves} {}
 
     LowerResult Run(Encoder& e, int level);
     bool skip_auto = false;
@@ -892,11 +962,12 @@ private:
     /// split_pairs too).
     void Hulls();
     void MarkBanks();
-    void DeadStores();
+    bool DeadStores();
     void Reloads();
-    void HoistLoads(int max_group);
-    void HoistLoadsGlobal();
+    bool HoistLoads(int max_group, bool* reverted = nullptr);
+    bool HoistLoadsGlobal();
     void CoalesceOutputs();
+    void CoalesceVirtualMoves(bool liveness_valid = false);
     void FoldOutputCopy();
     void SinkSampleWaits();
     void ResultsIntoInternal();
@@ -923,15 +994,24 @@ private:
     void DirectTwoWide();
     void LoadSources();
     void InternalRegisters();
-    void InternalDeadWrites();
+    bool InternalDeadWrites();
     /// Whether internal register `reg`'s lanes `lanes` are read before being fully
     /// rewritten, from instruction `from` on (a label or branch ends the search: the
     /// internal registers never hold a value across one).
     bool InternalRead(std::size_t from, uint8_t reg, uint8_t lanes);
     void Allocate();
-    /// Allocate in register pairs (split_pairs): a split quad's halves anywhere, a whole quad
-    /// on a 4-aligned base.
+    /// Allocate in register pairs (split_pairs): linear scan (Level 1 fast path).
     void AllocatePairs();
+    /// Generalized Iterated Register Coalescing over 1/2/4-wide units with precolored
+    /// PrimAttr/Output coalescing (Level >= 2).
+    void AllocateGraph();
+    /// Sequentialize Op::ParallelCopy instructions into concrete physical MoveInternals
+    /// (breaking cycles with i0), then clean up branches whose arms became empty.
+    void LowerParallelCopies();
+    void CleanupEmptyBranches();
+    void Refs(Inst& i, RefList& out) const {
+        ::Usse::Ir::Refs(i, out, const_cast<std::vector<std::vector<CopyEntry>>*>(&par_copies));
+    }
     /// USSE_IR_DUMP=1 in the environment prints the instruction list after each pass
     /// (host tests).
     void Dump(const char* stage) const;
@@ -944,13 +1024,17 @@ private:
     uint32_t PhaseTemps() const;
 
     std::vector<Inst>& insts;
+    std::vector<std::vector<CopyEntry>>& par_copies;
     const std::vector<RegClass>& classes;
     uint32_t quad_count = 0;
-    /// live[i].Of(q): the lanes of virtual quad q live after instruction i has executed.
-    std::vector<QuadLanes>& live;
-    std::vector<QuadLanes>& uses;
-    std::vector<QuadLanes>& defs;
-    std::vector<QuadLanes>& live_in;
+    /// live.Of(i, q): the lanes of virtual quad q live after instruction i has executed.
+    QuadLanesTable& live;
+    QuadLanesTable& uses;
+    QuadLanesTable& defs;
+    QuadLanesTable& live_in;
+    QuadLanesTable& writes;
+    QuadLanesTable& reached_in;
+    QuadLanesTable& reached_out;
     std::vector<Interval>& intervals;
     /// split_pairs: whether a quad's two pairs live apart (no operand reaches across its
     /// middle), and each pair's interval (lanes 0-1, 2-3).
@@ -979,6 +1063,7 @@ private:
     void SpillQuad(uint32_t q);
     uint32_t temp_count = 0;
     uint32_t pa_count = 0;
+    std::vector<std::array<bool, 2>> scalar_half;
 };
 
 /// The lanes of a virtual quad an operand touches: a write covers its mask from the
@@ -990,6 +1075,9 @@ uint8_t WriteLanes(const Inst& inst, const Reg& r) {
     switch (inst.op) {
     case Op::Lda32:
         mask = (1u << std::min<unsigned>(inst.u[1], 4)) - 1;
+        break;
+    case Op::LoadSaIndexed:
+        mask = (1u << std::min<unsigned>(inst.u[2], 4)) - 1;
         break;
     case Op::Sample2D:
         mask = inst.dst.mask; // Builder::Sample2DPoint's lanes
@@ -1096,10 +1184,14 @@ void PreciseReads(Inst& inst, RefList& refs, F&& f) {
         return;
     case Op::MoveF32x4:
     case Op::PackF16:
-        // Pairs: (lo, hi), or the one pair of four F16 lanes; an internal source is whole. A
-        // PackF16X reads lo's first register alone.
+        // Pairs: (lo, hi), or the one pair of four F16 lanes; an internal source is whole.
+        if (inst.op == Op::MoveF32x4 && inst.b[1] && inst.reg[0].bank != Bank::Internal) {
+            f(inst.reg[0], static_cast<uint8_t>(1u << (inst.u[0] & 1u)));
+            f(inst.reg[1], static_cast<uint8_t>(1u << ((inst.u[0] >> 2) & 1u)));
+            return;
+        }
         if (inst.op == Op::PackF16 && inst.b[1] && inst.reg[0].bank != Bank::Internal) {
-            f(inst.reg[0], 0x1);
+            f(inst.reg[0], static_cast<uint8_t>(1u << (inst.u[0] & 1u)));
             return;
         }
         f(inst.reg[0], 0x3);
@@ -1127,9 +1219,11 @@ void PreciseReads(Inst& inst, RefList& refs, F&& f) {
     case Op::PackS16:
         f(inst.reg[1], static_cast<uint8_t>(1u << (inst.u[0] & 3)));
         return;
-    case Op::UnpackInt:
-        f(inst.reg[1], 0x3); // a lane of the 64-bit pair at the register
+    case Op::UnpackInt: {
+        const bool hi_word = (inst.u[1] == 3 || inst.u[1] == 4) && inst.u[0] >= 2;
+        f(inst.reg[1], hi_word ? 0x2 : 0x1);
         return;
+    }
     case Op::Bitwise:
         for (const IOp& o : inst.iop) {
             if (!o.imm) {
@@ -1149,6 +1243,7 @@ void PreciseReads(Inst& inst, RefList& refs, F&& f) {
     case Op::MadI32:
     case Op::Lda32:
     case Op::Sta32:
+    case Op::LoadSaIndexed:
         // single registers: integer operands, an address, an offset, a stored word (as four,
         // a spill's store of lane 1-3 read the next quad: every spill temporary, allocated one
         // after another, stayed live from its last write to its neighbour's next store)
@@ -1207,6 +1302,7 @@ void Lowering::Liveness(bool precise) {
     }
     RefList refs;
     std::vector<std::size_t> label_at;
+    bool has_branch = false;
     for (std::size_t i = 0; i < n; i++) {
         if (insts[i].op == Op::Label) {
             const auto label = static_cast<std::size_t>(insts[i].label);
@@ -1214,6 +1310,8 @@ void Lowering::Liveness(bool precise) {
                 label_at.resize(label + 1, SIZE_MAX);
             }
             label_at[label] = i;
+        } else if (insts[i].op == Op::Br) {
+            has_branch = true;
         }
     }
     const auto successors = [&](std::size_t i, std::size_t out[2]) -> int {
@@ -1235,12 +1333,13 @@ void Lowering::Liveness(bool precise) {
         return count;
     };
 
+    const uint32_t qwords = std::max<uint32_t>(1u, (quad_count + 63u) / 64u);
     // Per instruction and quad: the lanes read and the lanes written outright. A
     // predicated write keeps the old lanes alive, so it reads them and defines nothing.
-    uses.assign(n, {});
-    defs.assign(n, {});
+    uses.Reset(n, qwords);
+    defs.Reset(n, qwords);
     // the lanes each instruction writes, predicated or not (reached, below)
-    std::vector<QuadLanes> writes(n);
+    writes.Reset(n, qwords);
     // split_pairs: a quad stays whole when an operand reaches across its middle or past it.
     const bool pairs = precise && split_pairs;
     split.assign(pairs ? quad_count : 0, true);
@@ -1265,6 +1364,34 @@ void Lowering::Liveness(bool precise) {
     };
     for (std::size_t i = 0; i < n; i++) {
         Inst& inst = insts[i];
+        if (inst.op == Op::ParallelCopy) {
+            for (const CopyEntry& ce : par_copies[inst.ctl]) {
+                if (IsVirtual(ce.dst)) {
+                    const uint32_t q = QuadOf(ce.dst);
+                    const uint8_t lanes = static_cast<uint8_t>((ce.mask << (ce.dst.n & 3)) & 0xf);
+                    writes.Add(i, q, lanes);
+                    defs.Add(i, q, lanes);
+                    if (pairs) {
+                        touch(ce.dst, ce.mask);
+                    }
+                }
+                if (IsVirtual(ce.src.reg)) {
+                    const uint8_t regs =
+                        precise ? SwizzleRegs(ce.src, ce.mask) : ReadLanes(ce.src.reg);
+                    if (regs != 0) {
+                        const unsigned lanes = static_cast<unsigned>(regs) << (ce.src.reg.n & 3);
+                        uses.Add(i, QuadOf(ce.src.reg), lanes & 0xf);
+                        if ((lanes >> 4) != 0 && QuadOf(ce.src.reg) + 1 < quad_count) {
+                            uses.Add(i, QuadOf(ce.src.reg) + 1, lanes >> 4);
+                        }
+                        if (pairs) {
+                            touch(ce.src.reg, regs);
+                        }
+                    }
+                }
+            }
+            continue;
+        }
         Refs(inst, refs);
         for (const Ref& r : refs) {
             if (!IsVirtual(*r.reg) || !r.def) {
@@ -1272,11 +1399,11 @@ void Lowering::Liveness(bool precise) {
             }
             const uint32_t q = QuadOf(*r.reg);
             const uint8_t lanes = WriteLanes(inst, *r.reg);
-            writes[i].Add(q, lanes);
+            writes.Add(i, q, lanes);
             if (inst.pred == Pred::None) {
-                defs[i].Add(q, lanes);
+                defs.Add(i, q, lanes);
             } else {
-                uses[i].Add(q, lanes);
+                uses.Add(i, q, lanes);
             }
             if (pairs) {
                 // WriteLanes' mask before it is cut to the quad: a four-lane load or read
@@ -1292,9 +1419,9 @@ void Lowering::Liveness(bool precise) {
                     return;
                 }
                 const unsigned lanes = static_cast<unsigned>(regs) << (r.n & 3);
-                uses[i].Add(QuadOf(r), lanes & 0xf);
+                uses.Add(i, QuadOf(r), lanes & 0xf);
                 if ((lanes >> 4) != 0 && QuadOf(r) + 1 < quad_count) {
-                    uses[i].Add(QuadOf(r) + 1, lanes >> 4);
+                    uses.Add(i, QuadOf(r) + 1, lanes >> 4);
                 }
                 if (pairs) {
                     touch(r, regs);
@@ -1303,41 +1430,65 @@ void Lowering::Liveness(bool precise) {
         } else {
             for (const Ref& r : refs) {
                 if (IsVirtual(*r.reg) && !r.def) {
-                    uses[i].Add(QuadOf(*r.reg), ReadLanes(*r.reg));
+                    uses.Add(i, QuadOf(*r.reg), ReadLanes(*r.reg));
                 }
             }
         }
     }
 
-    live.assign(n, {});
-    live_in.assign(n, {});
-    bool changed = true;
-    while (changed) {
-        changed = false;
+    live.Reset(n, qwords);
+    live_in.Reset(n, qwords);
+    const uint32_t row_words = 4 * qwords;
+    if (!has_branch) {
         for (std::size_t i = n; i-- > 0;) {
-            std::size_t succ[2];
-            const int count = successors(i, succ);
-            QuadLanes out;
-            for (int s = 0; s < count; s++) {
-                for (int l = 0; l < 4; l++) {
-                    for (unsigned w = 0; w < QuadWords; w++) {
-                        out.lane[l][w] |= live_in[succ[s]].lane[l][w];
+            uint64_t* li_out = live.Lane(i, 0);
+            uint64_t* li_in = live_in.Lane(i, 0);
+            const uint64_t* ui = uses.Lane(i, 0);
+            const uint64_t* di = defs.Lane(i, 0);
+            if (i + 1 < n) {
+                const uint64_t* si = live_in.Lane(i + 1, 0);
+                for (uint32_t idx = 0; idx < row_words; idx++) {
+                    const uint64_t o = si[idx];
+                    li_out[idx] = o;
+                    li_in[idx] = ui[idx] | (o & ~di[idx]);
+                }
+            } else {
+                for (uint32_t idx = 0; idx < row_words; idx++) {
+                    li_in[idx] = ui[idx];
+                }
+            }
+        }
+    } else {
+        std::vector<uint64_t> out_buf(row_words, 0);
+        bool changed = true;
+        while (changed) {
+            changed = false;
+            for (std::size_t i = n; i-- > 0;) {
+                std::size_t succ[2];
+                const int count = successors(i, succ);
+                std::fill(out_buf.begin(), out_buf.end(), 0);
+                for (int s = 0; s < count; s++) {
+                    const uint64_t* si = live_in.Lane(succ[s], 0);
+                    for (uint32_t idx = 0; idx < row_words; idx++) {
+                        out_buf[idx] |= si[idx];
                     }
                 }
-            }
-            if (out != live[i]) {
-                live[i] = out;
-                changed = true;
-            }
-            QuadLanes in;
-            for (int l = 0; l < 4; l++) {
-                for (unsigned w = 0; w < QuadWords; w++) {
-                    in.lane[l][w] = uses[i].lane[l][w] | (out.lane[l][w] & ~defs[i].lane[l][w]);
+                uint64_t* li_out = live.Lane(i, 0);
+                uint64_t* li_in = live_in.Lane(i, 0);
+                const uint64_t* ui = uses.Lane(i, 0);
+                const uint64_t* di = defs.Lane(i, 0);
+                for (uint32_t idx = 0; idx < row_words; idx++) {
+                    const uint64_t o = out_buf[idx];
+                    if (o != li_out[idx]) {
+                        li_out[idx] = o;
+                        changed = true;
+                    }
+                    const uint64_t val = ui[idx] | (o & ~di[idx]);
+                    if (val != li_in[idx]) {
+                        li_in[idx] = val;
+                        changed = true;
+                    }
                 }
-            }
-            if (in != live_in[i]) {
-                live_in[i] = in;
-                changed = true;
             }
         }
     }
@@ -1346,28 +1497,48 @@ void Lowering::Liveness(bool precise) {
     // only part was written keeps the rest live from the program's start otherwise (the
     // evaluation draw's variants: every quad live at once). Forward: the lanes some write
     // reaches before (reached_in) and after (reached_out) each instruction.
-    std::vector<QuadLanes> reached_in(n), reached_out(n);
-    for (bool grew = true; grew;) {
-        grew = false;
+    reached_in.Reset(n, qwords);
+    reached_out.Reset(n, qwords);
+    if (!has_branch) {
         for (std::size_t i = 0; i < n; i++) {
-            QuadLanes out;
-            for (int l = 0; l < 4; l++) {
-                for (unsigned w = 0; w < QuadWords; w++) {
-                    out.lane[l][w] = reached_in[i].lane[l][w] | writes[i].lane[l][w];
+            const uint64_t* ri = reached_in.Lane(i, 0);
+            const uint64_t* wi = writes.Lane(i, 0);
+            uint64_t* ro = reached_out.Lane(i, 0);
+            if (i + 1 < n) {
+                uint64_t* sri = reached_in.Lane(i + 1, 0);
+                for (uint32_t idx = 0; idx < row_words; idx++) {
+                    const uint64_t val = ri[idx] | wi[idx];
+                    ro[idx] = val;
+                    sri[idx] = val;
+                }
+            } else {
+                for (uint32_t idx = 0; idx < row_words; idx++) {
+                    ro[idx] = ri[idx] | wi[idx];
                 }
             }
-            if (out != reached_out[i]) {
-                reached_out[i] = out;
-                grew = true;
-            }
-            std::size_t succ[2];
-            const int count = successors(i, succ);
-            for (int k = 0; k < count; k++) {
-                for (int l = 0; l < 4; l++) {
-                    for (unsigned w = 0; w < QuadWords; w++) {
-                        const uint64_t more = out.lane[l][w] & ~reached_in[succ[k]].lane[l][w];
+        }
+    } else {
+        for (bool grew = true; grew;) {
+            grew = false;
+            for (std::size_t i = 0; i < n; i++) {
+                const uint64_t* ri = reached_in.Lane(i, 0);
+                const uint64_t* wi = writes.Lane(i, 0);
+                uint64_t* ro = reached_out.Lane(i, 0);
+                for (uint32_t idx = 0; idx < row_words; idx++) {
+                    const uint64_t val = ri[idx] | wi[idx];
+                    if (val != ro[idx]) {
+                        ro[idx] = val;
+                        grew = true;
+                    }
+                }
+                std::size_t succ[2];
+                const int count = successors(i, succ);
+                for (int k = 0; k < count; k++) {
+                    uint64_t* sri = reached_in.Lane(succ[k], 0);
+                    for (uint32_t idx = 0; idx < row_words; idx++) {
+                        const uint64_t more = ro[idx] & ~sri[idx];
                         if (more != 0) {
-                            reached_in[succ[k]].lane[l][w] |= more;
+                            sri[idx] |= more;
                             grew = true;
                         }
                     }
@@ -1378,13 +1549,13 @@ void Lowering::Liveness(bool precise) {
 
     intervals.resize(quad_count);
     halves.resize(pairs ? quad_count : 0);
-    QuadPlane split_quads{};
+    std::vector<uint64_t> split_quads(qwords, 0);
     for (uint32_t q = 0; q < quad_count; q++) {
         intervals[q].Reset((n + 63) / 64);
         if (pairs) {
             halves[q][0].Reset((n + 63) / 64);
             halves[q][1].Reset((n + 63) / 64);
-            split_quads[q / 64] |= static_cast<uint64_t>(split[q]) << (q % 64);
+            split_quads[q >> 6] |= static_cast<uint64_t>(split[q]) << (q & 63u);
         }
     }
     const auto mark = [](Interval& iv, std::size_t i, bool used) {
@@ -1394,15 +1565,17 @@ void Lowering::Liveness(bool precise) {
         iv.active[i / 64] |= 1ull << (i % 64);
     };
     for (std::size_t i = 0; i < n; i++) {
-        for (unsigned w = 0; w < QuadWords; w++) {
+        for (uint32_t w = 0; w < qwords; w++) {
             std::array<uint64_t, 4> lanes;
-            for (int l = 0; l < 4; l++) {
-                lanes[l] = uses[i].lane[l][w] | defs[i].lane[l][w] |
-                           (live_in[i].lane[l][w] & reached_in[i].lane[l][w]) |
-                           (live[i].lane[l][w] & reached_out[i].lane[l][w]);
+            std::array<uint64_t, 4> used;
+            for (unsigned l = 0; l < 4; l++) {
+                const uint64_t u = uses.Lane(i, l)[w];
+                const uint64_t d = defs.Lane(i, l)[w];
+                used[l] = u;
+                lanes[l] = u | d |
+                           (live_in.Lane(i, l)[w] & reached_in.Lane(i, l)[w]) |
+                           (live.Lane(i, l)[w] & reached_out.Lane(i, l)[w]);
             }
-            const std::array<uint64_t, 4> used{uses[i].lane[0][w], uses[i].lane[1][w],
-                                               uses[i].lane[2][w], uses[i].lane[3][w]};
             const uint64_t any = lanes[0] | lanes[1] | lanes[2] | lanes[3];
             const uint64_t any_used = used[0] | used[1] | used[2] | used[3];
             for (uint64_t bits = any; bits != 0; bits &= bits - 1) {
@@ -1424,8 +1597,7 @@ void Lowering::Liveness(bool precise) {
 
 void Lowering::MarkBanks() {
     for (const Inst& inst : insts) {
-        if (inst.op == Op::Lda32 || inst.op == Op::Sample2D || inst.op == Op::MadI16 ||
-            inst.op == Op::MadI32 || inst.op == Op::DepthF || inst.op == Op::UnpackInt ||
+        if (inst.op == Op::Lda32 || inst.op == Op::Sample2D || inst.op == Op::DepthF ||
             inst.op == Op::Sta32) {
             for (const Reg r : {inst.reg[0], inst.reg[1]}) {
                 if (IsVirtual(r)) {
@@ -1437,6 +1609,10 @@ void Lowering::MarkBanks() {
                 intervals[QuadOf(inst.src[0].reg)].temp_or_pa = true;
             }
         }
+        if ((inst.op == Op::MadI16 || inst.op == Op::MadI32 || inst.op == Op::LoadSaIndexed) &&
+            IsVirtual(inst.reg[1])) {
+            intervals[QuadOf(inst.reg[1])].temp_or_pa = true;
+        }
         if (inst.op == Op::DepthF && IsVirtual(inst.reg[0])) {
             intervals[QuadOf(inst.reg[0])].temp_only = true;
         }
@@ -1444,7 +1620,7 @@ void Lowering::MarkBanks() {
         if (inst.op == Op::Sample2D && inst.b[0] && !inst.grad && IsVirtual(inst.src[0].reg)) {
             intervals[QuadOf(inst.src[0].reg)].temp_only = true;
         }
-        if (inst.op == Op::Mad2 && IsVirtual(inst.src[0].reg)) {
+        if ((inst.op == Op::Mad2 || inst.op == Op::Mad16) && IsVirtual(inst.src[0].reg)) {
             intervals[QuadOf(inst.src[0].reg)].temp_or_pa = true;
         }
         if (inst.op == Op::Sop3 && IsVirtual(inst.xreg[1])) {
@@ -1535,27 +1711,59 @@ void Lowering::Hulls() {
     MarkBanks();
 }
 
-void Lowering::DeadStores() {
+bool Lowering::DeadStores() {
     RefList refs;
     std::vector<Inst> kept;
     kept.reserve(insts.size());
+    bool changed = false;
     for (std::size_t i = 0; i < insts.size(); i++) {
         Inst& inst = insts[i];
+        if (inst.op == Op::ParallelCopy) {
+            std::vector<CopyEntry>& entries = par_copies[inst.ctl];
+            std::vector<CopyEntry> live_entries;
+            live_entries.reserve(entries.size());
+            for (CopyEntry ce : entries) {
+                if (!IsVirtual(ce.dst)) {
+                    live_entries.push_back(ce);
+                    continue;
+                }
+                const uint8_t live_q = live.Of(i, QuadOf(ce.dst));
+                const uint8_t live_pair = static_cast<uint8_t>((live_q >> (ce.dst.n & 3)) & 0x3);
+                const uint8_t new_mask = static_cast<uint8_t>(ce.mask & live_pair);
+                if (new_mask != ce.mask) {
+                    changed = true;
+                }
+                if (new_mask != 0) {
+                    ce.mask = new_mask;
+                    live_entries.push_back(ce);
+                }
+            }
+            entries.swap(live_entries);
+            if (!entries.empty()) {
+                kept.push_back(inst);
+            } else {
+                changed = true;
+            }
+            continue;
+        }
         bool dead = false;
         if (PureWrite(inst)) {
             Refs(inst, refs);
             for (const Ref& r : refs) {
                 if (r.def) {
                     dead = IsVirtual(*r.reg) &&
-                           (live[i].Of(QuadOf(*r.reg)) & WriteLanes(inst, *r.reg)) == 0;
+                           (live.Of(i, QuadOf(*r.reg)) & WriteLanes(inst, *r.reg)) == 0;
                 }
             }
         }
         if (!dead) {
             kept.push_back(inst);
+        } else {
+            changed = true;
         }
     }
     insts.swap(kept);
+    return changed;
 }
 
 void Lowering::Reloads() {
@@ -1628,7 +1836,7 @@ bool Lowering::InternalRead(std::size_t from, uint8_t reg, uint8_t lanes) {
     return false;
 }
 
-void Lowering::InternalDeadWrites() {
+bool Lowering::InternalDeadWrites() {
     RefList refs;
     std::vector<Inst> kept;
     kept.reserve(insts.size());
@@ -1647,7 +1855,9 @@ void Lowering::InternalDeadWrites() {
             kept.push_back(inst);
         }
     }
+    const bool changed = kept.size() != insts.size();
     insts.swap(kept);
+    return changed;
 }
 
 namespace {
@@ -1693,9 +1903,14 @@ bool OrderPairWrites(std::vector<Inst>& ops, int sources) {
 /// them (both channels in one pair, or constants) with the channels moved down, or an
 /// internal register with the lanes picked. `second` is the op's second source, which
 /// only has the standard swizzle table and no negation.
-std::optional<Src> HalfSource(const Src& src, int h, bool second) {
-    const Ch c0 = src.swz[2 * h];
-    const Ch c1 = src.swz[2 * h + 1];
+std::optional<Src> HalfSource(const Src& src, int h, bool second, uint8_t mask = 0x3) {
+    Ch c0 = src.swz[2 * h];
+    Ch c1 = src.swz[2 * h + 1];
+    if (mask == 0x1) {
+        c1 = c0;
+    } else if (mask == 0x2) {
+        c0 = c1;
+    }
     if (src.reg.bank == Bank::Internal) {
         if (second) {
             Swizzle s;
@@ -1714,6 +1929,9 @@ std::optional<Src> HalfSource(const Src& src, int h, bool second) {
         }
         if (c0 == Ch::X && c1 == Ch::Y) {
             return src;
+        }
+        if (!second && c0 > Ch::W && c1 > Ch::W) {
+            return Src{src.reg, {c0, c1, c0, c1}, src.mod};
         }
         return std::nullopt;
     }
@@ -1795,7 +2013,7 @@ void WrittenRegs(Inst& inst, std::vector<std::pair<Bank, int>>& out) {
 
 } // Anonymous namespace
 
-void Lowering::HoistLoadsGlobal() {
+bool Lowering::HoistLoadsGlobal() {
     // Indexed uniform reads whose address register is written only before every use
     // (the MOVA at the top of a skinning program) are read once, right after that last
     // write, and every later read of the same index is that quad: the compiler keeps
@@ -1832,7 +2050,7 @@ void Lowering::HoistLoadsGlobal() {
                          m32.src[0].reg, m16.iop[0].value});
     }
     if (sites.size() < 2) {
-        return;
+        return false;
     }
     std::map<std::pair<Bank, int>, std::size_t> last_write;
     std::vector<std::pair<Bank, int>> written;
@@ -1957,7 +2175,7 @@ void Lowering::HoistLoadsGlobal() {
         }
     }
     if (insert_after.empty()) {
-        return;
+        return false;
     }
     std::vector<Inst> out;
     out.reserve(insts.size() + 16);
@@ -1971,9 +2189,10 @@ void Lowering::HoistLoadsGlobal() {
         }
     }
     insts.swap(out);
+    return true;
 }
 
-void Lowering::HoistLoads(int max_group) {
+bool Lowering::HoistLoads(int max_group, bool* reverted) {
     // A uniform read is an address chain (mad.i16, and, mad.i32 into one register), the
     // load, and its wait. Consecutive reads in a block, with nothing between them that
     // writes what a later chain reads, are issued together and wait once, each with its
@@ -2061,7 +2280,7 @@ void Lowering::HoistLoads(int max_group) {
         seqs.push_back(sq);
     }
     if (seqs.size() < 2) {
-        return;
+        return false;
     }
     struct ChainInfo {
         bool indexed = false;
@@ -2372,9 +2591,13 @@ void Lowering::HoistLoads(int max_group) {
     if (keep_original) {
         insts = original;
         quad_count = original_quads;
-        return;
+        if (reverted) {
+            *reverted = true;
+        }
+        return false;
     }
     insts.swap(out);
+    return true;
 }
 
 void Lowering::IndexWrites() {
@@ -2531,7 +2754,7 @@ void Lowering::TwoWideChains() {
                inst.dst.reg.bank == Bank::Internal && inst.dst.mask == 0xf &&
                inst.pred == Pred::None;
     };
-    const auto reads_reg = [](Inst& inst, uint8_t k, RefList& rr) {
+    const auto reads_reg = [this](Inst& inst, uint8_t k, RefList& rr) {
         Refs(inst, rr);
         for (const Ref& r : rr) {
             if (!r.def && r.reg->bank == Bank::Internal && r.reg->n == k) {
@@ -2540,7 +2763,7 @@ void Lowering::TwoWideChains() {
         }
         return false;
     };
-    const auto writes_reg = [](Inst& inst, uint8_t k, RefList& rr) {
+    const auto writes_reg = [this](Inst& inst, uint8_t k, RefList& rr) {
         Refs(inst, rr);
         for (const Ref& r : rr) {
             if (r.def && r.reg->bank == Bank::Internal && r.reg->n == k) {
@@ -2708,18 +2931,20 @@ void Lowering::TwoWideChains() {
                     auto s0 = HalfSource(eff[0], h, false);
                     auto s1 = HalfSource(eff[1], h, false);
                     auto s2 = HalfSource(eff[2], h, false);
-                    for (auto* x : {&s0, &s1, &s2}) {
-                        if (*x) {
-                            if (const auto copied = CopiedSourceOf(links[li], **x)) {
-                                *x = copied;
-                            }
-                        }
-                    }
                     uint64_t code;
                     const auto legal = [&](const std::optional<Src>& x) {
                         return x && x->reg.bank != Bank::Const && x->reg.bank != Bank::Internal &&
                                Encoder::Mad2Swizzle(x->swz, code);
                     };
+                    for (auto* x : {&s0, &s1, &s2}) {
+                        if (*x) {
+                            if (const auto copied = CopiedSourceOf(links[li], **x)) {
+                                if (const auto ch = HalfSource(*copied, 0, false); legal(ch)) {
+                                    *x = ch;
+                                }
+                            }
+                        }
+                    }
                     if (!legal(s0) || !legal(s1) || !legal(s2)) {
                         ok = false;
                         break;
@@ -2738,10 +2963,19 @@ void Lowering::TwoWideChains() {
                 } else {
                     auto a = HalfSource(eff[0], h, false);
                     auto b = HalfSource(eff[1], h, true);
-                    for (auto* x : {&a, &b}) {
-                        if (*x) {
-                            if (const auto copied = CopiedSourceOf(links[li], **x)) {
-                                *x = copied;
+                    if (a) {
+                        if (const auto copied = CopiedSourceOf(links[li], *a)) {
+                            if (const auto ch = HalfSource(*copied, 0, false);
+                                ch && ch->reg.bank != Bank::Internal) {
+                                a = ch;
+                            }
+                        }
+                    }
+                    if (b) {
+                        if (const auto copied = CopiedSourceOf(links[li], *b)) {
+                            if (const auto ch = HalfSource(*copied, 0, true);
+                                ch && ch->reg.bank != Bank::Internal) {
+                                b = ch;
                             }
                         }
                     }
@@ -2862,11 +3096,12 @@ void Lowering::DirectTwoWide() {
                 }
                 return src;
             };
-            const auto a = HalfSource(inst.src[0], h, false);
-            const auto b = HalfSource(is_mad ? broadcast(inst.src[1]) : inst.src[1], h, !is_mad);
+            const uint8_t pm = move.dst.mask & 0x3;
+            const auto a = HalfSource(inst.src[0], h, false, pm);
+            const auto b = HalfSource(is_mad ? broadcast(inst.src[1]) : inst.src[1], h, !is_mad, pm);
             std::optional<Src> c;
             if (is_mad) {
-                c = HalfSource(broadcast(inst.src[2]), h, false);
+                c = HalfSource(broadcast(inst.src[2]), h, false, pm);
                 // vmad2 first: it reads the loaded quads directly and lets the loads die.
                 const bool vec3 = a && b && c && InVec3Tables(a->swz) && InVec3Tables(b->swz) &&
                                   InVec3Tables(c->swz);
@@ -2885,7 +3120,7 @@ void Lowering::DirectTwoWide() {
                             }
                             eff = *loaded;
                         }
-                        const auto half = HalfSource(eff, h, false);
+                        const auto half = HalfSource(eff, h, false, pm);
                         uint64_t code;
                         if (!half || half->reg.bank == Bank::Const || half->reg.bank == Bank::Internal ||
                             !Encoder::Mad2Swizzle(half->swz, code)) {
@@ -2898,20 +3133,30 @@ void Lowering::DirectTwoWide() {
                     auto s2 = through(inst.src[2]);
                     // A source that is a copy of a uniform (`mov v44.xy, sa30.xy`) reads the
                     // uniform; the copies then die. src0 keeps the copy when the original
-                    // is a bank src0 cannot take.
+                    // is a bank src0 cannot take. Re-check bank and vmad2 swizzle legality
+                    // after chasing copies (e.g. a copy of c0.h1h1 cannot go straight into vmad2).
+                    uint64_t code;
                     for (auto* x : {&s1, &s2}) {
                         if (*x) {
                             if (const auto copied = CopiedSourceOf(i, **x)) {
-                                *x = copied;
+                                if (const auto ch = HalfSource(*copied, 0, false, pm);
+                                    ch && ch->reg.bank != Bank::Const &&
+                                    ch->reg.bank != Bank::Internal &&
+                                    Encoder::Mad2Swizzle(ch->swz, code)) {
+                                    *x = ch;
+                                }
                             }
                         }
                     }
                     if (s0) {
-                        if (const auto copied = CopiedSourceOf(i, *s0);
-                            copied && (copied->reg.bank == Bank::PrimAttr ||
-                                       copied->reg.bank == Bank::Virtual ||
-                                       copied->reg.bank == Bank::Temp)) {
-                            s0 = copied;
+                        if (const auto copied = CopiedSourceOf(i, *s0)) {
+                            if (const auto ch = HalfSource(*copied, 0, false, pm);
+                                ch && (ch->reg.bank == Bank::PrimAttr ||
+                                       ch->reg.bank == Bank::Virtual ||
+                                       ch->reg.bank == Bank::Temp) &&
+                                Encoder::Mad2Swizzle(ch->swz, code)) {
+                                s0 = ch;
+                            }
                         }
                     }
                     // src0 is a temporary or a primary attribute: swap the product's
@@ -3825,6 +4070,12 @@ void Lowering::CheckTemps() const {
     // Each operand reaches registers from the one it names, at that register's home: they are
     // the program's own (below temp_count, or other instances' tasks own them), and a split
     // quad's operand stays inside its half's pair (the other half has a home of its own).
+    uint32_t out_limit = 0;
+    for (const RegClass& cls : classes) {
+        if (cls.bank == Bank::Output) {
+            out_limit = std::max<uint32_t>(out_limit, cls.end);
+        }
+    }
     RefList refs;
     for (std::size_t i = 0; i < insts.size(); i++) {
         Inst& inst = const_cast<Inst&>(insts[i]);
@@ -3837,13 +4088,15 @@ void Lowering::CheckTemps() const {
             const Reg home = Map(r);
             const bool past_half = q < split.size() && split[q] && (r.n & 1) + top > 1;
             const bool past_temps = (home.bank == Bank::Temp && home.n + top >= temp_count) ||
-                                    (home.bank == Bank::PrimAttr && home.n + top >= pa_count);
+                                    (home.bank == Bank::PrimAttr && home.n + top >= pa_count) ||
+                                    (home.bank == Bank::Output && home.n + top >= out_limit);
             if (past_half || past_temps) {
                 Fail(std::string("a ") + what + " of v" + std::to_string(r.n) + " reaches " +
                      std::to_string(top) + " registers past its home " + std::to_string(home.n) +
                      (past_half ? ", out of its split quad's half" : "") +
-                     (past_temps ? ", past the " + std::to_string(temp_count) + " temporaries and " +
-                                       std::to_string(pa_count) + " primary attributes"
+                     (past_temps ? ", past the " + std::to_string(temp_count) + " temporaries, " +
+                                       std::to_string(pa_count) + " primary attributes and " +
+                                       std::to_string(out_limit) + " outputs"
                                  : "") +
                      " at instruction " + std::to_string(i) + ": " + Describe(inst));
             }
@@ -3930,6 +4183,17 @@ void Lowering::ResultsIntoInternal() {
     // `dot.f32 i1.x, sa12.xyzw, i0.xyzw` is how the compiler writes a matrix multiply.
     // The register must be untouched between the first lane and the load, and no
     // barrier may lie between.
+    bool has_cand = false;
+    for (const Inst& load : insts) {
+        if (IsInternalLoad(load) && load.src[0].swz == XYZW && load.src[0].mod == Mod::None &&
+            load.src[0].reg.bank == Bank::Virtual && (load.src[0].reg.n & 3) == 0) {
+            has_cand = true;
+            break;
+        }
+    }
+    if (!has_cand) {
+        return;
+    }
     Liveness();
     RefList refs;
     std::vector<bool> drop(insts.size(), false);
@@ -3942,7 +4206,7 @@ void Lowering::ResultsIntoInternal() {
         }
         const uint32_t q = QuadOf(load.src[0].reg);
         const uint16_t k = load.dst.reg.n;
-        if (live[m].Of(q) != 0) {
+        if (live.Of(m, q) != 0) {
             continue; // the quad lives on
         }
         // Walk back: the last writer of each lane, nothing else touching the quad or
@@ -4061,9 +4325,9 @@ void Lowering::CoalesceOutputs() {
                 continue;
             }
             if (inst.op == Op::Lda32 || inst.op == Op::Sample2D || inst.op == Op::MoveF32x4 ||
-                inst.op == Op::PackF16) {
-                // Loads and samples cannot land in outputs; four-wide moves read pairs
-                // as registers we do not retarget here.
+                inst.op == Op::PackF16 || inst.op == Op::ParallelCopy) {
+                // Loads and samples cannot land in outputs; four-wide moves and parallel copies
+                // are handled by AllocateGraph's precolored Output affinity instead.
                 Refs(inst, refs);
                 for (const Ref& r : refs) {
                     ok &= !(r.reg->bank == Bank::Virtual && QuadOf(*r.reg) == q);
@@ -4074,6 +4338,11 @@ void Lowering::CoalesceOutputs() {
             for (const Ref& r : refs) {
                 if (r.reg->bank == Bank::Output && (r.reg->n & ~1) == o && i < m) {
                     ok = false; // the output pair is in use before the move
+                }
+                if (i < m && inst.op == Op::MoveInternal &&
+                    inst.dst.reg.bank == Bank::Output &&
+                    inst.src[0].reg.bank == Bank::Virtual && (inst.src[0].reg.n & ~1) == p) {
+                    ok = false; // recycled virtual pair moved to another output earlier; let BB-local coalescer handle each live range
                 }
                 if (r.reg->bank != Bank::Virtual || QuadOf(*r.reg) != q) {
                     continue;
@@ -4175,7 +4444,8 @@ void Lowering::SinkSampleWaits() {
         const uint8_t drc = insts[i].u[0];
         std::vector<std::pair<Bank, uint16_t>> dst_regs;
         std::vector<std::pair<Bank, uint16_t>> src_regs;
-        auto add_range = [](std::vector<std::pair<Bank, uint16_t>>& vec, Reg r, uint16_t nwords) {
+        auto add_range = [&](std::vector<std::pair<Bank, uint16_t>>& vec, Reg r, uint16_t nwords) {
+            r = Map(r);
             if (r.bank != Bank::Temp && r.bank != Bank::PrimAttr) {
                 return;
             }
@@ -4211,7 +4481,8 @@ void Lowering::SinkSampleWaits() {
             i++;
             continue;
         }
-        auto overlaps = [](const std::vector<std::pair<Bank, uint16_t>>& vec, Reg r) {
+        auto overlaps = [&](const std::vector<std::pair<Bank, uint16_t>>& vec, Reg r) {
+            r = Map(r);
             if (r.bank != Bank::Temp && r.bank != Bank::PrimAttr) {
                 return false;
             }
@@ -4229,6 +4500,9 @@ void Lowering::SinkSampleWaits() {
             }
             Refs(const_cast<Inst&>(inst), refs);
             for (const Ref& r : refs) {
+                if (Map(*r.reg).bank == Bank::Internal) {
+                    return true;
+                }
                 // Any read or write to a sampled destination blocks sinking (RAW/WAW).
                 if (overlaps(dst_regs, *r.reg)) {
                     return true;
@@ -4251,6 +4525,671 @@ void Lowering::SinkSampleWaits() {
             i = j;
         } else {
             i++;
+        }
+    }
+}
+
+void Lowering::CoalesceVirtualMoves(bool liveness_valid) {
+    // Eliminate redundant whole-pair MoveInternal copies within a basic block:
+    //  - Pattern A (producer -> move): if virtual pair sp (split quad) is dead after
+    //    `mov dp.xy, sp.xy`, its entire live range for this value starts at p_start in
+    //    the same BB, and dp is untouched in [p_start, m), rename sp -> dp in [p_start, m)
+    //    and drop m.
+    //  - Pattern B (move -> consumer): if virtual pair dp (split quad) is written at
+    //    `mov dp.xy, sp.xy` and dies at k in the same BB with no writes to dp or sp in
+    //    (m, k] and sp is a valid bank for all readers of dp in (m, k], rename dp -> sp
+    //    in (m, k] and drop m.
+    auto is_pair_live = [&](const QuadLanesTable& tbl, std::size_t idx, uint16_t pair) {
+        const uint32_t q = pair / 4;
+        const unsigned h = (pair & 2u) >> 1;
+        return tbl.HasLane(idx, q, 2 * h) || tbl.HasLane(idx, q, 2 * h + 1);
+    };
+    auto is_lane_live = [&](const QuadLanesTable& tbl, std::size_t idx, uint16_t pair, int lane) {
+        const uint32_t q = pair / 4;
+        const unsigned h = (pair & 2u) >> 1;
+        return tbl.HasLane(idx, q, 2 * h + static_cast<unsigned>(lane));
+    };
+    auto is_bb_barrier = [](const Inst& inst) {
+        return inst.op == Op::Label || inst.op == Op::Br || inst.op == Op::PhaseStart ||
+               inst.op == Op::ParallelCopy;
+    };
+    auto ref_touches_pair = [&](const Reg& r, uint16_t pair) {
+        if (r.bank != Bank::Virtual) {
+            return false;
+        }
+        const uint32_t q = pair / 4;
+        if (QuadOf(r) != q) {
+            return false;
+        }
+        if (!split[q]) {
+            return true;
+        }
+        return (r.n & ~1u) == pair;
+    };
+    auto ref_touches_reg_pair = [](const Reg& r, Reg pair) {
+        return r.bank == pair.bank && (r.n & ~1u) == pair.n;
+    };
+    auto valid_src_bank = [](const Inst& inst, Bank b) {
+        if (b == Bank::Virtual) {
+            return true;
+        }
+        if (b != Bank::Temp && b != Bank::PrimAttr) {
+            return false;
+        }
+        switch (inst.op) {
+        case Op::Vec:
+        case Op::Vec16:
+        case Op::Mad:
+        case Op::Mad2:
+        case Op::Mad16:
+        case Op::Dot:
+        case Op::Comp:
+        case Op::Comp16:
+        case Op::MoveInternal:
+        case Op::CondMove:
+        case Op::Test:
+        case Op::PackF16:
+        case Op::PackU8:
+        case Op::PackS16:
+        case Op::UnpackInt:
+        case Op::UnpackU8:
+        case Op::Bitwise:
+        case Op::MadI32:
+        case Op::MadI16:
+        case Op::Sample2D:
+        case Op::Lda32:
+        case Op::Sta32:
+            return true;
+        default:
+            return false;
+        }
+    };
+
+    auto valid_output_ref = [](const Inst& inst, const Ref& r) {
+        if (inst.op == Op::Lda32 || inst.op == Op::Sample2D || inst.op == Op::Sta32 ||
+            inst.op == Op::DepthF) {
+            return false;
+        }
+        if ((inst.op == Op::Mad2 || inst.op == Op::Mad16) && !r.def && r.reg == &inst.src[0].reg) {
+            return false;
+        }
+        if ((inst.op == Op::MadI32 || inst.op == Op::MadI16) && !r.def && r.reg == &inst.reg[1]) {
+            return false;
+        }
+        if (inst.op == Op::Sop3 && !r.def && r.reg == &inst.xreg[1]) {
+            return false;
+        }
+        return true;
+    };
+    RefList touch_lr, touch_pr;
+    auto touches_target_range = [&](const Inst& inst, Reg dp, uint16_t lo_reg, uint16_t hi_reg) {
+        Inst& mi = const_cast<Inst&>(inst);
+        Refs(mi, touch_lr);
+        for (const Ref& r : touch_lr) {
+            if (r.reg->bank != dp.bank) {
+                continue;
+            }
+            if (dp.bank == Bank::Virtual && !split[dp.n / 4] && QuadOf(*r.reg) == dp.n / 4) {
+                return true;
+            }
+            if (r.def) {
+                const uint8_t wl =
+                    inst.op == Op::Lda32
+                        ? static_cast<uint8_t>((1u << std::min<unsigned>(inst.u[1], 4)) - 1)
+                    : inst.op == Op::Sample2D ? inst.dst.mask
+                                              : WriteLanes(inst, Reg{r.reg->bank, 0});
+                for (unsigned k = 0; k < 4; k++) {
+                    if (((wl >> k) & 1u) && r.reg->n + k >= lo_reg && r.reg->n + k <= hi_reg) {
+                        return true;
+                    }
+                }
+            }
+        }
+        bool hit = false;
+        PreciseReads(mi, touch_pr, [&](const Reg& rr, uint8_t regs) {
+            if (hit || rr.bank != dp.bank) {
+                return;
+            }
+            for (unsigned k = 0; k < 4; k++) {
+                if (((regs >> k) & 1u) && rr.n + k >= lo_reg && rr.n + k <= hi_reg) {
+                    hit = true;
+                    return;
+                }
+            }
+        });
+        return hit;
+    };
+    auto touches_target_pair = [&](const Inst& inst, Reg dp) {
+        return touches_target_range(inst, dp, dp.n, static_cast<uint16_t>(dp.n + 1));
+    };
+    auto touches_target_lane = [&](const Inst& inst, Reg dp, int dlane) {
+        const uint16_t reg_lane = static_cast<uint16_t>(dp.n + dlane);
+        return touches_target_range(inst, dp, reg_lane, reg_lane);
+    };
+
+    RefList refs;
+    for (int iter = 0; iter < 32; iter++) {
+        if (iter > 0 || !liveness_valid) {
+            Liveness(true);
+        }
+        std::vector<bool> drop(insts.size(), false);
+        std::vector<bool> touched_q(quad_count, false);
+        std::array<bool, 64> touched_out{};
+        std::vector<bool> touched_inst(insts.size(), false);
+        bool any = false;
+
+        for (std::size_t m = 0; m < insts.size(); m++) {
+            const Inst& mv = insts[m];
+            if (drop[m] || touched_inst[m] || mv.op != Op::MoveInternal || mv.pred != Pred::None ||
+                mv.src[0].mod != Mod::None ||
+                (mv.dst.reg.bank != Bank::Virtual && mv.dst.reg.bank != Bank::Output) ||
+                (mv.dst.reg.n & 1) != 0 || (mv.src[0].reg.n & 1) != 0) {
+                continue;
+            }
+            const bool is_pair = (mv.dst.mask == 0x3 && mv.src[0].swz == XYZW);
+            const bool is_lane0 = (mv.dst.mask == 0x1 && mv.src[0].swz[0] == Ch::X);
+            const bool is_lane1 = (mv.dst.mask == 0x2 && mv.src[0].swz[1] == Ch::X);
+            if (!is_pair && !is_lane0 && !is_lane1) {
+                continue;
+            }
+            const Reg dreg = mv.dst.reg;
+            const uint16_t dp = dreg.n;
+            const uint32_t dq = dp / 4;
+            const Reg sreg = mv.src[0].reg;
+            const bool dst_virt = (dreg.bank == Bank::Virtual);
+            if (dst_virt ? touched_q[dq] : (dp / 2 < 64 && touched_out[dp / 2])) {
+                continue;
+            }
+            if (sreg.bank == Bank::Virtual && touched_q[sreg.n / 4]) {
+                continue;
+            }
+            if (dst_virt && sreg.bank == Bank::Virtual && sreg.n == dp && (is_pair || is_lane0)) {
+                drop[m] = true;
+                touched_q[dq] = true;
+                touched_inst[m] = true;
+                any = true;
+                continue;
+            }
+
+            // Pattern A3: back-coalesce whole-quad Sample2D into decl_reg virtual quad dp.
+            if (dst_virt && is_pair && (dp & 3u) == 0 &&
+                sreg.bank == Bank::Virtual && (sreg.n & 3u) == 0 && !split[sreg.n / 4]) {
+                const uint16_t sp = sreg.n;
+                const uint32_t sq = sp / 4;
+                std::size_t smp_idx = SIZE_MAX;
+                for (std::size_t k = m; k-- > 0;) {
+                    if (drop[k] || touched_inst[k] || is_bb_barrier(insts[k])) {
+                        break;
+                    }
+                    bool bad = false;
+                    Refs(insts[k], refs);
+                    for (const Ref& r : refs) {
+                        if (r.reg->bank == Bank::Virtual && QuadOf(*r.reg) == dq) {
+                            bad = true;
+                            break;
+                        }
+                        if (r.reg->bank == Bank::Virtual && QuadOf(*r.reg) == sq && !r.def) {
+                            bad = true;
+                            break;
+                        }
+                    }
+                    if (bad) {
+                        break;
+                    }
+                    if (insts[k].op == Op::Sample2D && insts[k].dst.mask == 0xf &&
+                        insts[k].reg[0].bank == Bank::Virtual && insts[k].reg[0].n == sp) {
+                        smp_idx = k;
+                        break;
+                    }
+                    for (const Ref& r : refs) {
+                        if (r.def && r.reg->bank == Bank::Virtual && QuadOf(*r.reg) == sq) {
+                            bad = true;
+                            break;
+                        }
+                    }
+                    if (bad) {
+                        break;
+                    }
+                }
+                if (smp_idx != SIZE_MAX) {
+                    // Find matching upper-pair move m1 right after m (within same BB).
+                    std::size_t m1 = SIZE_MAX;
+                    bool m1_scalar = false;
+                    for (std::size_t k = m + 1; k < insts.size(); k++) {
+                        if (drop[k] || touched_inst[k] || is_bb_barrier(insts[k])) {
+                            break;
+                        }
+                        const Inst& ik = insts[k];
+                        if (ik.op == Op::MoveInternal && ik.pred == Pred::None &&
+                            ik.src[0].mod == Mod::None &&
+                            ik.dst.reg.bank == Bank::Virtual && ik.dst.reg.n == dp + 2 &&
+                            ik.src[0].reg.bank == Bank::Virtual && ik.src[0].reg.n == sp + 2 &&
+                            ((ik.dst.mask == 0x3 && ik.src[0].swz == XYZW) ||
+                             (ik.dst.mask == 0x1 && ik.src[0].swz[0] == Ch::X))) {
+                            m1 = k;
+                            m1_scalar = (ik.dst.mask == 0x1);
+                            break;
+                        }
+                        bool bad = false;
+                        Refs(insts[k], refs);
+                        for (const Ref& r : refs) {
+                            if (r.reg->bank == Bank::Virtual &&
+                                (QuadOf(*r.reg) == dq || QuadOf(*r.reg) == sq)) {
+                                bad = true;
+                                break;
+                            }
+                        }
+                        if (bad) {
+                            break;
+                        }
+                    }
+                    if (m1 != SIZE_MAX && live.Of(m1, sq) == 0 &&
+                        (!m1_scalar || !is_lane_live(live, m1, static_cast<uint16_t>(dp + 2), 1))) {
+                        insts[smp_idx].reg[0].n = dp;
+                        drop[m] = true;
+                        drop[m1] = true;
+                        for (std::size_t k = smp_idx; k <= m1; k++) {
+                            touched_inst[k] = true;
+                        }
+                        touched_q[dq] = true;
+                        touched_q[sq] = true;
+                        any = true;
+                        continue;
+                    }
+                }
+            }
+
+            // Pattern A2: back-coalesce single-instruction scalar producer into lane 0 or lane 1
+            // of a virtual pair (e.g. tex2D coord) or Bank::Output pair (e.g. VS outputs).
+            if ((is_lane0 || is_lane1) && sreg.bank == Bank::Virtual && split[sreg.n / 4] &&
+                !is_pair_live(live, m, sreg.n) && !is_lane_live(live_in, m, sreg.n, 1)) {
+                const uint16_t sp = sreg.n;
+                const int dlane = is_lane1 ? 1 : 0;
+                std::size_t prod = SIZE_MAX;
+                for (std::size_t k = m; k-- > 0;) {
+                    if (drop[k] || touched_inst[k] || is_bb_barrier(insts[k])) {
+                        break;
+                    }
+                    if (is_lane_live(live, k, sp, 1) || is_lane_live(live_in, k, sp, 1)) {
+                        break;
+                    }
+                    bool writes_sp = false, reads_sp = false;
+                    Refs(insts[k], refs);
+                    for (const Ref& r : refs) {
+                        if (r.reg->bank == Bank::Virtual && (r.reg->n & ~1u) == sp) {
+                            if (r.def) writes_sp = true;
+                            else reads_sp = true;
+                        }
+                    }
+                    if (writes_sp) {
+                        if (!reads_sp && insts[k].pred == Pred::None && !is_pair_live(live_in, k, sp)) {
+                            prod = k;
+                        }
+                        break;
+                    }
+                    if (reads_sp || touches_target_lane(insts[k], dreg, dlane)) {
+                        break;
+                    }
+                }
+                if (prod != SIZE_MAX) {
+                    Inst& pinst = insts[prod];
+                    bool can = false;
+                    bool is_single_reg_dst = false;
+                    bool is_vec_pair_dst = false;
+                    switch (pinst.op) {
+                    case Op::Bitwise:
+                    case Op::MadI32:
+                    case Op::MadI16:
+                    case Op::PackS16:
+                    case Op::PackU8:
+                    case Op::UnpackInt:
+                        if (pinst.reg[0].bank == Bank::Virtual && pinst.reg[0].n == sp) {
+                            can = true;
+                            is_single_reg_dst = true;
+                        }
+                        break;
+                    case Op::MoveInternal:
+                        if (pinst.dst.reg.bank == Bank::Virtual && pinst.dst.reg.n == sp &&
+                            pinst.dst.mask == 0x1 &&
+                            (dlane == 0 || pinst.src[0].swz[0] <= Ch::Y)) {
+                            can = true;
+                            is_vec_pair_dst = true;
+                        }
+                        break;
+                    case Op::Vec: {
+                        const auto vop = static_cast<VecOp>(pinst.u[0]);
+                        if (vop != VecOp::Dsx && vop != VecOp::Dsy && vop != VecOp::Dp &&
+                            pinst.dst.reg.bank == Bank::Virtual && pinst.dst.reg.n == sp &&
+                            pinst.dst.mask == 0x1 &&
+                            (dlane == 0 || pinst.src[1].swz[0] <= Ch::Y)) {
+                            can = true;
+                            is_vec_pair_dst = true;
+                        }
+                        break;
+                    }
+                    case Op::Mad2:
+                        if (pinst.dst.reg.bank == Bank::Virtual && pinst.dst.reg.n == sp &&
+                            pinst.dst.mask == 0x1 &&
+                            (dlane == 0 || (pinst.src[0].swz[0] <= Ch::Y &&
+                                            pinst.src[1].swz[0] <= Ch::Y &&
+                                            pinst.src[2].swz[0] <= Ch::Y))) {
+                            can = true;
+                            is_vec_pair_dst = true;
+                        }
+                        break;
+                    case Op::Comp:
+                        if (pinst.dst.reg.bank == Bank::Virtual && pinst.dst.reg.n == sp &&
+                            pinst.dst.mask == 0x1) {
+                            can = true;
+                            is_vec_pair_dst = true;
+                        }
+                        break;
+                    default:
+                        break;
+                    }
+                    if (can) {
+                        if (is_single_reg_dst) {
+                            pinst.reg[0] = Reg{dreg.bank, static_cast<uint16_t>(dp + dlane)};
+                        } else if (is_vec_pair_dst) {
+                            pinst.dst.reg = dreg;
+                            if (dlane == 1) {
+                                pinst.dst.mask = 0x2;
+                                auto bcast = [](Swizzle& s) {
+                                    const Ch c = s[0];
+                                    s = {c, c, c, c};
+                                };
+                                if (pinst.op == Op::MoveInternal) {
+                                    bcast(pinst.src[0].swz);
+                                } else if (pinst.op == Op::Vec) {
+                                    bcast(pinst.src[0].swz);
+                                    bcast(pinst.src[1].swz);
+                                } else if (pinst.op == Op::Mad2) {
+                                    bcast(pinst.src[0].swz);
+                                    bcast(pinst.src[1].swz);
+                                    bcast(pinst.src[2].swz);
+                                }
+                            }
+                        }
+                        for (std::size_t k = prod; k <= m; k++) {
+                            touched_inst[k] = true;
+                        }
+                        drop[m] = true;
+                        if (dst_virt) {
+                            touched_q[dq] = true;
+                        } else if (dp / 2 < 64) {
+                            touched_out[dp / 2] = true;
+                        }
+                        touched_q[sp / 4] = true;
+                        any = true;
+                        continue;
+                    }
+                }
+            }
+
+            if (is_lane1) {
+                continue;
+            }
+            const bool is_scalar = is_lane0;
+            if (is_scalar && (!dst_virt || !split[dq] || is_lane_live(live, m, dp, 1) ||
+                              is_lane_live(live_in, m, dp, 1))) {
+                continue;
+            }
+
+            // Pattern A-inv: `test p2, ...; mov sp, X; p2 mov sp, dp; mov dp, sp`
+            // (e.g. `dp = min(dp, X)`). Invert the test when safe (integer or Eq/Ne)
+            // and write `p2 mov dp, X` directly, dropping 2 moves.
+            if (dst_virt && (is_pair || is_scalar) && m >= 3 &&
+                sreg.bank == Bank::Virtual && split[sreg.n / 4] && !is_pair_live(live, m, sreg.n) &&
+                (!is_scalar || !is_lane_live(live_in, m, sreg.n, 1))) {
+                const uint16_t sp = sreg.n;
+                const std::size_t t_idx = m - 3, i0_idx = m - 2, i1_idx = m - 1;
+                if (!drop[t_idx] && !drop[i0_idx] && !drop[i1_idx] &&
+                    !touched_inst[t_idx] && !touched_inst[i0_idx] && !touched_inst[i1_idx]) {
+                    const Inst& it = insts[t_idx];
+                    const Inst& i0 = insts[i0_idx];
+                    const Inst& i1 = insts[i1_idx];
+                    const auto talu = static_cast<TestAlu>(it.ctl);
+                    const auto tcond = static_cast<Cond>(it.u[0]);
+                    const bool inv_safe =
+                        talu == TestAlu::ISub32 || talu == TestAlu::Xor || talu == TestAlu::Or ||
+                        tcond == Cond::Eq || tcond == Cond::Ne;
+                    const bool i0_ok =
+                        i0.op == Op::MoveInternal && i0.pred == Pred::None &&
+                        i0.src[0].mod == Mod::None &&
+                        i0.dst.reg.bank == Bank::Virtual && i0.dst.reg.n == sp &&
+                        i0.dst.mask == mv.dst.mask &&
+                        !(i0.src[0].reg.bank == Bank::Virtual && (i0.src[0].reg.n & ~1u) == sp) &&
+                        !(is_pair && i0.src[0].reg.bank == Bank::Virtual &&
+                          (i0.src[0].reg.n & ~1u) == dp && i0.src[0].swz != XYZW) &&
+                        !is_pair_live(live_in, i0_idx, sp);
+                    const bool i1_ok =
+                        i1.op == Op::MoveInternal && i1.pred == Pred::P2 &&
+                        i1.src[0].mod == Mod::None &&
+                        i1.dst.reg.bank == Bank::Virtual && i1.dst.reg.n == sp &&
+                        i1.dst.mask == mv.dst.mask &&
+                        i1.src[0].reg.bank == Bank::Virtual && i1.src[0].reg.n == dp &&
+                        ((is_pair && i1.src[0].swz == XYZW) ||
+                         (is_scalar && i1.src[0].swz[0] == Ch::X));
+                    const bool lanes_ok =
+                        !is_scalar ||
+                        (!is_lane_live(live, i0_idx, sp, 1) && !is_lane_live(live_in, i0_idx, sp, 1) &&
+                         !is_lane_live(live, i1_idx, sp, 1) && !is_lane_live(live_in, i1_idx, sp, 1) &&
+                         !is_lane_live(live, i0_idx, dp, 1) && !is_lane_live(live_in, i0_idx, dp, 1));
+                    if (it.op == Op::Test && it.pred == Pred::None && it.u[1] == 2 && inv_safe &&
+                        i0_ok && i1_ok && lanes_ok) {
+                        bool p2_dead = true;
+                        for (std::size_t k = m + 1; k < insts.size(); k++) {
+                            if (insts[k].pred == Pred::P2) {
+                                p2_dead = false;
+                                break;
+                            }
+                            if (is_bb_barrier(insts[k])) {
+                                break;
+                            }
+                            if (insts[k].op == Op::Test && insts[k].pred == Pred::None &&
+                                insts[k].u[1] == 2) {
+                                break;
+                            }
+                        }
+                        if (p2_dead) {
+                            auto inv_cond = [](Cond c) {
+                                switch (c) {
+                                case Cond::Lt: return Cond::Ge;
+                                case Cond::Ge: return Cond::Lt;
+                                case Cond::Gt: return Cond::Le;
+                                case Cond::Le: return Cond::Gt;
+                                case Cond::Eq: return Cond::Ne;
+                                default: return Cond::Eq;
+                                }
+                            };
+                            insts[t_idx].u[0] = static_cast<uint8_t>(inv_cond(tcond));
+                            insts[i0_idx].dst.reg = Reg::V(dp);
+                            insts[i0_idx].pred = Pred::P2;
+                            drop[i1_idx] = true;
+                            drop[m] = true;
+                            touched_inst[t_idx] = touched_inst[i0_idx] = true;
+                            touched_inst[i1_idx] = touched_inst[m] = true;
+                            touched_q[dq] = true;
+                            touched_q[sp / 4] = true;
+                            any = true;
+                            continue;
+                        }
+                    }
+                }
+            }
+
+            // Pattern A: back-coalesce virtual pair producer into dp (Virtual or Output),
+            // including 2-ins select pairs whose unpredicated init is `mov sp, dp`.
+            if (sreg.bank == Bank::Virtual && split[sreg.n / 4] && !is_pair_live(live, m, sreg.n) &&
+                (!is_scalar || !is_lane_live(live_in, m, sreg.n, 1))) {
+                const uint16_t sp = sreg.n;
+                bool ok = false;
+                bool drop_init = false;
+                std::size_t p_start = m;
+                for (std::size_t k = m; k-- > 0;) {
+                    if (drop[k] || touched_inst[k] || is_bb_barrier(insts[k])) {
+                        break;
+                    }
+                    if (is_scalar && (is_lane_live(live, k, sp, 1) || is_lane_live(live_in, k, sp, 1) ||
+                                      is_lane_live(live, k, dp, 1) || is_lane_live(live_in, k, dp, 1))) {
+                        break;
+                    }
+                    const Inst& ik = insts[k];
+                    const bool is_dp_self_init =
+                        dst_virt &&
+                        ik.op == Op::MoveInternal && ik.pred == Pred::None &&
+                        ik.src[0].mod == Mod::None &&
+                        ik.dst.reg.bank == Bank::Virtual && ik.dst.reg.n == sp &&
+                        ik.src[0].reg.bank == Bank::Virtual && ik.src[0].reg.n == dp &&
+                        ((is_pair && ik.dst.mask == 0x3 && ik.src[0].swz == XYZW) ||
+                         (is_scalar && ik.dst.mask == 0x1 && ik.src[0].swz[0] == Ch::X)) &&
+                        !is_pair_live(live_in, k, sp);
+                    if (is_dp_self_init) {
+                        p_start = k;
+                        ok = true;
+                        drop_init = true;
+                        break;
+                    }
+                    if (touches_target_pair(insts[k], dreg)) {
+                        break;
+                    }
+                    bool writes_sp = false;
+                    Refs(insts[k], refs);
+                    for (const Ref& r : refs) {
+                        if (r.def && r.reg->bank == Bank::Virtual && (r.reg->n & ~1u) == sp) {
+                            writes_sp = true;
+                        }
+                    }
+                    if (writes_sp && !is_pair_live(live_in, k, sp)) {
+                        p_start = k;
+                        ok = true;
+                        break;
+                    }
+                }
+                if (ok) {
+                    bool safe = true;
+                    for (std::size_t k = p_start; k < m && safe; k++) {
+                        Refs(insts[k], refs);
+                        for (const Ref& r : refs) {
+                            if (r.reg->bank == Bank::Virtual && (r.reg->n & ~1u) == sp) {
+                                if (r.def && (insts[k].op == Op::Lda32 || insts[k].op == Op::Sample2D)) {
+                                    safe = false;
+                                }
+                                if (!dst_virt && !valid_output_ref(insts[k], r)) {
+                                    safe = false;
+                                }
+                            }
+                        }
+                    }
+                    if (safe) {
+                        for (std::size_t k = p_start; k < m; k++) {
+                            touched_inst[k] = true;
+                            if (drop_init && k == p_start) {
+                                drop[k] = true;
+                                continue;
+                            }
+                            Refs(insts[k], refs);
+                            for (const Ref& r : refs) {
+                                if (r.reg->bank == Bank::Virtual && (r.reg->n & ~1u) == sp) {
+                                    *r.reg = Reg{dreg.bank, static_cast<uint16_t>(dp + (r.reg->n & 1u))};
+                                }
+                            }
+                        }
+                        drop[m] = true;
+                        touched_inst[m] = true;
+                        if (dst_virt) {
+                            touched_q[dq] = true;
+                        } else if (dp / 2 < 64) {
+                            touched_out[dp / 2] = true;
+                        }
+                        touched_q[sp / 4] = true;
+                        any = true;
+                        continue;
+                    }
+                }
+            }
+
+            // Pattern B: forward-coalesce copy into consumer(s) within the same BB.
+            if (dst_virt && split[dq] && (sreg.bank == Bank::Virtual || sreg.bank == Bank::Temp ||
+                                          sreg.bank == Bank::PrimAttr)) {
+                if (!is_pair_live(live, m, dp)) {
+                    drop[m] = true;
+                    touched_inst[m] = true;
+                    touched_q[dq] = true;
+                    any = true;
+                    continue;
+                }
+                bool ok = false;
+                std::size_t last_use = m;
+                for (std::size_t k = m + 1; k < insts.size(); k++) {
+                    if (drop[k] || touched_inst[k] || is_bb_barrier(insts[k])) {
+                        break;
+                    }
+                    if (is_scalar && is_lane_live(live, k, dp, 1)) {
+                        break;
+                    }
+                    bool bad = false;
+                    bool reads_dp = false;
+                    Refs(insts[k], refs);
+                    for (const Ref& r : refs) {
+                        if (r.def && ref_touches_pair(*r.reg, dp)) {
+                            bad = true;
+                            break;
+                        }
+                        if (r.def && (sreg.bank == Bank::Virtual ? ref_touches_pair(*r.reg, sreg.n)
+                                                                 : ref_touches_reg_pair(*r.reg, sreg))) {
+                            bad = true;
+                            break;
+                        }
+                        if (!r.def && r.reg->bank == Bank::Virtual && (r.reg->n & ~1u) == dp) {
+                            reads_dp = true;
+                        }
+                    }
+                    if (bad || (reads_dp && !valid_src_bank(insts[k], sreg.bank))) {
+                        break;
+                    }
+                    if (reads_dp) {
+                        last_use = k;
+                    }
+                    if (!is_pair_live(live, k, dp)) {
+                        ok = true;
+                        break;
+                    }
+                }
+                if (ok) {
+                    for (std::size_t k = m + 1; k <= last_use; k++) {
+                        touched_inst[k] = true;
+                        Refs(insts[k], refs);
+                        for (const Ref& r : refs) {
+                            if (!r.def && r.reg->bank == Bank::Virtual && (r.reg->n & ~1u) == dp) {
+                                *r.reg = Reg{sreg.bank, static_cast<uint16_t>(sreg.n + (r.reg->n & 1u))};
+                            }
+                        }
+                    }
+                    drop[m] = true;
+                    touched_inst[m] = true;
+                    touched_q[dq] = true;
+                    if (sreg.bank == Bank::Virtual) {
+                        touched_q[sreg.n / 4] = true;
+                    }
+                    any = true;
+                    continue;
+                }
+            }
+        }
+        if (!any) {
+            break;
+        }
+        std::vector<Inst> kept;
+        kept.reserve(insts.size());
+        for (std::size_t i = 0; i < insts.size(); i++) {
+            if (!drop[i]) {
+                kept.push_back(insts[i]);
+            }
+        }
+        insts.swap(kept);
+        if (iter == 31) {
+            Liveness(true);
         }
     }
 }
@@ -4340,6 +5279,13 @@ void Lowering::MarkReach() {
         }
     };
     for (Inst& inst : insts) {
+        if (inst.op == Op::ParallelCopy) {
+            for (const CopyEntry& ce : par_copies[inst.ctl]) {
+                mark(ce.dst, ce.mask);
+                mark(ce.src.reg, SwizzleRegs(ce.src, ce.mask));
+            }
+            continue;
+        }
         Refs(inst, refs);
         for (const Ref& r : refs) {
             if (r.def && IsVirtual(*r.reg)) {
@@ -4545,6 +5491,19 @@ void Lowering::SpillQuad(uint32_t q) {
     {
         unsigned live = 0;
         for (std::size_t i = n; i-- > 0;) {
+            if (insts[i].op == Op::ParallelCopy) {
+                for (const CopyEntry& ce : par_copies[insts[i].ctl]) {
+                    if (in_q(ce.dst)) {
+                        writes_q[i] |= static_cast<uint8_t>((ce.mask << (ce.dst.n & 3)) & 0xf);
+                    }
+                    if (in_q(ce.src.reg)) {
+                        reads_q[i] = 1;
+                    }
+                }
+                live = 0;
+                chained[i] = false;
+                continue;
+            }
             Refs(insts[i], refs);
             unsigned d = 0, u = 0;
             for (const Ref& r : refs) {
@@ -4618,10 +5577,21 @@ void Lowering::SpillQuad(uint32_t q) {
         }
         Inst inst = insts[i];
         if (reads_q[i] || writes_q[i]) {
-            Refs(inst, refs);
-            for (const Ref& r : refs) {
-                if (in_q(*r.reg)) {
-                    r.reg->n = static_cast<uint16_t>(4 * tc + (r.reg->n & 3));
+            if (inst.op == Op::ParallelCopy) {
+                for (CopyEntry& ce : par_copies[inst.ctl]) {
+                    if (in_q(ce.dst)) {
+                        ce.dst.n = static_cast<uint16_t>(4 * tc + (ce.dst.n & 3));
+                    }
+                    if (in_q(ce.src.reg)) {
+                        ce.src.reg.n = static_cast<uint16_t>(4 * tc + (ce.src.reg.n & 3));
+                    }
+                }
+            } else {
+                Refs(inst, refs);
+                for (const Ref& r : refs) {
+                    if (in_q(*r.reg)) {
+                        r.reg->n = static_cast<uint16_t>(4 * tc + (r.reg->n & 3));
+                    }
                 }
             }
             written |= writes_q[i];
@@ -4713,34 +5683,68 @@ void Lowering::Allocate() {
 }
 
 void Lowering::AllocatePairs() {
-    // Linear scan as Allocate, over register pairs: a split quad's halves each take any free
-    // pair, a whole quad two neighbouring free pairs. An even base is all a quad needs: the wide
-    // unified-store source numbers registers in 64-bit units, and a read's result starts on a
-    // 64-bit boundary.
+    // Linear scan as Allocate, over register pairs and single scalar registers: a whole quad
+    // takes two neighbouring free pairs, a two-lane half takes one pair, and a single-lane
+    // scalar half whose ops all accept odd/even placement packs into either lane of a pair.
     const std::size_t words = (insts.size() + 63) / 64;
     struct Slot {
         Reg base;
-        std::vector<uint64_t> taken;
+        std::vector<uint64_t> taken[2];
     };
     std::vector<std::vector<Slot>> slots(classes.size());
-    // Each primary attribute's last reference, read or write (the colour's pack into pa0 at
-    // the end), four registers from the one an operand names: an input pair is busy until then.
+    // Each primary attribute's first/last reference (precise reads + writes), and each
+    // output register's first/last reference so dead inputs and pre-epilogue VS outputs
+    // can be reused as scratch without inflating register counts.
     std::array<std::size_t, 128> pa_last;
+    std::array<std::size_t, 128> pa_first;
+    std::array<std::size_t, 128> o_last;
+    std::array<std::size_t, 128> o_first;
     pa_last.fill(SIZE_MAX);
+    pa_first.fill(SIZE_MAX);
+    o_last.fill(SIZE_MAX);
+    o_first.fill(SIZE_MAX);
     {
         RefList refs;
-        for (std::size_t i = 0; i < insts.size(); i++) {
-            Refs(insts[i], refs);
-            for (const Ref& r : refs) {
-                if (r.reg->bank == Bank::PrimAttr) {
-                    for (unsigned k = 0; k < 4 && r.reg->n + k < pa_last.size(); k++) {
-                        pa_last[r.reg->n + k] = i;
-                    }
+        auto mark_phys = [&](const Reg& r, uint8_t regs, std::size_t i) {
+            if (r.bank != Bank::PrimAttr && r.bank != Bank::Output) {
+                return;
+            }
+            auto& fl = (r.bank == Bank::PrimAttr) ? pa_first : o_first;
+            auto& ll = (r.bank == Bank::PrimAttr) ? pa_last : o_last;
+            for (unsigned k = 0; k < 4 && r.n + k < ll.size(); k++) {
+                if ((regs >> k) & 1u) {
+                    ll[r.n + k] = i;
+                    fl[r.n + k] = std::min(fl[r.n + k], i);
                 }
             }
+        };
+        for (std::size_t i = 0; i < insts.size(); i++) {
+            Inst& inst = insts[i];
+            if (inst.op == Op::ParallelCopy) {
+                for (const CopyEntry& ce : par_copies[inst.ctl]) {
+                    if (ce.dst.bank == Bank::PrimAttr || ce.dst.bank == Bank::Output) {
+                        mark_phys(ce.dst, ce.mask, i);
+                    }
+                    if (ce.src.reg.bank == Bank::PrimAttr || ce.src.reg.bank == Bank::Output) {
+                        mark_phys(ce.src.reg, SwizzleRegs(ce.src, ce.mask), i);
+                    }
+                }
+                continue;
+            }
+            Refs(inst, refs);
+            for (const Ref& r : refs) {
+                if (r.def && (r.reg->bank == Bank::PrimAttr || r.reg->bank == Bank::Output)) {
+                    const uint8_t wmask =
+                        inst.op == Op::Lda32
+                            ? static_cast<uint8_t>((1u << std::min<unsigned>(inst.u[1], 4)) - 1)
+                        : inst.op == Op::Sample2D ? inst.dst.mask
+                                                  : WriteLanes(inst, Reg{r.reg->bank, 0});
+                    mark_phys(*r.reg, wmask, i);
+                }
+            }
+            PreciseReads(inst, refs, [&](const Reg& r, uint8_t regs) { mark_phys(r, regs, i); });
         }
-        // A loop reads its inputs again each round: an input referenced inside a loop (a
-        // label and a later branch back to it) is busy until that branch.
+        // A loop reads/writes its inputs/outputs again each round: extend live bounds over loops.
         std::map<int, std::size_t> label_at;
         std::vector<std::pair<std::size_t, std::size_t>> loops; // (top, back branch)
         for (std::size_t i = 0; i < insts.size(); i++) {
@@ -4753,58 +5757,193 @@ void Lowering::AllocatePairs() {
                 }
             }
         }
-        std::array<std::size_t, 128> pa_first;
-        pa_first.fill(SIZE_MAX);
-        for (std::size_t i = 0; i < insts.size() && !loops.empty(); i++) {
-            Refs(insts[i], refs);
-            for (const Ref& r : refs) {
-                if (r.reg->bank == Bank::PrimAttr) {
-                    for (unsigned k = 0; k < 4 && r.reg->n + k < pa_first.size(); k++) {
-                        pa_first[r.reg->n + k] = std::min(pa_first[r.reg->n + k], i);
-                    }
-                }
-            }
-        }
         for (std::size_t k = 0; k < pa_last.size(); k++) {
             for (const auto& [top, back] : loops) {
                 if (pa_last[k] != SIZE_MAX && pa_first[k] <= back && pa_last[k] >= top &&
                     pa_last[k] < back) {
                     pa_last[k] = back;
                 }
+                if (o_first[k] != SIZE_MAX && o_first[k] <= back && o_last[k] >= top &&
+                    o_first[k] > top) {
+                    o_first[k] = top;
+                }
             }
         }
     }
     for (std::size_t c = 0; c < classes.size(); c++) {
-        if (classes[c].bank != Bank::Temp && classes[c].bank != Bank::PrimAttr) {
-            Fail("pairs: a class of temporaries or primary attributes only");
+        if (classes[c].bank != Bank::Temp && classes[c].bank != Bank::PrimAttr &&
+            classes[c].bank != Bank::Output) {
+            Fail("pairs: a class of temporaries, primary attributes or outputs only");
         }
         for (uint32_t r = classes[c].first; r + 2 <= classes[c].end; r += 2) {
-            Slot slot{Reg{classes[c].bank, static_cast<uint16_t>(r)}, std::vector<uint64_t>(words, 0)};
-            if (classes[c].inputs) {
-                std::size_t last = SIZE_MAX;
-                for (const uint32_t k : {r, r + 1}) {
-                    if (pa_last[k] != SIZE_MAX) {
-                        last = last == SIZE_MAX ? pa_last[k] : std::max(last, pa_last[k]);
+            Slot slot{Reg{classes[c].bank, static_cast<uint16_t>(r)},
+                      {std::vector<uint64_t>(words, 0), std::vector<uint64_t>(words, 0)}};
+            if (classes[c].bank == Bank::PrimAttr && classes[c].inputs) {
+                for (int lane = 0; lane < 2; lane++) {
+                    const std::size_t last = pa_last[r + lane];
+                    for (std::size_t i = 0; last != SIZE_MAX && i <= last; i++) {
+                        slot.taken[lane][i / 64] |= 1ull << (i % 64);
                     }
                 }
-                for (std::size_t i = 0; last != SIZE_MAX && i <= last; i++) {
-                    slot.taken[i / 64] |= 1ull << (i % 64);
+            } else if (classes[c].bank == Bank::Output) {
+                for (int lane = 0; lane < 2; lane++) {
+                    const std::size_t first = o_first[r + lane];
+                    for (std::size_t i = first; first != SIZE_MAX && i < insts.size(); i++) {
+                        slot.taken[lane][i / 64] |= 1ull << (i % 64);
+                    }
                 }
             }
             slots[c].push_back(std::move(slot));
         }
     }
+
+    // Identify split halves that only ever touch lane x and only appear in instructions
+    // that support odd/even single-register placement (SingleNum or scalar DoubledNum).
+    scalar_half.assign(quad_count, {false, false});
+    if (!last_phase_alone && live.rows == insts.size() && live.qwords > 0) {
+        const uint32_t qwords = live.qwords;
+        std::vector<uint64_t> lane1_used[2] = {std::vector<uint64_t>(qwords, 0),
+                                               std::vector<uint64_t>(qwords, 0)};
+        for (std::size_t i = 0; i < insts.size(); i++) {
+            for (uint32_t w = 0; w < qwords; w++) {
+                lane1_used[0][w] |= uses.Lane(i, 1)[w] | defs.Lane(i, 1)[w] |
+                                    live.Lane(i, 1)[w] | live_in.Lane(i, 1)[w];
+                lane1_used[1][w] |= uses.Lane(i, 3)[w] | defs.Lane(i, 3)[w] |
+                                    live.Lane(i, 3)[w] | live_in.Lane(i, 3)[w];
+            }
+        }
+        for (uint32_t q = 0; q < quad_count; q++) {
+            if (!split[q]) {
+                continue;
+            }
+            for (uint32_t h = 0; h < 2; h++) {
+                if (halves[q][h].start != SIZE_MAX &&
+                    ((lane1_used[h][q / 64] >> (q % 64)) & 1ull) == 0) {
+                    scalar_half[q][h] = true;
+                }
+            }
+        }
+        RefList refs;
+        for (Inst& inst : insts) {
+            Refs(inst, refs);
+            for (const Ref& r : refs) {
+                if (!IsVirtual(*r.reg)) {
+                    continue;
+                }
+                const uint32_t q = QuadOf(*r.reg);
+                const uint32_t h = (r.reg->n & 3u) >> 1;
+                if (!scalar_half[q][h]) {
+                    continue;
+                }
+                if ((r.reg->n & 1u) != 0) {
+                    scalar_half[q][h] = false;
+                    continue;
+                }
+                bool ok = false;
+                switch (inst.op) {
+                case Op::Bitwise:
+                case Op::MadI32:
+                case Op::MadI16:
+                case Op::DepthF:
+                case Op::Sta32:
+                    ok = true;
+                    break;
+                case Op::Lda32:
+                    ok = !r.def;
+                    break;
+                case Op::Test: {
+                    const auto talu = static_cast<TestAlu>(inst.ctl);
+                    if (talu == TestAlu::ISub32 || talu == TestAlu::Xor || talu == TestAlu::Or) {
+                        ok = true;
+                    } else {
+                        ok = &inst.src[0].reg == r.reg && &inst.src[1].reg != r.reg &&
+                             inst.u[2] == 0 && inst.b[0];
+                    }
+                    break;
+                }
+                case Op::PackS16:
+                    ok = r.def || inst.u[0] == 0;
+                    break;
+                case Op::PackU8:
+                    ok = r.def;
+                    break;
+                case Op::UnpackInt:
+                    ok = r.def || ((inst.u[1] == 3 || inst.u[1] == 4) && inst.u[0] == 0);
+                    break;
+                case Op::MoveInternal:
+                    if (r.def) {
+                        ok = inst.dst.mask == 0x1 && inst.src[0].swz[0] <= Ch::W;
+                    } else {
+                        ok = (inst.dst.mask & ~0x3u) == 0;
+                        for (int l = 0; l < 2 && ok; l++) {
+                            if ((inst.dst.mask >> l) & 1) {
+                                ok = inst.src[0].swz[l] == Ch::X;
+                            }
+                        }
+                    }
+                    break;
+                case Op::Vec: {
+                    const auto vop = static_cast<VecOp>(inst.u[0]);
+                    if (vop == VecOp::Dsx || vop == VecOp::Dsy || vop == VecOp::Dp) {
+                        ok = false;
+                        break;
+                    }
+                    if (r.def) {
+                        ok = inst.dst.mask == 0x1 && inst.src[1].swz[0] <= Ch::W;
+                    } else {
+                        const Src& s = (&inst.src[0].reg == r.reg) ? inst.src[0] : inst.src[1];
+                        ok = (inst.dst.mask & ~0x3u) == 0;
+                        for (int l = 0; l < 2 && ok; l++) {
+                            if ((inst.dst.mask >> l) & 1) {
+                                ok = s.swz[l] == Ch::X || s.swz[l] > Ch::W;
+                            }
+                        }
+                    }
+                    break;
+                }
+                case Op::Mad2:
+                    if (r.def) {
+                        ok = inst.dst.mask == 0x1 && inst.src[0].swz[0] <= Ch::Y &&
+                             inst.src[1].swz[0] <= Ch::Y && inst.src[2].swz[0] <= Ch::Y;
+                    } else {
+                        const Src& s = (&inst.src[0].reg == r.reg) ? inst.src[0]
+                                       : (&inst.src[1].reg == r.reg) ? inst.src[1]
+                                                                     : inst.src[2];
+                        ok = (inst.dst.mask & ~0x3u) == 0;
+                        for (int l = 0; l < 2 && ok; l++) {
+                            if ((inst.dst.mask >> l) & 1) {
+                                ok = s.swz[l] == Ch::X;
+                            }
+                        }
+                    }
+                    break;
+                case Op::Comp:
+                    ok = r.def ? (inst.dst.mask == 0x1) : (inst.u[1] == 0);
+                    break;
+                default:
+                    ok = false;
+                    break;
+                }
+                if (!ok) {
+                    scalar_half[q][h] = false;
+                }
+            }
+        }
+    }
+
     struct Unit {
         Interval* iv;
-        uint32_t regs; // 4 a whole quad, 2 a pair
+        uint32_t regs; // 4 a whole quad, 2 a pair, 1 a scalar
         uint16_t first; // its first virtual register
     };
     std::vector<Unit> units;
+    units.reserve(quad_count * 2);
     for (uint32_t q = 0; q < quad_count; q++) {
         if (split[q]) {
             for (uint32_t h = 0; h < 2; h++) {
                 if (halves[q][h].start != SIZE_MAX) {
-                    units.push_back({&halves[q][h], 2, static_cast<uint16_t>(q * 4 + h * 2)});
+                    units.push_back({&halves[q][h], scalar_half[q][h] ? 1u : 2u,
+                                     static_cast<uint16_t>(q * 4 + h * 2)});
                 }
             }
         } else if (intervals[q].start != SIZE_MAX) {
@@ -4855,37 +5994,126 @@ void Lowering::AllocatePairs() {
             }
         }
     }
-    const auto free_over = [&](const Slot& s, const Interval& iv) {
+    const auto free_lane = [&](const Slot& s, int lane, const Interval& iv) {
         for (std::size_t w = 0; w < words; w++) {
-            if ((s.taken[w] & iv.active[w]) != 0) {
+            if ((s.taken[lane][w] & iv.active[w]) != 0) {
                 return false;
             }
         }
         return true;
     };
-    const auto take = [&](Slot& s, const Interval& iv) {
+    const auto free_pair = [&](const Slot& s, const Interval& iv) {
         for (std::size_t w = 0; w < words; w++) {
-            s.taken[w] |= iv.active[w];
+            if (((s.taken[0][w] | s.taken[1][w]) & iv.active[w]) != 0) {
+                return false;
+            }
+        }
+        return true;
+    };
+    const auto take_lane = [&](Slot& s, int lane, const Interval& iv) {
+        for (std::size_t w = 0; w < words; w++) {
+            s.taken[lane][w] |= iv.active[w];
         }
     };
+    const auto take_pair = [&](Slot& s, const Interval& iv) {
+        for (std::size_t w = 0; w < words; w++) {
+            s.taken[0][w] |= iv.active[w];
+            s.taken[1][w] |= iv.active[w];
+        }
+    };
+
+    // Build flat copy-coalescing hints indexed by virtual pair (reg.n / 2).
+    const std::size_t num_pairs = quad_count * 2;
+    std::vector<std::vector<uint16_t>> hints(num_pairs);
+    for (const Inst& inst : insts) {
+        const bool pair_mv = inst.dst.mask == 0x3 && inst.src[0].swz == XYZW;
+        const bool scalar_mv = inst.dst.mask == 0x1 && inst.src[0].swz[0] == Ch::X;
+        if (inst.op == Op::MoveInternal && inst.pred == Pred::None && (pair_mv || scalar_mv) &&
+            inst.src[0].mod == Mod::None &&
+            inst.dst.reg.bank == Bank::Virtual && inst.src[0].reg.bank == Bank::Virtual &&
+            (inst.dst.reg.n & 1) == 0 && (inst.src[0].reg.n & 1) == 0 &&
+            inst.dst.reg.n != inst.src[0].reg.n) {
+            const uint16_t dp = static_cast<uint16_t>(inst.dst.reg.n >> 1);
+            const uint16_t sp = static_cast<uint16_t>(inst.src[0].reg.n >> 1);
+            if (dp < num_pairs && sp < num_pairs) {
+                hints[dp].push_back(sp);
+                hints[sp].push_back(dp);
+            }
+        }
+    }
+    std::vector<std::optional<Reg>> placed_home(num_pairs);
     for (const Unit& u : units) {
         Interval& iv = *u.iv;
         bool placed = false;
+        const uint16_t p_idx = static_cast<uint16_t>(u.first >> 1);
+        if (u.regs <= 2 && p_idx < num_pairs && !hints[p_idx].empty()) {
+            for (const uint16_t partner : hints[p_idx]) {
+                if (!placed_home[partner]) {
+                    continue;
+                }
+                const Reg want = *placed_home[partner];
+                if (u.regs == 2 && (want.n & 1u) != 0) {
+                    continue;
+                }
+                const uint16_t base_n = static_cast<uint16_t>(want.n & ~1u);
+                const int lane = static_cast<int>(want.n & 1u);
+                for (std::size_t c = 0; c < classes.size() && !placed; c++) {
+                    if (classes[c].bank != want.bank || iv.end >= classes[c].until ||
+                        (iv.temp_only && classes[c].bank != Bank::Temp) ||
+                        (iv.temp_or_pa && classes[c].bank == Bank::Output)) {
+                        continue;
+                    }
+                    for (Slot& sl : slots[c]) {
+                        if (sl.base.n != base_n) {
+                            continue;
+                        }
+                        if (u.regs == 1 ? free_lane(sl, lane, iv) : free_pair(sl, iv)) {
+                            if (u.regs == 1) {
+                                take_lane(sl, lane, iv);
+                                iv.home = want;
+                            } else {
+                                take_pair(sl, iv);
+                                iv.home = sl.base;
+                            }
+                            placed = true;
+                            if (classes[c].bank == Bank::PrimAttr && !classes[c].inputs) {
+                                spilled++;
+                            }
+                            break;
+                        }
+                    }
+                }
+                if (placed) {
+                    break;
+                }
+            }
+        }
         for (std::size_t c = 0; c < classes.size() && !placed; c++) {
-            if (iv.end >= classes[c].until || (iv.temp_only && classes[c].bank != Bank::Temp)) {
+            if (iv.end >= classes[c].until || (iv.temp_only && classes[c].bank != Bank::Temp) ||
+                (iv.temp_or_pa && classes[c].bank == Bank::Output)) {
                 continue;
             }
             std::vector<Slot>& ss = slots[c];
             for (std::size_t k = 0; k < ss.size() && !placed; k++) {
-                if (u.regs == 2) {
-                    if (free_over(ss[k], iv)) {
-                        take(ss[k], iv);
+                if (u.regs == 1) {
+                    for (int lane = 0; lane < 2; lane++) {
+                        if (free_lane(ss[k], lane, iv)) {
+                            take_lane(ss[k], lane, iv);
+                            iv.home = Reg{ss[k].base.bank,
+                                          static_cast<uint16_t>(ss[k].base.n + lane)};
+                            placed = true;
+                            break;
+                        }
+                    }
+                } else if (u.regs == 2) {
+                    if (free_pair(ss[k], iv)) {
+                        take_pair(ss[k], iv);
                         iv.home = ss[k].base;
                         placed = true;
                     }
-                } else if (k + 1 < ss.size() && free_over(ss[k], iv) && free_over(ss[k + 1], iv)) {
-                    take(ss[k], iv);
-                    take(ss[k + 1], iv);
+                } else if (k + 1 < ss.size() && free_pair(ss[k], iv) && free_pair(ss[k + 1], iv)) {
+                    take_pair(ss[k], iv);
+                    take_pair(ss[k + 1], iv);
                     iv.home = ss[k].base;
                     placed = true;
                 }
@@ -4898,10 +6126,2122 @@ void Lowering::AllocatePairs() {
             SpillOrFail(iv, "register budget: " + std::to_string(peak_live) + " registers live at " +
                  std::to_string(peak_at) + " (" + std::to_string(units.size()) + " units)");
         }
+        if (p_idx < num_pairs) {
+            placed_home[p_idx] = *iv.home;
+            if (u.regs == 4 && static_cast<std::size_t>(p_idx) + 1 < num_pairs) {
+                placed_home[p_idx + 1] = Reg{iv.home->bank, static_cast<uint16_t>(iv.home->n + 2)};
+            }
+        }
         if (iv.home->bank == Bank::Temp) {
             temp_count = std::max<uint32_t>(temp_count, iv.home->n + u.regs);
-        } else {
+        } else if (iv.home->bank == Bank::PrimAttr) {
             pa_count = std::max<uint32_t>(pa_count, iv.home->n + u.regs);
+        }
+    }
+
+    // Materialize scalar virtual halves placed in odd physical registers into their concrete
+    // physical registers (rewriting pair-addressed ops to even base + lane 1).
+    auto odd_home = [&](Reg r) -> std::optional<Reg> {
+        if (!IsVirtual(r)) {
+            return std::nullopt;
+        }
+        const uint32_t q = QuadOf(r);
+        const uint32_t h = (r.n & 3u) >> 1;
+        if (q < scalar_half.size() && scalar_half[q][h] && halves[q][h].home &&
+            (halves[q][h].home->n & 1u) != 0) {
+            return halves[q][h].home;
+        }
+        return std::nullopt;
+    };
+    const auto bcast_x = [](Swizzle& s) {
+        const Ch c = s[0];
+        s = {c, c, c, c};
+    };
+    for (Inst& inst : insts) {
+        switch (inst.op) {
+        case Op::Bitwise:
+            if (auto h = odd_home(inst.reg[0])) inst.reg[0] = *h;
+            for (IOp& o : inst.iop) {
+                if (!o.imm) {
+                    if (auto h = odd_home(o.reg)) o.reg = *h;
+                }
+            }
+            break;
+        case Op::MadI32:
+            if (auto h = odd_home(inst.reg[0])) inst.reg[0] = *h;
+            if (auto h = odd_home(inst.reg[1])) inst.reg[1] = *h;
+            if (inst.ctl == 1) {
+                for (IOp& o : inst.iop) {
+                    if (!o.imm) {
+                        if (auto h = odd_home(o.reg)) o.reg = *h;
+                    }
+                }
+            } else {
+                if (auto h = odd_home(inst.src[0].reg)) inst.src[0].reg = *h;
+                if (inst.b[0]) {
+                    if (auto h = odd_home(inst.iop[0].reg)) inst.iop[0].reg = *h;
+                }
+            }
+            break;
+        case Op::MadI16:
+            if (auto h = odd_home(inst.reg[0])) inst.reg[0] = *h;
+            if (auto h = odd_home(inst.reg[1])) inst.reg[1] = *h;
+            if (auto h = odd_home(inst.src[0].reg)) inst.src[0].reg = *h;
+            if (!inst.iop[0].imm) {
+                if (auto h = odd_home(inst.iop[0].reg)) inst.iop[0].reg = *h;
+            }
+            break;
+        case Op::DepthF:
+            if (auto h = odd_home(inst.reg[0])) inst.reg[0] = *h;
+            break;
+        case Op::LoadSaIndexed:
+            if (auto h = odd_home(inst.reg[1])) inst.reg[1] = *h;
+            break;
+        case Op::Lda32:
+            if (auto h = odd_home(inst.reg[1])) inst.reg[1] = *h;
+            if (inst.b[0]) {
+                if (auto h = odd_home(inst.src[0].reg)) inst.src[0].reg = *h;
+            }
+            break;
+        case Op::Sta32:
+            if (auto h = odd_home(inst.reg[0])) inst.reg[0] = *h;
+            if (auto h = odd_home(inst.reg[1])) inst.reg[1] = *h;
+            if (inst.b[0]) {
+                if (auto h = odd_home(inst.src[0].reg)) inst.src[0].reg = *h;
+            }
+            break;
+        case Op::PackU8:
+            if (auto h = odd_home(inst.reg[0])) inst.reg[0] = *h;
+            break;
+        case Op::PackS16:
+            if (auto h = odd_home(inst.reg[0])) inst.reg[0] = *h;
+            if (auto h = odd_home(inst.reg[1])) {
+                inst.reg[1] = Reg{h->bank, static_cast<uint16_t>(h->n & ~1u)};
+                inst.u[0] = 1;
+            }
+            break;
+        case Op::UnpackInt:
+            if (auto h = odd_home(inst.reg[0])) inst.reg[0] = *h;
+            if (auto h = odd_home(inst.reg[1])) {
+                inst.reg[1] = Reg{h->bank, static_cast<uint16_t>(h->n & ~1u)};
+                inst.u[0] = 2;
+            }
+            break;
+        case Op::Test: {
+            const auto talu = static_cast<TestAlu>(inst.ctl);
+            if (talu == TestAlu::ISub32 || talu == TestAlu::Xor || talu == TestAlu::Or) {
+                if (auto h = odd_home(inst.src[0].reg)) inst.src[0].reg = *h;
+                if (auto h = odd_home(inst.src[1].reg)) inst.src[1].reg = *h;
+            } else if (auto h = odd_home(inst.src[0].reg)) {
+                inst.src[0].reg = Reg{h->bank, static_cast<uint16_t>(h->n & ~1u)};
+                inst.u[2] = 1;
+            }
+            break;
+        }
+        case Op::MoveInternal:
+            if (auto h = odd_home(inst.dst.reg)) {
+                inst.dst.reg = Reg{h->bank, static_cast<uint16_t>(h->n & ~1u)};
+                inst.dst.mask = 0x2;
+                bcast_x(inst.src[0].swz);
+            }
+            if (auto h = odd_home(inst.src[0].reg)) {
+                inst.src[0].reg = Reg{h->bank, static_cast<uint16_t>(h->n & ~1u)};
+                inst.src[0].swz = YYYY;
+            }
+            break;
+        case Op::Vec:
+            if (auto h = odd_home(inst.dst.reg)) {
+                inst.dst.reg = Reg{h->bank, static_cast<uint16_t>(h->n & ~1u)};
+                inst.dst.mask = 0x2;
+                bcast_x(inst.src[0].swz);
+                bcast_x(inst.src[1].swz);
+            }
+            for (int k = 0; k < 2; k++) {
+                if (auto h = odd_home(inst.src[k].reg)) {
+                    inst.src[k].reg = Reg{h->bank, static_cast<uint16_t>(h->n & ~1u)};
+                    for (Ch& ch : inst.src[k].swz) {
+                        if (ch == Ch::X) {
+                            ch = Ch::Y;
+                        }
+                    }
+                }
+            }
+            break;
+        case Op::Mad2:
+            if (auto h = odd_home(inst.dst.reg)) {
+                inst.dst.reg = Reg{h->bank, static_cast<uint16_t>(h->n & ~1u)};
+                inst.dst.mask = 0x2;
+                bcast_x(inst.src[0].swz);
+                bcast_x(inst.src[1].swz);
+                bcast_x(inst.src[2].swz);
+            }
+            for (int k = 0; k < 3; k++) {
+                if (auto h = odd_home(inst.src[k].reg)) {
+                    inst.src[k].reg = Reg{h->bank, static_cast<uint16_t>(h->n & ~1u)};
+                    inst.src[k].swz = YYYY;
+                }
+            }
+            break;
+        case Op::Comp:
+            if (auto h = odd_home(inst.dst.reg)) {
+                inst.dst.reg = Reg{h->bank, static_cast<uint16_t>(h->n & ~1u)};
+                inst.dst.mask = 0x2;
+            }
+            if (auto h = odd_home(inst.src[0].reg)) {
+                inst.src[0].reg = Reg{h->bank, static_cast<uint16_t>(h->n & ~1u)};
+                inst.u[1] = 1;
+            }
+            break;
+        default:
+            break;
+        }
+    }
+}
+
+void Lowering::AllocateGraph() {
+    // Generalized Iterated Register Coalescing (George-Appel IRC + SRH heterogeneous width
+    // squeeze) over 1-, 2-, and 4-register virtual units with exact CFG physical PA/Output
+    // dataflow liveness, per-lane copy-aware physical interference, precolored PA/Output
+    // affinity, conservative Briggs coalescing, biased coloring, and occupancy-aware packing.
+    const std::size_t n = insts.size();
+    const std::size_t words = (n + 63) / 64;
+
+    // 1. Discover loops, CFG successors, and exact physical PrimAttr/Output backward liveness.
+    std::vector<std::size_t> label_at;
+    std::vector<uint8_t> loop_depth(n, 0);
+    for (std::size_t i = 0; i < n; i++) {
+        if (insts[i].op == Op::Label) {
+            const auto lbl = static_cast<std::size_t>(insts[i].label);
+            if (lbl >= label_at.size()) {
+                label_at.resize(lbl + 1, SIZE_MAX);
+            }
+            label_at[lbl] = i;
+        }
+    }
+    for (std::size_t i = 0; i < n; i++) {
+        if (insts[i].op == Op::Br) {
+            const auto lbl = static_cast<std::size_t>(insts[i].label);
+            if (lbl < label_at.size() && label_at[lbl] <= i) {
+                for (std::size_t k = label_at[lbl]; k <= i; k++) {
+                    if (loop_depth[k] < 4) {
+                        loop_depth[k]++;
+                    }
+                }
+            }
+        }
+    }
+    const auto successors = [&](std::size_t i, std::size_t out[2]) -> int {
+        int count = 0;
+        const Inst& inst = insts[i];
+        if (inst.op == Op::Br) {
+            const auto lbl = static_cast<std::size_t>(inst.label);
+            if (lbl >= label_at.size() || label_at[lbl] == SIZE_MAX) {
+                Fail("branch to an unbound label");
+            }
+            out[count++] = label_at[lbl];
+            if (inst.pred == Pred::None) {
+                return count;
+            }
+        }
+        if (i + 1 < n) {
+            out[count++] = i + 1;
+        }
+        return count;
+    };
+
+    using PhysMask = std::array<uint64_t, 2>; // 128 registers per physical bank
+    auto pm_set = [](PhysMask& m, uint16_t reg) {
+        if (reg < 128u) {
+            m[reg >> 6] |= 1ull << (reg & 63u);
+        }
+    };
+    auto pm_test = [](const PhysMask& m, uint16_t reg) -> bool {
+        return reg < 128u && ((m[reg >> 6] >> (reg & 63u)) & 1ull) != 0;
+    };
+
+    std::vector<PhysMask> pa_uses(n), pa_defs(n), pa_writes(n), pa_live(n), pa_live_in(n);
+    std::vector<PhysMask> o_uses(n), o_defs(n), o_writes(n), o_live(n), o_live_in(n);
+    PhysMask pa_ever_written{}, o_ever_written{};
+    {
+        RefList refs;
+        for (std::size_t i = 0; i < n; i++) {
+            Inst& inst = insts[i];
+            if (inst.op == Op::ParallelCopy) {
+                for (const CopyEntry& ce : par_copies[inst.ctl]) {
+                    if (ce.dst.bank == Bank::PrimAttr || ce.dst.bank == Bank::Output) {
+                        auto& d_arr = (ce.dst.bank == Bank::PrimAttr) ? pa_defs[i] : o_defs[i];
+                        auto& w_arr = (ce.dst.bank == Bank::PrimAttr) ? pa_writes[i] : o_writes[i];
+                        auto& ew = (ce.dst.bank == Bank::PrimAttr) ? pa_ever_written : o_ever_written;
+                        for (unsigned k = 0; k < 4; k++) {
+                            if ((ce.mask >> k) & 1u) {
+                                pm_set(d_arr, static_cast<uint16_t>(ce.dst.n + k));
+                                pm_set(w_arr, static_cast<uint16_t>(ce.dst.n + k));
+                                pm_set(ew, static_cast<uint16_t>(ce.dst.n + k));
+                            }
+                        }
+                    }
+                    if (ce.src.reg.bank == Bank::PrimAttr || ce.src.reg.bank == Bank::Output) {
+                        auto& u_arr = (ce.src.reg.bank == Bank::PrimAttr) ? pa_uses[i] : o_uses[i];
+                        const uint8_t regs = SwizzleRegs(ce.src, ce.mask);
+                        for (unsigned k = 0; k < 4; k++) {
+                            if ((regs >> k) & 1u) {
+                                pm_set(u_arr, static_cast<uint16_t>(ce.src.reg.n + k));
+                            }
+                        }
+                    }
+                }
+                continue;
+            }
+            Refs(inst, refs);
+            for (const Ref& r : refs) {
+                if (!r.def || (r.reg->bank != Bank::PrimAttr && r.reg->bank != Bank::Output)) {
+                    continue;
+                }
+                const uint8_t wmask =
+                    inst.op == Op::Lda32
+                        ? static_cast<uint8_t>((1u << std::min<unsigned>(inst.u[1], 4)) - 1)
+                    : inst.op == Op::Sample2D ? inst.dst.mask
+                    : inst.op == Op::PackF16  ? uint8_t{0x3}
+                                              : WriteLanes(inst, Reg{r.reg->bank, 0});
+                auto& d_arr = (r.reg->bank == Bank::PrimAttr) ? pa_defs[i] : o_defs[i];
+                auto& u_arr = (r.reg->bank == Bank::PrimAttr) ? pa_uses[i] : o_uses[i];
+                auto& w_arr = (r.reg->bank == Bank::PrimAttr) ? pa_writes[i] : o_writes[i];
+                auto& ew = (r.reg->bank == Bank::PrimAttr) ? pa_ever_written : o_ever_written;
+                for (unsigned k = 0; k < 4; k++) {
+                    if ((wmask >> k) & 1u) {
+                        const uint16_t reg = static_cast<uint16_t>(r.reg->n + k);
+                        pm_set(w_arr, reg);
+                        pm_set(ew, reg);
+                        if (inst.pred == Pred::None &&
+                            !(inst.op == Op::PackF16 && inst.dst.mask != 0xf)) {
+                            pm_set(d_arr, reg);
+                        } else {
+                            pm_set(u_arr, reg);
+                        }
+                    }
+                }
+            }
+            PreciseReads(inst, refs, [&](const Reg& r, uint8_t regs) {
+                if (r.bank != Bank::PrimAttr && r.bank != Bank::Output) {
+                    return;
+                }
+                auto& u_arr = (r.bank == Bank::PrimAttr) ? pa_uses[i] : o_uses[i];
+                for (unsigned k = 0; k < 4; k++) {
+                    if ((regs >> k) & 1u) {
+                        pm_set(u_arr, static_cast<uint16_t>(r.n + k));
+                    }
+                }
+            });
+        }
+        // Backward dataflow for PrimAttr and Output registers.
+        for (bool changed = true; changed;) {
+            changed = false;
+            for (std::size_t i = n; i-- > 0;) {
+                std::size_t succ[2];
+                const int cnt = successors(i, succ);
+                PhysMask po_out{}, oo_out{};
+                if (cnt == 0) {
+                    po_out = pa_ever_written;
+                    oo_out = o_ever_written;
+                } else {
+                    for (int s = 0; s < cnt; s++) {
+                        po_out[0] |= pa_live_in[succ[s]][0];
+                        po_out[1] |= pa_live_in[succ[s]][1];
+                        oo_out[0] |= o_live_in[succ[s]][0];
+                        oo_out[1] |= o_live_in[succ[s]][1];
+                    }
+                }
+                for (int w = 0; w < 2; w++) {
+                    if (po_out[w] != pa_live[i][w]) {
+                        pa_live[i][w] = po_out[w];
+                        changed = true;
+                    }
+                    const uint64_t pin = pa_uses[i][w] | (po_out[w] & ~pa_defs[i][w]);
+                    if (pin != pa_live_in[i][w]) {
+                        pa_live_in[i][w] = pin;
+                        changed = true;
+                    }
+                    if (oo_out[w] != o_live[i][w]) {
+                        o_live[i][w] = oo_out[w];
+                        changed = true;
+                    }
+                    const uint64_t oin = o_uses[i][w] | (oo_out[w] & ~o_defs[i][w]);
+                    if (oin != o_live_in[i][w]) {
+                        o_live_in[i][w] = oin;
+                        changed = true;
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Flatten physical register classes into indexed pairs & single lanes, with lookup table.
+    struct PhysSlot {
+        Reg base;
+        std::size_t cls = 0;
+        bool next_same_class = false;
+    };
+    std::vector<PhysSlot> pslots;
+    std::vector<std::pair<std::size_t, std::size_t>> class_slot_range(classes.size());
+    std::array<uint32_t, 128> pa_col, o_col;
+    pa_col.fill(UINT32_MAX);
+    o_col.fill(UINT32_MAX);
+    for (std::size_t c = 0; c < classes.size(); c++) {
+        if (classes[c].bank != Bank::Temp && classes[c].bank != Bank::PrimAttr &&
+            classes[c].bank != Bank::Output) {
+            Fail("graph: a class of temporaries, primary attributes or outputs only");
+        }
+        const std::size_t begin_s = pslots.size();
+        for (uint32_t r = classes[c].first; r + 2 <= classes[c].end; r += 2) {
+            const uint32_t col0 = static_cast<uint32_t>(pslots.size() * 2);
+            if (classes[c].bank == Bank::PrimAttr && r + 1 < 128u) {
+                if (pa_col[r] == UINT32_MAX) pa_col[r] = col0;
+                if (pa_col[r + 1] == UINT32_MAX) pa_col[r + 1] = col0 + 1;
+            } else if (classes[c].bank == Bank::Output && r + 1 < 128u) {
+                if (o_col[r] == UINT32_MAX) o_col[r] = col0;
+                if (o_col[r + 1] == UINT32_MAX) o_col[r + 1] = col0 + 1;
+            }
+            pslots.push_back(PhysSlot{Reg{classes[c].bank, static_cast<uint16_t>(r)},
+                                      c,
+                                      r + 4 <= classes[c].end});
+        }
+        class_slot_range[c] = {begin_s, pslots.size()};
+    }
+    const std::size_t total_pairs = pslots.size();
+    const std::size_t total_lanes = total_pairs * 2;
+    const std::size_t phys_words = std::max<std::size_t>(1, (total_lanes + 63) / 64);
+    auto phys_col_of = [&](Bank b, uint16_t r) -> uint32_t {
+        if (r >= 128u) {
+            return UINT32_MAX;
+        }
+        if (b == Bank::PrimAttr) return pa_col[r];
+        if (b == Bank::Output) return o_col[r];
+        return UINT32_MAX;
+    };
+
+    // 3. Identify single-lane halves (only_lane0) and odd-addressable scalars (scalar_half).
+    std::vector<std::array<bool, 2>> only_lane0(quad_count, {false, false});
+    scalar_half.assign(quad_count, {false, false});
+    if (live.rows == n && live.qwords > 0) {
+        const uint32_t qwords = live.qwords;
+        std::vector<uint64_t> lane1_used[2] = {std::vector<uint64_t>(qwords, 0),
+                                               std::vector<uint64_t>(qwords, 0)};
+        for (std::size_t i = 0; i < n; i++) {
+            for (uint32_t w = 0; w < qwords; w++) {
+                lane1_used[0][w] |= uses.Lane(i, 1)[w] | defs.Lane(i, 1)[w] |
+                                    live.Lane(i, 1)[w] | live_in.Lane(i, 1)[w];
+                lane1_used[1][w] |= uses.Lane(i, 3)[w] | defs.Lane(i, 3)[w] |
+                                    live.Lane(i, 3)[w] | live_in.Lane(i, 3)[w];
+            }
+        }
+        for (uint32_t q = 0; q < quad_count; q++) {
+            if (!split[q]) {
+                continue;
+            }
+            for (uint32_t h = 0; h < 2; h++) {
+                if (halves[q][h].start != SIZE_MAX &&
+                    ((lane1_used[h][q >> 6] >> (q & 63u)) & 1ull) == 0) {
+                    only_lane0[q][h] = true;
+                    if (!last_phase_alone) {
+                        scalar_half[q][h] = true;
+                    }
+                }
+            }
+        }
+        if (!last_phase_alone) {
+            RefList refs;
+            for (Inst& inst : insts) {
+                if (inst.op == Op::ParallelCopy) {
+                    for (const CopyEntry& ce : par_copies[inst.ctl]) {
+                        if (IsVirtual(ce.dst)) {
+                            const uint32_t q = QuadOf(ce.dst);
+                            const uint32_t h = (ce.dst.n & 3u) >> 1;
+                            if (scalar_half[q][h] &&
+                                ((ce.dst.n & 1u) != 0 || ce.mask != 0x1)) {
+                                scalar_half[q][h] = false;
+                            }
+                        }
+                        if (IsVirtual(ce.src.reg)) {
+                            const uint32_t q = QuadOf(ce.src.reg);
+                            const uint32_t h = (ce.src.reg.n & 3u) >> 1;
+                            if (scalar_half[q][h]) {
+                                bool ok = (ce.src.reg.n & 1u) == 0 && (ce.mask & ~0x3u) == 0;
+                                for (int l = 0; l < 2 && ok; l++) {
+                                    if ((ce.mask >> l) & 1u) {
+                                        ok = ce.src.swz[l] == Ch::X || ce.src.swz[l] > Ch::W;
+                                    }
+                                }
+                                if (!ok) {
+                                    scalar_half[q][h] = false;
+                                }
+                            }
+                        }
+                    }
+                    continue;
+                }
+                Refs(inst, refs);
+                for (const Ref& r : refs) {
+                    if (!IsVirtual(*r.reg)) {
+                        continue;
+                    }
+                    const uint32_t q = QuadOf(*r.reg);
+                    const uint32_t h = (r.reg->n & 3u) >> 1;
+                    if (!scalar_half[q][h]) {
+                        continue;
+                    }
+                    if ((r.reg->n & 1u) != 0) {
+                        scalar_half[q][h] = false;
+                        continue;
+                    }
+                    bool ok = false;
+                    switch (inst.op) {
+                    case Op::Bitwise:
+                    case Op::MadI32:
+                    case Op::MadI16:
+                    case Op::DepthF:
+                    case Op::Sta32:
+                        ok = true;
+                        break;
+                    case Op::LoadSaIndexed:
+                        ok = !r.def;
+                        break;
+                    case Op::Lda32:
+                        ok = !r.def;
+                        break;
+                    case Op::Test: {
+                        const auto talu = static_cast<TestAlu>(inst.ctl);
+                        if (talu == TestAlu::ISub32 || talu == TestAlu::Xor || talu == TestAlu::Or) {
+                            ok = true;
+                        } else {
+                            ok = &inst.src[0].reg == r.reg && &inst.src[1].reg != r.reg &&
+                                 inst.u[2] == 0 && inst.b[0];
+                        }
+                        break;
+                    }
+                    case Op::PackS16:
+                        ok = r.def || inst.u[0] == 0;
+                        break;
+                    case Op::PackU8:
+                        ok = r.def;
+                        break;
+                    case Op::UnpackInt:
+                        ok = r.def || ((inst.u[1] == 3 || inst.u[1] == 4) && inst.u[0] == 0);
+                        break;
+                    case Op::MoveInternal:
+                        if (r.def) {
+                            ok = inst.dst.mask == 0x1 && inst.src[0].swz[0] <= Ch::W;
+                        } else {
+                            ok = (inst.dst.mask & ~0x3u) == 0;
+                            for (int l = 0; l < 2 && ok; l++) {
+                                if ((inst.dst.mask >> l) & 1) {
+                                    ok = inst.src[0].swz[l] == Ch::X;
+                                }
+                            }
+                        }
+                        break;
+                    case Op::Vec: {
+                        const auto vop = static_cast<VecOp>(inst.u[0]);
+                        if (vop == VecOp::Dsx || vop == VecOp::Dsy || vop == VecOp::Dp) {
+                            ok = false;
+                            break;
+                        }
+                        if (r.def) {
+                            ok = inst.dst.mask == 0x1 && inst.src[1].swz[0] <= Ch::W;
+                        } else {
+                            const Src& s = (&inst.src[0].reg == r.reg) ? inst.src[0] : inst.src[1];
+                            ok = (inst.dst.mask & ~0x3u) == 0;
+                            for (int l = 0; l < 2 && ok; l++) {
+                                if ((inst.dst.mask >> l) & 1) {
+                                    ok = s.swz[l] == Ch::X || s.swz[l] > Ch::W;
+                                }
+                            }
+                        }
+                        break;
+                    }
+                    case Op::Mad2:
+                        if (r.def) {
+                            ok = inst.dst.mask == 0x1 && inst.src[0].swz[0] <= Ch::Y &&
+                                 inst.src[1].swz[0] <= Ch::Y && inst.src[2].swz[0] <= Ch::Y;
+                        } else {
+                            const Src& s = (&inst.src[0].reg == r.reg) ? inst.src[0]
+                                           : (&inst.src[1].reg == r.reg) ? inst.src[1]
+                                                                         : inst.src[2];
+                            ok = (inst.dst.mask & ~0x3u) == 0;
+                            for (int l = 0; l < 2 && ok; l++) {
+                                if ((inst.dst.mask >> l) & 1) {
+                                    ok = s.swz[l] == Ch::X;
+                                }
+                            }
+                        }
+                        break;
+                    case Op::Comp:
+                        ok = r.def ? (inst.dst.mask == 0x1) : (inst.u[1] == 0);
+                        break;
+                    default:
+                        ok = false;
+                        break;
+                    }
+                    if (!ok) {
+                        scalar_half[q][h] = false;
+                    }
+                }
+            }
+        }
+    }
+
+    // 4. Create graph nodes for all active virtual units and record peak live pressure.
+    struct Node {
+        Interval* iv;
+        uint32_t regs;
+        uint16_t first;
+        bool only_lane0;
+        bool temp_only;
+        bool temp_or_pa;
+        std::size_t end;
+        double spill_cost = 0.0;
+    };
+    std::vector<Node> nodes;
+    nodes.reserve(quad_count * 2);
+    std::vector<uint32_t> node_of_pair(quad_count * 2, UINT32_MAX);
+    for (uint32_t q = 0; q < quad_count; q++) {
+        if (split[q]) {
+            for (uint32_t h = 0; h < 2; h++) {
+                if (halves[q][h].start != SIZE_MAX) {
+                    const uint32_t id = static_cast<uint32_t>(nodes.size());
+                    node_of_pair[q * 2 + h] = id;
+                    nodes.push_back({&halves[q][h], scalar_half[q][h] ? 1u : 2u,
+                                     static_cast<uint16_t>(q * 4 + h * 2), only_lane0[q][h],
+                                     halves[q][h].temp_only, halves[q][h].temp_or_pa,
+                                     halves[q][h].end, 0.0});
+                }
+            }
+        } else if (intervals[q].start != SIZE_MAX) {
+            const uint32_t id = static_cast<uint32_t>(nodes.size());
+            node_of_pair[q * 2] = id;
+            node_of_pair[q * 2 + 1] = id;
+            nodes.push_back({&intervals[q], 4u, static_cast<uint16_t>(q * 4), false,
+                             intervals[q].temp_only, intervals[q].temp_or_pa,
+                             intervals[q].end, 0.0});
+        }
+    }
+    const std::size_t N = nodes.size();
+    if (N == 0) {
+        return;
+    }
+
+    {
+        std::vector<uint32_t> press(n, 0);
+        for (const Node& nd : nodes) {
+            for (std::size_t w = 0; w < words; w++) {
+                for (uint64_t bits = nd.iv->active[w]; bits != 0; bits &= bits - 1) {
+                    const std::size_t i = w * 64 + static_cast<std::size_t>(usse_ctz(bits));
+                    if (i < n) {
+                        press[i] += nd.regs;
+                    }
+                }
+            }
+        }
+        for (std::size_t i = 0; i < n; i++) {
+            if (press[i] > peak_live) {
+                peak_live = press[i];
+                peak_at = static_cast<uint32_t>(i);
+            }
+        }
+        peak_regs.clear();
+        static const bool dump = std::getenv("USSE_IR_DUMP") != nullptr;
+        if (dump) {
+            std::fprintf(stderr, "== peak: %u registers at %u\n", peak_live, peak_at);
+        }
+        for (const Node& nd : nodes) {
+            if (peak_live != 0 && (nd.iv->active[peak_at / 64] >> (peak_at % 64) & 1) != 0) {
+                peak_regs.push_back(nd.first);
+                if (dump) {
+                    std::fprintf(stderr, "   v%u: %u registers, %zu to %zu\n", nd.first, nd.regs,
+                                 nd.iv->start, nd.iv->end);
+                }
+            }
+        }
+    }
+
+    // 5. Build copy-aware interference graph and loop-weighted move affinity list.
+    const std::size_t adj_words = (N + 63) / 64;
+    std::vector<uint64_t> adj_bits(N * adj_words, 0);
+    std::vector<std::vector<uint32_t>> adj_list(N);
+    const auto has_edge = [&](uint32_t u, uint32_t v) -> bool {
+        return ((adj_bits[u * adj_words + (v >> 6)] >> (v & 63u)) & 1ull) != 0;
+    };
+    const auto add_edge = [&](uint32_t u, uint32_t v) {
+        if (u == v || has_edge(u, v)) {
+            return;
+        }
+        adj_bits[u * adj_words + (v >> 6)] |= 1ull << (v & 63u);
+        adj_bits[v * adj_words + (u >> 6)] |= 1ull << (u & 63u);
+        adj_list[u].push_back(v);
+        adj_list[v].push_back(u);
+    };
+
+    struct MoveEdge {
+        uint32_t a, b;
+        uint32_t weight;
+        bool active = true;
+        uint32_t seq = 0;
+    };
+    std::vector<MoveEdge> moves;
+    std::vector<MoveEdge> xwidth_bias;
+    // Precolored physical affinity: (virtual node -> list of (phys_col, weight)).
+    std::vector<std::vector<std::pair<uint32_t, uint32_t>>> phys_bias(N);
+    auto add_virt_move = [&](uint32_t du, uint32_t su, uint32_t mw) {
+        const uint32_t lo = std::min(du, su);
+        const uint32_t hi = std::max(du, su);
+        moves.push_back({lo, hi, mw, true, static_cast<uint32_t>(moves.size())});
+    };
+    auto add_phys_bias = [&](uint32_t u, uint32_t col, uint32_t mw) {
+        if (col == UINT32_MAX) {
+            return;
+        }
+        for (auto& [c, w] : phys_bias[u]) {
+            if (c == col) {
+                w += mw;
+                return;
+            }
+        }
+        phys_bias[u].emplace_back(col, mw);
+    };
+
+    // 6a. Initialize per-node forbidden physical lane bitmasks with class legality.
+    std::vector<uint64_t> phys_bad(N * phys_words, 0);
+    auto set_bad = [&](std::size_t u, std::size_t col) {
+        phys_bad[u * phys_words + (col >> 6)] |= 1ull << (col & 63u);
+    };
+    for (std::size_t u = 0; u < N; u++) {
+        const Node& nd = nodes[u];
+        for (std::size_t p = 0; p < total_pairs; p++) {
+            const RegClass& cls = classes[pslots[p].cls];
+            const bool cls_ok = nd.end < cls.until &&
+                                (!nd.temp_only || cls.bank == Bank::Temp) &&
+                                (!nd.temp_or_pa || cls.bank != Bank::Output);
+            if (!cls_ok) {
+                set_bad(u, 2 * p);
+                set_bad(u, 2 * p + 1);
+            }
+        }
+    }
+
+    {
+        const uint32_t qwords = live.qwords;
+        std::vector<uint32_t> def_nodes, live_out_nodes, use_nodes;
+        std::vector<uint32_t> stamp(N, 0);
+        uint32_t cur_stamp = 0;
+
+        auto collect_table = [&](const QuadLanesTable& tbl, const QuadLanesTable* mask_tbl,
+                                 std::size_t i, std::vector<uint32_t>& out) {
+            out.clear();
+            cur_stamp++;
+            for (uint32_t w = 0; w < qwords; w++) {
+                uint64_t l0 = tbl.Lane(i, 0)[w];
+                uint64_t l1 = tbl.Lane(i, 1)[w];
+                uint64_t l2 = tbl.Lane(i, 2)[w];
+                uint64_t l3 = tbl.Lane(i, 3)[w];
+                if (mask_tbl) {
+                    l0 &= mask_tbl->Lane(i, 0)[w];
+                    l1 &= mask_tbl->Lane(i, 1)[w];
+                    l2 &= mask_tbl->Lane(i, 2)[w];
+                    l3 &= mask_tbl->Lane(i, 3)[w];
+                }
+                for (uint64_t bits = l0 | l1; bits != 0; bits &= bits - 1) {
+                    const uint32_t q = w * 64 + static_cast<uint32_t>(usse_ctz(bits));
+                    if (q < quad_count) {
+                        const uint32_t nid = node_of_pair[q * 2];
+                        if (nid != UINT32_MAX && stamp[nid] != cur_stamp) {
+                            stamp[nid] = cur_stamp;
+                            out.push_back(nid);
+                        }
+                    }
+                }
+                for (uint64_t bits = l2 | l3; bits != 0; bits &= bits - 1) {
+                    const uint32_t q = w * 64 + static_cast<uint32_t>(usse_ctz(bits));
+                    if (q < quad_count) {
+                        const uint32_t nid = node_of_pair[q * 2 + 1];
+                        if (nid != UINT32_MAX && stamp[nid] != cur_stamp) {
+                            stamp[nid] = cur_stamp;
+                            out.push_back(nid);
+                        }
+                    }
+                }
+            }
+        };
+
+        auto is_safe_inplace = [](const Inst& inst) {
+            if (inst.pred != Pred::None) {
+                return false;
+            }
+            switch (inst.op) {
+            case Op::MoveInternal:
+            case Op::Bitwise:
+            case Op::MadI16:
+            case Op::MadI32:
+            case Op::PackS16:
+            case Op::PackF16:
+            case Op::PackU8:
+            case Op::UnpackInt:
+            case Op::Comp:
+            case Op::Comp16:
+            case Op::Vec16:
+            case Op::Mad2:
+            case Op::Mad16:
+            case Op::ParallelCopy:
+                return true;
+            case Op::Vec: {
+                const auto vop = static_cast<VecOp>(inst.u[0]);
+                return vop != VecOp::Dsx && vop != VecOp::Dsy;
+            }
+            default:
+                return false;
+            }
+        };
+
+        // Mark physical lane conflicts for a virtual node `u` against physical conflict mask `pm`
+        // (checking exact per-lane masks so lane 0 does not spuriously conflict with sibling lane 1).
+        auto block_phys_for_node = [&](uint32_t u, Bank bank, const PhysMask& pm,
+                                       uint8_t active_lanes) {
+            if ((pm[0] | pm[1]) == 0 || active_lanes == 0) {
+                return;
+            }
+            const uint32_t regs = nodes[u].regs;
+            for (int w = 0; w < 2; w++) {
+                for (uint64_t bits = pm[w]; bits != 0; bits &= bits - 1) {
+                    const uint16_t pr = static_cast<uint16_t>(w * 64 + usse_ctz(bits));
+                    const uint32_t col = phys_col_of(bank, pr);
+                    if (col == UINT32_MAX) {
+                        continue;
+                    }
+                    if (regs == 1) {
+                        if (active_lanes & 1u) {
+                            set_bad(u, col);
+                        }
+                    } else if (regs == 2) {
+                        // A 2-reg pair placed at (col & ~1) puts lane (col & 1) at `col`.
+                        if ((active_lanes >> (col & 1u)) & 1u) {
+                            set_bad(u, col);
+                        }
+                    } else {
+                        // A 4-reg quad placed at pair `p` puts lane k at `2*p + k`.
+                        // If `u` touches lane k, block `col` directly if k == (col & 1), or
+                        // block the preceding pair's matching lane if k >= 2.
+                        const uint32_t l_mod2 = col & 1u;
+                        if ((active_lanes >> l_mod2) & 1u) {
+                            set_bad(u, col);
+                        }
+                        if (((active_lanes >> (2u + l_mod2)) & 1u) && col >= 2u) {
+                            const uint32_t p_prev = (col >> 1) - 1u;
+                            if (pslots[p_prev].next_same_class &&
+                                pslots[p_prev].base.bank == bank) {
+                                set_bad(u, col);
+                            }
+                        }
+                    }
+                }
+            }
+        };
+
+        auto node_lanes_in = [&](const QuadLanesTable& tbl, const QuadLanesTable* mask_tbl,
+                                 std::size_t i, uint32_t u) -> uint8_t {
+            const uint32_t q = nodes[u].first / 4;
+            const uint32_t h = (nodes[u].first & 2u) >> 1;
+            const uint32_t w = q >> 6;
+            const uint32_t b = q & 63u;
+            uint8_t m = 0;
+            const unsigned l_lo = (nodes[u].regs == 4) ? 0u : (2u * h);
+            const unsigned l_hi = (nodes[u].regs == 4) ? 4u : (2u * h + 2u);
+            for (unsigned l = l_lo; l < l_hi; l++) {
+                uint64_t v = tbl.Lane(i, l)[w];
+                if (mask_tbl) {
+                    v &= mask_tbl->Lane(i, l)[w];
+                }
+                if ((v >> b) & 1ull) {
+                    m |= static_cast<uint8_t>(1u << (l - l_lo));
+                }
+            }
+            return m;
+        };
+
+        for (std::size_t i = 0; i < n; i++) {
+            const Inst& inst = insts[i];
+            collect_table(writes, nullptr, i, def_nodes);
+            collect_table(uses, nullptr, i, use_nodes);
+            collect_table(live, &reached_out, i, live_out_nodes);
+
+            const double w_cost = static_cast<double>(1u << std::min<uint8_t>(loop_depth[i], 3u));
+            const uint32_t lw = 1u << std::min<uint8_t>(loop_depth[i], 3u);
+            for (uint32_t d : def_nodes) {
+                nodes[d].spill_cost += w_cost;
+            }
+            for (uint32_t u : use_nodes) {
+                nodes[u].spill_cost += w_cost;
+            }
+
+            // Physical-vs-virtual interference at instruction i.
+            const bool safe_ip = is_safe_inplace(inst);
+            const PhysMask pa_def_or_live{pa_live[i][0] | pa_writes[i][0],
+                                          pa_live[i][1] | pa_writes[i][1]};
+            const PhysMask o_def_or_live{o_live[i][0] | o_writes[i][0],
+                                         o_live[i][1] | o_writes[i][1]};
+            const PhysMask pa_def_live_use{
+                pa_def_or_live[0] | (!safe_ip ? pa_uses[i][0] : 0ull),
+                pa_def_or_live[1] | (!safe_ip ? pa_uses[i][1] : 0ull)};
+            const PhysMask o_def_live_use{
+                o_def_or_live[0] | (!safe_ip ? o_uses[i][0] : 0ull),
+                o_def_or_live[1] | (!safe_ip ? o_uses[i][1] : 0ull)};
+            for (uint32_t u : live_out_nodes) {
+                const uint8_t m = node_lanes_in(live, &reached_out, i, u);
+                block_phys_for_node(u, Bank::PrimAttr, pa_def_or_live, m);
+                block_phys_for_node(u, Bank::Output, o_def_or_live, m);
+            }
+            for (uint32_t d : def_nodes) {
+                const uint8_t m = node_lanes_in(writes, nullptr, i, d);
+                block_phys_for_node(d, Bank::PrimAttr, pa_def_live_use, m);
+                block_phys_for_node(d, Bank::Output, o_def_live_use, m);
+            }
+            if (!safe_ip) {
+                for (uint32_t u : use_nodes) {
+                    const uint8_t m = node_lanes_in(uses, nullptr, i, u);
+                    block_phys_for_node(u, Bank::PrimAttr, pa_writes[i], m);
+                    block_phys_for_node(u, Bank::Output, o_writes[i], m);
+                }
+            }
+
+            if (inst.op == Op::ParallelCopy) {
+                // ParallelCopy: each entry d <- s avoids interfering with its own source s;
+                // distinct destinations interfere so they never collide on the same physical reg.
+                std::vector<uint32_t> entry_src_of_dst(def_nodes.size(), UINT32_MAX);
+                for (const CopyEntry& ce : par_copies[inst.ctl]) {
+                    if (!IsVirtual(ce.dst) || (ce.dst.n & 1u) != 0) {
+                        continue;
+                    }
+                    const uint32_t du = node_of_pair[ce.dst.n >> 1];
+                    if (du == UINT32_MAX || ce.src.mod != Mod::None) {
+                        continue;
+                    }
+                    if (IsVirtual(ce.src.reg) && (ce.src.reg.n & 1u) == 0) {
+                        const uint32_t su = node_of_pair[ce.src.reg.n >> 1];
+                        if (su != UINT32_MAX && su != du && nodes[du].regs == nodes[su].regs) {
+                            const bool pair_mv = ce.mask == 0x3 && ce.src.swz == XYZW;
+                            const bool scalar_mv = ce.mask == 0x1 && ce.src.swz[0] == Ch::X;
+                            if ((nodes[du].regs == 2 &&
+                                 (pair_mv || (scalar_mv && nodes[du].only_lane0 &&
+                                              nodes[su].only_lane0))) ||
+                                (nodes[du].regs == 1 && scalar_mv)) {
+                                add_virt_move(du, su, nodes[du].regs * lw * 2u);
+                                for (std::size_t idx = 0; idx < def_nodes.size(); idx++) {
+                                    if (def_nodes[idx] == du) {
+                                        entry_src_of_dst[idx] = su;
+                                    }
+                                }
+                            }
+                        }
+                    } else if (ce.src.reg.bank == Bank::PrimAttr ||
+                               ce.src.reg.bank == Bank::Output) {
+                        uint32_t pcol = UINT32_MAX;
+                        if (nodes[du].regs == 2 && ce.mask == 0x3 && ce.src.swz == XYZW &&
+                            (ce.src.reg.n & 1u) == 0) {
+                            pcol = phys_col_of(ce.src.reg.bank, ce.src.reg.n);
+                        } else if (nodes[du].regs == 1 && ce.mask == 0x1 &&
+                                   ce.src.swz[0] <= Ch::Y) {
+                            const uint16_t pr = static_cast<uint16_t>(
+                                (ce.src.reg.n & ~1u) + (ce.src.swz[0] == Ch::Y ? 1u : 0u));
+                            pcol = phys_col_of(ce.src.reg.bank, pr);
+                        } else if (nodes[du].regs == 2 && ce.mask == 0x1 &&
+                                   ce.src.swz[0] == Ch::X && (ce.src.reg.n & 1u) == 0) {
+                            pcol = phys_col_of(ce.src.reg.bank, ce.src.reg.n);
+                        } else if (nodes[du].regs == 2 && ce.mask == 0x2 &&
+                                   ce.src.swz[1] == Ch::Y && (ce.src.reg.n & 1u) == 0) {
+                            pcol = phys_col_of(ce.src.reg.bank, ce.src.reg.n);
+                        }
+                        if (pcol != UINT32_MAX) {
+                            add_phys_bias(du, pcol, nodes[du].regs * lw * 2u);
+                        }
+                    }
+                }
+                for (std::size_t idx = 0; idx < def_nodes.size(); idx++) {
+                    const uint32_t d = def_nodes[idx];
+                    const uint32_t s = entry_src_of_dst[idx];
+                    for (uint32_t v : live_out_nodes) {
+                        if (v != d && v != s) {
+                            add_edge(d, v);
+                        }
+                    }
+                }
+                for (std::size_t a = 0; a < def_nodes.size(); a++) {
+                    for (std::size_t b = a + 1; b < def_nodes.size(); b++) {
+                        add_edge(def_nodes[a], def_nodes[b]);
+                    }
+                }
+                continue;
+            }
+
+            // Detect plain same-width virtual-to-virtual or virtual<->physical MoveInternal.
+            uint32_t copy_dst = UINT32_MAX, copy_src = UINT32_MAX;
+            if (inst.op == Op::MoveInternal && inst.pred == Pred::None && !inst.sync &&
+                inst.src[0].mod == Mod::None) {
+                const bool pair_mv = inst.dst.mask == 0x3 && inst.src[0].swz == XYZW;
+                const bool scalar_mv = inst.dst.mask == 0x1 && inst.src[0].swz[0] == Ch::X;
+                if (inst.dst.reg.bank == Bank::Virtual && inst.src[0].reg.bank == Bank::Virtual &&
+                    (inst.dst.reg.n & 1u) == 0 && (inst.src[0].reg.n & 1u) == 0) {
+                    const uint32_t du = node_of_pair[inst.dst.reg.n >> 1];
+                    const uint32_t su = node_of_pair[inst.src[0].reg.n >> 1];
+                    if (du != UINT32_MAX && su != UINT32_MAX && du != su) {
+                        if (nodes[du].regs == nodes[su].regs) {
+                            if ((nodes[du].regs == 2 &&
+                                 (pair_mv || (scalar_mv && nodes[du].only_lane0 &&
+                                              nodes[su].only_lane0))) ||
+                                (nodes[du].regs == 1 && scalar_mv)) {
+                                copy_dst = du;
+                                copy_src = su;
+                            }
+                        } else if (scalar_mv &&
+                                   ((nodes[du].regs == 2 && nodes[su].regs == 1) ||
+                                    (nodes[du].regs == 1 && nodes[su].regs == 2))) {
+                            xwidth_bias.push_back({du, su, lw, true});
+                        }
+                    }
+                } else if (inst.dst.reg.bank == Bank::Virtual && (inst.dst.reg.n & 1u) == 0 &&
+                           (inst.src[0].reg.bank == Bank::PrimAttr ||
+                            inst.src[0].reg.bank == Bank::Output)) {
+                    const uint32_t du = node_of_pair[inst.dst.reg.n >> 1];
+                    if (du != UINT32_MAX) {
+                        uint32_t pcol = UINT32_MAX;
+                        if (nodes[du].regs == 2 && pair_mv && (inst.src[0].reg.n & 1u) == 0) {
+                            pcol = phys_col_of(inst.src[0].reg.bank, inst.src[0].reg.n);
+                        } else if (nodes[du].regs == 1 && inst.dst.mask == 0x1 &&
+                                   inst.src[0].swz[0] <= Ch::Y) {
+                            const uint16_t pr = static_cast<uint16_t>(
+                                (inst.src[0].reg.n & ~1u) +
+                                (inst.src[0].swz[0] == Ch::Y ? 1u : 0u));
+                            pcol = phys_col_of(inst.src[0].reg.bank, pr);
+                        } else if (nodes[du].regs == 2 &&
+                                   ((inst.dst.mask == 0x1 && inst.src[0].swz[0] == Ch::X) ||
+                                    (inst.dst.mask == 0x2 && inst.src[0].swz[1] == Ch::Y)) &&
+                                   (inst.src[0].reg.n & 1u) == 0) {
+                            pcol = phys_col_of(inst.src[0].reg.bank, inst.src[0].reg.n);
+                        }
+                        if (pcol != UINT32_MAX) {
+                            add_phys_bias(du, pcol, nodes[du].regs * lw);
+                        }
+                    }
+                } else if ((inst.dst.reg.bank == Bank::PrimAttr ||
+                            inst.dst.reg.bank == Bank::Output) &&
+                           inst.src[0].reg.bank == Bank::Virtual &&
+                           (inst.src[0].reg.n & 1u) == 0) {
+                    const uint32_t su = node_of_pair[inst.src[0].reg.n >> 1];
+                    if (su != UINT32_MAX) {
+                        uint32_t pcol = UINT32_MAX;
+                        if (nodes[su].regs == 2 && pair_mv && (inst.dst.reg.n & 1u) == 0) {
+                            pcol = phys_col_of(inst.dst.reg.bank, inst.dst.reg.n);
+                        } else if (nodes[su].regs == 1 &&
+                                   ((inst.dst.mask == 0x1 && inst.src[0].swz[0] == Ch::X) ||
+                                    (inst.dst.mask == 0x2 && inst.src[0].swz[1] == Ch::X)) &&
+                                   (inst.dst.reg.n & 1u) == 0) {
+                            const uint16_t pr = static_cast<uint16_t>(
+                                inst.dst.reg.n + (inst.dst.mask == 0x2 ? 1u : 0u));
+                            pcol = phys_col_of(inst.dst.reg.bank, pr);
+                        }
+                        if (pcol != UINT32_MAX) {
+                            add_phys_bias(su, pcol, nodes[su].regs * lw);
+                        }
+                    }
+                }
+            }
+
+            if (copy_dst != UINT32_MAX) {
+                for (uint32_t v : live_out_nodes) {
+                    if (v != copy_dst && v != copy_src) {
+                        add_edge(copy_dst, v);
+                    }
+                }
+                add_virt_move(copy_dst, copy_src, nodes[copy_dst].regs * lw);
+            } else {
+                for (uint32_t d : def_nodes) {
+                    for (uint32_t v : live_out_nodes) {
+                        add_edge(d, v);
+                    }
+                    if (!safe_ip) {
+                        for (uint32_t u : use_nodes) {
+                            add_edge(d, u);
+                        }
+                    }
+                }
+                for (std::size_t a = 0; a < def_nodes.size(); a++) {
+                    for (std::size_t b = a + 1; b < def_nodes.size(); b++) {
+                        add_edge(def_nodes[a], def_nodes[b]);
+                    }
+                }
+            }
+        }
+    }
+
+    // Deduplicate and sum parallel virtual move edges via flat sort (avoids std::map churn),
+    // preserving first-seen insertion order via `seq` for deterministic tie-breaking.
+    if (moves.size() > 1) {
+        std::sort(moves.begin(), moves.end(), [](const MoveEdge& x, const MoveEdge& y) {
+            return x.a != y.a ? x.a < y.a : (x.b != y.b ? x.b < y.b : x.seq < y.seq);
+        });
+        std::size_t out = 0;
+        for (std::size_t i = 1; i < moves.size(); i++) {
+            if (moves[i].a == moves[out].a && moves[i].b == moves[out].b) {
+                moves[out].weight += moves[i].weight;
+            } else {
+                moves[++out] = moves[i];
+            }
+        }
+        moves.resize(out + 1);
+        std::sort(moves.begin(), moves.end(), [](const MoveEdge& x, const MoveEdge& y) {
+            return x.seq < y.seq;
+        });
+    }
+
+    // 6b. Helper for counting available aligned slots in a forbidden bitmask.
+    auto avail_slots = [&](uint32_t regs, const uint64_t* bad) -> uint32_t {
+        uint32_t count = 0;
+        const auto is_bad = [&](std::size_t col) -> bool {
+            return ((bad[col >> 6] >> (col & 63u)) & 1ull) != 0;
+        };
+        if (regs == 1) {
+            for (std::size_t col = 0; col < total_lanes; col++) {
+                if (!is_bad(col)) {
+                    count++;
+                }
+            }
+        } else if (regs == 2) {
+            for (std::size_t p = 0; p < total_pairs; p++) {
+                if (!is_bad(2 * p) && !is_bad(2 * p + 1)) {
+                    count++;
+                }
+            }
+        } else {
+            for (std::size_t p = 0; p < total_pairs; p++) {
+                if (pslots[p].next_same_class && !is_bad(2 * p) && !is_bad(2 * p + 1) &&
+                    !is_bad(2 * p + 2) && !is_bad(2 * p + 3)) {
+                    count++;
+                }
+            }
+        }
+        return count;
+    };
+
+    // 7. Generalized Iterated Register Coalescing (Simplify / Coalesce / Freeze / Spill).
+    auto squeeze = [](uint32_t u_regs, uint32_t v_regs) -> uint32_t {
+        if (u_regs == 1) {
+            return v_regs;
+        }
+        if (u_regs == 2) {
+            return (v_regs + 1u) >> 1;
+        }
+        return (v_regs == 4) ? 3u : 2u;
+    };
+
+    // Prune initially interfering moves and sort remaining moves by descending weight.
+    std::vector<MoveEdge> bias_moves;
+    std::vector<MoveEdge> work_moves;
+    for (const MoveEdge& m : moves) {
+        if (!has_edge(m.a, m.b)) {
+            work_moves.push_back(m);
+            bias_moves.push_back(m);
+        }
+    }
+    std::sort(work_moves.begin(), work_moves.end(),
+              [](const MoveEdge& x, const MoveEdge& y) { return x.weight > y.weight; });
+    std::sort(bias_moves.begin(), bias_moves.end(),
+              [](const MoveEdge& x, const MoveEdge& y) { return x.weight > y.weight; });
+
+    std::vector<uint32_t> alias(N);
+    for (std::size_t u = 0; u < N; u++) {
+        alias[u] = static_cast<uint32_t>(u);
+    }
+    auto find_rep = [&](uint32_t u) -> uint32_t {
+        while (alias[u] != u) {
+            alias[u] = alias[alias[u]];
+            u = alias[u];
+        }
+        return u;
+    };
+
+    enum : uint8_t { StActive = 0, StStacked = 1, StCoalesced = 2 };
+    std::vector<uint8_t> state(N, StActive);
+    std::vector<uint32_t> K(N, 0), wdeg(N, 0), move_cnt(N, 0), move_wt(N, 0);
+    for (std::size_t u = 0; u < N; u++) {
+        K[u] = avail_slots(nodes[u].regs, &phys_bad[u * phys_words]);
+        uint32_t wd = 0;
+        for (uint32_t v : adj_list[u]) {
+            wd += squeeze(nodes[u].regs, nodes[v].regs);
+        }
+        wdeg[u] = wd;
+    }
+    for (const MoveEdge& m : work_moves) {
+        move_cnt[m.a]++;
+        move_cnt[m.b]++;
+        move_wt[m.a] += m.weight;
+        move_wt[m.b] += m.weight;
+    }
+
+    std::vector<uint32_t> select_stack;
+    select_stack.reserve(N);
+    std::size_t active_count = N;
+    std::vector<uint32_t> mark_stamp(N, 0);
+    uint32_t cur_mark = 0;
+    std::vector<uint64_t> tmp_bad(phys_words);
+
+    auto remove_to_stack = [&](uint32_t u) {
+        state[u] = StStacked;
+        active_count--;
+        select_stack.push_back(u);
+        cur_mark++;
+        for (uint32_t raw_v : adj_list[u]) {
+            const uint32_t v = find_rep(raw_v);
+            if (state[v] == StActive && mark_stamp[v] != cur_mark) {
+                mark_stamp[v] = cur_mark;
+                const uint32_t sq = squeeze(nodes[v].regs, nodes[u].regs);
+                wdeg[v] = (wdeg[v] > sq) ? (wdeg[v] - sq) : 0u;
+            }
+        }
+    };
+
+    auto deactivate_node_moves = [&](uint32_t u) {
+        for (MoveEdge& m : work_moves) {
+            if (!m.active) {
+                continue;
+            }
+            const uint32_t a = find_rep(m.a);
+            const uint32_t b = find_rep(m.b);
+            if (a == u || b == u) {
+                m.active = false;
+                if (move_cnt[a] > 0) {
+                    move_cnt[a]--;
+                    move_wt[a] -= m.weight;
+                }
+                if (b != a && move_cnt[b] > 0) {
+                    move_cnt[b]--;
+                    move_wt[b] -= m.weight;
+                }
+            }
+        }
+    };
+
+    while (active_count > 0) {
+        // 7a. Simplify: push trivially colorable, non-move-related nodes.
+        // Push non-temp_only and narrower nodes first so temp_only & 4-wide quads
+        // are popped & colored first in Select (minimizing fragmentation).
+        bool simplified = false;
+        for (;;) {
+            uint32_t pick = UINT32_MAX;
+            for (std::size_t u = 0; u < N; u++) {
+                if (state[u] != StActive || move_cnt[u] != 0 || wdeg[u] >= K[u]) {
+                    continue;
+                }
+                if (pick == UINT32_MAX ||
+                    nodes[u].temp_only < nodes[pick].temp_only ||
+                    (nodes[u].temp_only == nodes[pick].temp_only &&
+                     (nodes[u].regs < nodes[pick].regs ||
+                      (nodes[u].regs == nodes[pick].regs && wdeg[u] < wdeg[pick])))) {
+                    pick = static_cast<uint32_t>(u);
+                }
+            }
+            if (pick == UINT32_MAX) {
+                break;
+            }
+            remove_to_stack(pick);
+            simplified = true;
+        }
+        if (active_count == 0) {
+            break;
+        }
+        if (simplified) {
+            continue;
+        }
+
+        // 7b. Coalesce: conservative Briggs test on highest-weight active move.
+        bool coalesced = false;
+        for (MoveEdge& m : work_moves) {
+            if (!m.active) {
+                continue;
+            }
+            const uint32_t u = find_rep(m.a);
+            const uint32_t v = find_rep(m.b);
+            if (u == v || state[u] != StActive || state[v] != StActive || has_edge(u, v)) {
+                m.active = false;
+                if (state[u] == StActive && move_cnt[u] > 0) {
+                    move_cnt[u]--;
+                    move_wt[u] -= m.weight;
+                }
+                if (v != u && state[v] == StActive && move_cnt[v] > 0) {
+                    move_cnt[v]--;
+                    move_wt[v] -= m.weight;
+                }
+                continue;
+            }
+            // Check physical compatibility & merged slot count.
+            for (std::size_t w = 0; w < phys_words; w++) {
+                tmp_bad[w] = phys_bad[u * phys_words + w] | phys_bad[v * phys_words + w];
+            }
+            const uint32_t m_K = avail_slots(nodes[u].regs, tmp_bad.data());
+            if (m_K == 0) {
+                m.active = false;
+                move_cnt[u]--;
+                move_wt[u] -= m.weight;
+                move_cnt[v]--;
+                move_wt[v] -= m.weight;
+                continue;
+            }
+            // Briggs test over union of active neighbors of u and v.
+            cur_mark++;
+            uint32_t high_sq = 0;
+            for (const uint32_t src_n : {u, v}) {
+                for (uint32_t raw_w : adj_list[src_n]) {
+                    const uint32_t w = find_rep(raw_w);
+                    if (w == u || w == v || state[w] != StActive || mark_stamp[w] == cur_mark) {
+                        continue;
+                    }
+                    mark_stamp[w] = cur_mark;
+                    // Subtract shared edge if w is adjacent to BOTH u and v.
+                    uint32_t eff_wdeg = wdeg[w];
+                    if (has_edge(u, w) && has_edge(v, w)) {
+                        const uint32_t sq = squeeze(nodes[w].regs, nodes[u].regs);
+                        eff_wdeg = (eff_wdeg > sq) ? (eff_wdeg - sq) : 0u;
+                    }
+                    if (eff_wdeg >= K[w]) {
+                        high_sq += squeeze(nodes[u].regs, nodes[w].regs);
+                    }
+                }
+            }
+            if (high_sq >= m_K) {
+                continue;
+            }
+
+            // Perform coalesce: merge v into u.
+            m.active = false;
+            move_cnt[u]--;
+            move_wt[u] -= m.weight;
+            move_cnt[v]--;
+            move_wt[v] -= m.weight;
+
+            alias[v] = u;
+            state[v] = StCoalesced;
+            active_count--;
+            for (std::size_t w = 0; w < phys_words; w++) {
+                phys_bad[u * phys_words + w] = tmp_bad[w];
+            }
+            K[u] = m_K;
+            nodes[u].temp_only = nodes[u].temp_only || nodes[v].temp_only;
+            nodes[u].temp_or_pa = nodes[u].temp_or_pa || nodes[v].temp_or_pa;
+            nodes[u].end = std::max(nodes[u].end, nodes[v].end);
+            nodes[u].spill_cost += nodes[v].spill_cost;
+
+            // Transfer all edges of v to u (both active and stacked for symmetry in Select).
+            const std::vector<uint32_t> v_nbrs = adj_list[v];
+            cur_mark++;
+            for (uint32_t raw_w : v_nbrs) {
+                const uint32_t w = find_rep(raw_w);
+                if (w == u || w == v || mark_stamp[w] == cur_mark) {
+                    continue;
+                }
+                mark_stamp[w] = cur_mark;
+                if (has_edge(u, w)) {
+                    if (state[w] == StActive) {
+                        const uint32_t sq = squeeze(nodes[w].regs, nodes[v].regs);
+                        wdeg[w] = (wdeg[w] > sq) ? (wdeg[w] - sq) : 0u;
+                    }
+                } else {
+                    add_edge(u, w);
+                    if (state[w] == StActive) {
+                        wdeg[u] += squeeze(nodes[u].regs, nodes[w].regs);
+                    }
+                }
+            }
+            // Recompute move counts for u and prune any newly self-looping/interfering moves.
+            move_cnt[u] = 0;
+            move_wt[u] = 0;
+            for (MoveEdge& om : work_moves) {
+                if (!om.active) {
+                    continue;
+                }
+                const uint32_t oa = find_rep(om.a);
+                const uint32_t ob = find_rep(om.b);
+                if (oa != u && ob != u) {
+                    continue;
+                }
+                const uint32_t other = (oa == u) ? ob : oa;
+                if (other == u || state[other] != StActive || has_edge(u, other)) {
+                    om.active = false;
+                    if (other != u && state[other] == StActive && move_cnt[other] > 0) {
+                        move_cnt[other]--;
+                        move_wt[other] -= om.weight;
+                    }
+                } else {
+                    move_cnt[u]++;
+                    move_wt[u] += om.weight;
+                }
+            }
+            move_cnt[v] = 0;
+            move_wt[v] = 0;
+            coalesced = true;
+            break;
+        }
+        if (coalesced) {
+            continue;
+        }
+
+        // 7c. Freeze: freeze lowest-weight trivially-colorable move-related node.
+        uint32_t freeze_pick = UINT32_MAX;
+        for (std::size_t u = 0; u < N; u++) {
+            if (state[u] != StActive || move_cnt[u] == 0 || wdeg[u] >= K[u]) {
+                continue;
+            }
+            if (freeze_pick == UINT32_MAX || move_wt[u] < move_wt[freeze_pick]) {
+                freeze_pick = static_cast<uint32_t>(u);
+            }
+        }
+        if (freeze_pick != UINT32_MAX) {
+            deactivate_node_moves(freeze_pick);
+            continue;
+        }
+
+        // 7d. Potential spill: push lowest spill-cost active node onto select_stack.
+        uint32_t spill_pick = UINT32_MAX;
+        double best_metric = 1e30;
+        for (std::size_t u = 0; u < N; u++) {
+            if (state[u] != StActive) {
+                continue;
+            }
+            const uint32_t q = nodes[u].first / 4;
+            const bool pinned = (q < no_spill.size() && no_spill[q]);
+            const double mult = (nodes[u].temp_only ? 1000.0 : 1.0) * (pinned ? 100.0 : 1.0);
+            const double metric =
+                (nodes[u].spill_cost * mult) / static_cast<double>(std::max(1u, wdeg[u] * nodes[u].regs));
+            if (spill_pick == UINT32_MAX || metric < best_metric) {
+                best_metric = metric;
+                spill_pick = static_cast<uint32_t>(u);
+            }
+        }
+        deactivate_node_moves(spill_pick);
+        remove_to_stack(spill_pick);
+    }
+
+    // 8. Select phase: pop LIFO, apply biased coloring + SGX543 occupancy-aware packing.
+    std::vector<uint32_t> color(N, UINT32_MAX);
+    std::vector<bool> used_lane(total_lanes, false);
+    // Group bias_moves and precolored phys_bias by final coalesced representative.
+    std::vector<std::vector<std::pair<uint32_t, uint32_t>>> rep_bias(N);
+    std::vector<std::vector<std::pair<uint32_t, uint32_t>>> rep_phys_bias(N);
+    for (std::size_t u = 0; u < N; u++) {
+        const uint32_t ru = find_rep(static_cast<uint32_t>(u));
+        for (const auto& [col, wt] : phys_bias[u]) {
+            bool merged = false;
+            for (auto& [ec, ew] : rep_phys_bias[ru]) {
+                if (ec == col) {
+                    ew += wt;
+                    merged = true;
+                    break;
+                }
+            }
+            if (!merged) {
+                rep_phys_bias[ru].emplace_back(col, wt);
+            }
+        }
+    }
+    for (auto& v : rep_phys_bias) {
+        std::sort(v.begin(), v.end(),
+                  [](const auto& x, const auto& y) { return x.second > y.second; });
+    }
+    for (const MoveEdge& m : bias_moves) {
+        const uint32_t ru = find_rep(m.a);
+        const uint32_t rv = find_rep(m.b);
+        if (ru != rv && !has_edge(ru, rv)) {
+            rep_bias[ru].emplace_back(rv, m.weight);
+            rep_bias[rv].emplace_back(ru, m.weight);
+        }
+    }
+    for (const MoveEdge& m : xwidth_bias) {
+        const uint32_t ru = find_rep(m.a);
+        const uint32_t rv = find_rep(m.b);
+        if (ru != rv && !has_edge(ru, rv)) {
+            rep_bias[ru].emplace_back(rv, m.weight);
+            rep_bias[rv].emplace_back(ru, m.weight);
+        }
+    }
+    for (auto& v : rep_bias) {
+        std::sort(v.begin(), v.end(),
+                  [](const auto& x, const auto& y) { return x.second > y.second; });
+    }
+
+    std::vector<uint64_t> bad(phys_words);
+    auto is_bad = [&](std::size_t col) -> bool {
+        return ((bad[col >> 6] >> (col & 63u)) & 1ull) != 0;
+    };
+    auto slot_free = [&](std::size_t col, uint32_t regs) -> bool {
+        if (col + regs > total_lanes) {
+            return false;
+        }
+        if (regs >= 2 && (col & 1u) != 0) {
+            return false;
+        }
+        if (regs == 4 && !pslots[col >> 1].next_same_class) {
+            return false;
+        }
+        for (uint32_t k = 0; k < regs; k++) {
+            if (is_bad(col + k)) {
+                return false;
+            }
+        }
+        return true;
+    };
+
+    for (std::size_t s = select_stack.size(); s-- > 0;) {
+        const uint32_t u = select_stack[s];
+        const uint32_t regs = nodes[u].regs;
+        std::copy_n(&phys_bad[u * phys_words], phys_words, bad.begin());
+        for (uint32_t raw_w : adj_list[u]) {
+            const uint32_t w = find_rep(raw_w);
+            if (color[w] != UINT32_MAX) {
+                for (uint32_t k = 0; k < nodes[w].regs; k++) {
+                    const std::size_t col = color[w] + k;
+                    bad[col >> 6] |= 1ull << (col & 63u);
+                }
+            }
+        }
+
+        uint32_t chosen = UINT32_MAX;
+        // Priority 1a: precolored physical affinity (PrimAttr inputs / VS Outputs).
+        for (const auto& [pcol, wt] : rep_phys_bias[u]) {
+            (void)wt;
+            if (slot_free(pcol, regs)) {
+                chosen = pcol;
+                break;
+            }
+        }
+        // Priority 1b: biased coloring toward an already-colored virtual move partner.
+        for (const auto& [partner, wt] : rep_bias[u]) {
+            (void)wt;
+            if (chosen != UINT32_MAX) {
+                break;
+            }
+            if (color[partner] != UINT32_MAX && slot_free(color[partner], regs)) {
+                chosen = color[partner];
+                break;
+            }
+        }
+        // Priority 2: occupancy-aware class scan.
+        for (std::size_t c = 0; c < classes.size() && chosen == UINT32_MAX; c++) {
+            const auto [sb, se] = class_slot_range[c];
+            if (regs == 1) {
+                // First try packing into a partially-used pair (sibling lane already used).
+                for (std::size_t p = sb; p < se && chosen == UINT32_MAX; p++) {
+                    for (int lane = 0; lane < 2; lane++) {
+                        const std::size_t col = 2 * p + lane;
+                        if (used_lane[col ^ 1] && slot_free(col, 1)) {
+                            chosen = static_cast<uint32_t>(col);
+                            break;
+                        }
+                    }
+                }
+                for (std::size_t p = sb; p < se && chosen == UINT32_MAX; p++) {
+                    for (int lane = 0; lane < 2; lane++) {
+                        const std::size_t col = 2 * p + lane;
+                        if (slot_free(col, 1)) {
+                            chosen = static_cast<uint32_t>(col);
+                            break;
+                        }
+                    }
+                }
+            } else {
+                for (std::size_t p = sb; p < se; p++) {
+                    const std::size_t col = 2 * p;
+                    if (slot_free(col, regs)) {
+                        chosen = static_cast<uint32_t>(col);
+                        break;
+                    }
+                }
+            }
+        }
+        if (chosen == UINT32_MAX) {
+            SpillOrFail(*nodes[u].iv,
+                        "register budget: " + std::to_string(peak_live) + " registers live at " +
+                            std::to_string(peak_at) + " (" + std::to_string(N) + " units)");
+        }
+        color[u] = chosen;
+        for (uint32_t k = 0; k < regs; k++) {
+            used_lane[chosen + k] = true;
+        }
+    }
+
+    // 9. Assign concrete homes to all virtual units and update register counts.
+    for (std::size_t u = 0; u < N; u++) {
+        const uint32_t rep = find_rep(static_cast<uint32_t>(u));
+        const uint32_t col = color[rep];
+        const PhysSlot& sl = pslots[col >> 1];
+        const Reg home{sl.base.bank, static_cast<uint16_t>(sl.base.n + (col & 1u))};
+        nodes[u].iv->home = home;
+        if (home.bank == Bank::Temp) {
+            temp_count = std::max<uint32_t>(temp_count, home.n + nodes[u].regs);
+        } else if (home.bank == Bank::PrimAttr) {
+            pa_count = std::max<uint32_t>(pa_count, home.n + nodes[u].regs);
+            if (!classes[sl.cls].inputs) {
+                spilled++;
+            }
+        }
+    }
+
+    // 10. Materialize scalar virtual halves placed in odd physical registers.
+    auto odd_home = [&](Reg r) -> std::optional<Reg> {
+        if (!IsVirtual(r)) {
+            return std::nullopt;
+        }
+        const uint32_t q = QuadOf(r);
+        const uint32_t h = (r.n & 3u) >> 1;
+        if (q < scalar_half.size() && scalar_half[q][h] && halves[q][h].home &&
+            (halves[q][h].home->n & 1u) != 0) {
+            return halves[q][h].home;
+        }
+        return std::nullopt;
+    };
+    const auto bcast_x = [](Swizzle& s) {
+        const Ch c = s[0];
+        s = {c, c, c, c};
+    };
+    for (Inst& inst : insts) {
+        switch (inst.op) {
+        case Op::Bitwise:
+            if (auto h = odd_home(inst.reg[0])) inst.reg[0] = *h;
+            for (IOp& o : inst.iop) {
+                if (!o.imm) {
+                    if (auto h = odd_home(o.reg)) o.reg = *h;
+                }
+            }
+            break;
+        case Op::MadI32:
+            if (auto h = odd_home(inst.reg[0])) inst.reg[0] = *h;
+            if (auto h = odd_home(inst.reg[1])) inst.reg[1] = *h;
+            if (inst.ctl == 1) {
+                for (IOp& o : inst.iop) {
+                    if (!o.imm) {
+                        if (auto h = odd_home(o.reg)) o.reg = *h;
+                    }
+                }
+            } else {
+                if (auto h = odd_home(inst.src[0].reg)) inst.src[0].reg = *h;
+                if (inst.b[0]) {
+                    if (auto h = odd_home(inst.iop[0].reg)) inst.iop[0].reg = *h;
+                }
+            }
+            break;
+        case Op::MadI16:
+            if (auto h = odd_home(inst.reg[0])) inst.reg[0] = *h;
+            if (auto h = odd_home(inst.reg[1])) inst.reg[1] = *h;
+            if (auto h = odd_home(inst.src[0].reg)) inst.src[0].reg = *h;
+            if (!inst.iop[0].imm) {
+                if (auto h = odd_home(inst.iop[0].reg)) inst.iop[0].reg = *h;
+            }
+            break;
+        case Op::DepthF:
+            if (auto h = odd_home(inst.reg[0])) inst.reg[0] = *h;
+            break;
+        case Op::LoadSaIndexed:
+            if (auto h = odd_home(inst.reg[1])) inst.reg[1] = *h;
+            break;
+        case Op::Lda32:
+            if (auto h = odd_home(inst.reg[1])) inst.reg[1] = *h;
+            if (inst.b[0]) {
+                if (auto h = odd_home(inst.src[0].reg)) inst.src[0].reg = *h;
+            }
+            break;
+        case Op::Sta32:
+            if (auto h = odd_home(inst.reg[0])) inst.reg[0] = *h;
+            if (auto h = odd_home(inst.reg[1])) inst.reg[1] = *h;
+            if (inst.b[0]) {
+                if (auto h = odd_home(inst.src[0].reg)) inst.src[0].reg = *h;
+            }
+            break;
+        case Op::PackU8:
+            if (auto h = odd_home(inst.reg[0])) inst.reg[0] = *h;
+            break;
+        case Op::PackS16:
+            if (auto h = odd_home(inst.reg[0])) inst.reg[0] = *h;
+            if (auto h = odd_home(inst.reg[1])) {
+                inst.reg[1] = Reg{h->bank, static_cast<uint16_t>(h->n & ~1u)};
+                inst.u[0] = 1;
+            }
+            break;
+        case Op::UnpackInt:
+            if (auto h = odd_home(inst.reg[0])) inst.reg[0] = *h;
+            if (auto h = odd_home(inst.reg[1])) {
+                inst.reg[1] = Reg{h->bank, static_cast<uint16_t>(h->n & ~1u)};
+                inst.u[0] = 2;
+            }
+            break;
+        case Op::Test: {
+            const auto talu = static_cast<TestAlu>(inst.ctl);
+            if (talu == TestAlu::ISub32 || talu == TestAlu::Xor || talu == TestAlu::Or) {
+                if (auto h = odd_home(inst.src[0].reg)) inst.src[0].reg = *h;
+                if (auto h = odd_home(inst.src[1].reg)) inst.src[1].reg = *h;
+            } else if (auto h = odd_home(inst.src[0].reg)) {
+                inst.src[0].reg = Reg{h->bank, static_cast<uint16_t>(h->n & ~1u)};
+                inst.u[2] = 1;
+            }
+            break;
+        }
+        case Op::MoveInternal:
+            if (auto h = odd_home(inst.dst.reg)) {
+                inst.dst.reg = Reg{h->bank, static_cast<uint16_t>(h->n & ~1u)};
+                inst.dst.mask = 0x2;
+                bcast_x(inst.src[0].swz);
+            }
+            if (auto h = odd_home(inst.src[0].reg)) {
+                inst.src[0].reg = Reg{h->bank, static_cast<uint16_t>(h->n & ~1u)};
+                inst.src[0].swz = YYYY;
+            }
+            break;
+        case Op::Vec:
+            if (auto h = odd_home(inst.dst.reg)) {
+                inst.dst.reg = Reg{h->bank, static_cast<uint16_t>(h->n & ~1u)};
+                inst.dst.mask = 0x2;
+                bcast_x(inst.src[0].swz);
+                bcast_x(inst.src[1].swz);
+            }
+            for (int k = 0; k < 2; k++) {
+                if (auto h = odd_home(inst.src[k].reg)) {
+                    inst.src[k].reg = Reg{h->bank, static_cast<uint16_t>(h->n & ~1u)};
+                    for (Ch& ch : inst.src[k].swz) {
+                        if (ch == Ch::X) {
+                            ch = Ch::Y;
+                        }
+                    }
+                }
+            }
+            break;
+        case Op::Mad2:
+            if (auto h = odd_home(inst.dst.reg)) {
+                inst.dst.reg = Reg{h->bank, static_cast<uint16_t>(h->n & ~1u)};
+                inst.dst.mask = 0x2;
+                bcast_x(inst.src[0].swz);
+                bcast_x(inst.src[1].swz);
+                bcast_x(inst.src[2].swz);
+            }
+            for (int k = 0; k < 3; k++) {
+                if (auto h = odd_home(inst.src[k].reg)) {
+                    inst.src[k].reg = Reg{h->bank, static_cast<uint16_t>(h->n & ~1u)};
+                    inst.src[k].swz = YYYY;
+                }
+            }
+            break;
+        case Op::Comp:
+            if (auto h = odd_home(inst.dst.reg)) {
+                inst.dst.reg = Reg{h->bank, static_cast<uint16_t>(h->n & ~1u)};
+                inst.dst.mask = 0x2;
+            }
+            if (auto h = odd_home(inst.src[0].reg)) {
+                inst.src[0].reg = Reg{h->bank, static_cast<uint16_t>(h->n & ~1u)};
+                inst.u[1] = 1;
+            }
+            break;
+        default:
+            break;
+        }
+    }
+}
+
+void Lowering::LowerParallelCopies() {
+    bool has_pc = false;
+    for (const Inst& inst : insts) {
+        if (inst.op == Op::ParallelCopy) {
+            has_pc = true;
+            break;
+        }
+    }
+    if (!has_pc) {
+        return;
+    }
+
+    auto const_bank = [](Ch c) -> uint16_t {
+        static const uint16_t bank[] = {0, 2, 4, 12}; // Zero, One, Two, Half
+        return bank[static_cast<unsigned>(c) - static_cast<unsigned>(Ch::Zero)];
+    };
+    auto is_const_ch = [](Ch c) -> bool { return c >= Ch::Zero; };
+
+    struct Transfer {
+        Reg d_pair;
+        uint8_t mask; // 0x1, 0x2, or 0x3
+        Reg s_pair;
+        Swizzle swz;
+        Mod mod;
+        int8_t skip;
+    };
+
+    auto reads_lane = [&](const Transfer& t, Bank b, uint16_t r) -> bool {
+        if (t.s_pair.bank != b || b == Bank::Const) {
+            return false;
+        }
+        for (int l = 0; l < 2; l++) {
+            if (((t.mask >> l) & 1u) == 0) {
+                continue;
+            }
+            const Ch c = t.swz[l];
+            if (!is_const_ch(c)) {
+                const uint16_t sr = (b == Bank::Internal)
+                                        ? static_cast<uint16_t>(t.s_pair.n * 4 + static_cast<uint16_t>(c))
+                                        : static_cast<uint16_t>(t.s_pair.n + static_cast<uint16_t>(c));
+                if (sr == r) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    };
+
+    auto split_transfer = [](const Transfer& t, Transfer& t0, Transfer& t1) {
+        t0 = t;
+        t0.mask = 0x1;
+        t0.swz = {t.swz[0], t.swz[0], t.swz[0], t.swz[0]};
+        t1 = t;
+        t1.mask = 0x2;
+        t1.swz = {t.swz[1], t.swz[1], t.swz[1], t.swz[1]};
+    };
+
+    auto emit_transfer = [&](std::vector<Inst>& out, const Transfer& t) {
+        auto push_move = [&](Reg dp, uint8_t m, Reg sp, Swizzle swz, Mod mod) {
+            if (mod != Mod::None) {
+                Inst v{Op::Vec};
+                v.u[0] = static_cast<uint8_t>(VecOp::Mul);
+                v.dst = {dp, m};
+                v.src[0] = {sp, swz, mod};
+                v.src[1] = {Reg::C(2), XXXX, Mod::None};
+                v.skip = t.skip;
+                out.push_back(v);
+                return;
+            }
+            if (m == 0x1 || m == 0x2) {
+                const Ch c = swz[m == 0x1 ? 0 : 1];
+                Inst mv{Op::MoveInternal};
+                mv.dst = {dp, m};
+                if (is_const_ch(c)) {
+                    mv.src[0] = {Reg::C(const_bank(c)), XXXX, Mod::None};
+                } else {
+                    mv.src[0] = {sp, {c, c, c, c}, Mod::None};
+                }
+                mv.skip = t.skip;
+                out.push_back(mv);
+                return;
+            }
+            // m == 0x3
+            const Ch c0 = swz[0], c1 = swz[1];
+            if (is_const_ch(c0) && is_const_ch(c1)) {
+                if (c0 == c1) {
+                    Inst mv{Op::MoveInternal};
+                    mv.dst = {dp, 0x3};
+                    mv.src[0] = {Reg::C(const_bank(c0)), XXXX, Mod::None};
+                    mv.skip = t.skip;
+                    out.push_back(mv);
+                } else {
+                    Inst v{Op::Vec};
+                    v.u[0] = static_cast<uint8_t>(VecOp::Mul);
+                    v.dst = {dp, 0x3};
+                    v.src[0] = {Reg::C(0), {c0, c1, c0, c1}, Mod::None};
+                    v.src[1] = {Reg::C(2), XXXX, Mod::None};
+                    v.skip = t.skip;
+                    out.push_back(v);
+                }
+                return;
+            }
+            if (!is_const_ch(c0) && !is_const_ch(c1) &&
+                ((c0 == Ch::X && c1 == Ch::Y) || (c0 == Ch::X && c1 == Ch::X) ||
+                 (c0 == Ch::Y && c1 == Ch::Y))) {
+                Inst mv{Op::MoveInternal};
+                mv.dst = {dp, 0x3};
+                mv.src[0] = {sp, (c0 != c1) ? XYZW : (c0 == Ch::X ? XXXX : YYYY), Mod::None};
+                mv.skip = t.skip;
+                out.push_back(mv);
+                return;
+            }
+            // Mixed register/const or swapped pair (e.g. .yx): emit two 1-lane moves.
+            Inst mv0{Op::MoveInternal};
+            mv0.dst = {dp, 0x1};
+            mv0.src[0] = is_const_ch(c0) ? Src{Reg::C(const_bank(c0)), XXXX, Mod::None}
+                                         : Src{sp, {c0, c0, c0, c0}, Mod::None};
+            mv0.skip = t.skip;
+            out.push_back(mv0);
+            Inst mv1{Op::MoveInternal};
+            mv1.dst = {dp, 0x2};
+            mv1.src[0] = is_const_ch(c1) ? Src{Reg::C(const_bank(c1)), XXXX, Mod::None}
+                                         : Src{sp, {c1, c1, c1, c1}, Mod::None};
+            mv1.skip = t.skip;
+            out.push_back(mv1);
+        };
+        push_move(t.d_pair, t.mask, t.s_pair, t.swz, t.mod);
+    };
+
+    std::vector<Inst> out;
+    out.reserve(insts.size() + 32);
+    for (const Inst& inst : insts) {
+        if (inst.op != Op::ParallelCopy) {
+            out.push_back(inst);
+            continue;
+        }
+        std::vector<Transfer> pending;
+        for (const CopyEntry& ce : par_copies[inst.ctl]) {
+            Reg d = Map(ce.dst);
+            Reg s = Map(ce.src.reg);
+            uint8_t m = ce.mask;
+            Swizzle swz = ce.src.swz;
+            if ((d.n & 1u) != 0) {
+                d.n = static_cast<uint16_t>(d.n & ~1u);
+                m = 0x2;
+                swz = {swz[0], swz[0], swz[0], swz[0]};
+            }
+            if (s.bank != Bank::Const && s.bank != Bank::Internal && (s.n & 1u) != 0) {
+                s.n = static_cast<uint16_t>(s.n & ~1u);
+                for (Ch& ch : swz) {
+                    if (ch == Ch::X) {
+                        ch = Ch::Y;
+                    }
+                }
+            }
+            // Trim trivial self-copy lanes.
+            if (ce.src.mod == Mod::None && d.bank == s.bank && d.n == s.n) {
+                if ((m & 0x1u) != 0 && swz[0] == Ch::X) {
+                    m = static_cast<uint8_t>(m & ~0x1u);
+                }
+                if ((m & 0x2u) != 0 && swz[1] == Ch::Y) {
+                    m = static_cast<uint8_t>(m & ~0x2u);
+                }
+                if (m == 0) {
+                    continue;
+                }
+            }
+            // Split any mask == 0x3 transfer that cannot emit as a single atomic 2-lane op
+            // (mixed reg/const or swapped .yx) into 1-lane transfers so dependencies and
+            // cycles order safely without self-clobber or false lane coupling.
+            const bool atomic_pair =
+                ce.src.mod != Mod::None ||
+                (is_const_ch(swz[0]) && is_const_ch(swz[1])) ||
+                (!is_const_ch(swz[0]) && !is_const_ch(swz[1]) &&
+                 ((swz[0] == Ch::X && swz[1] == Ch::Y) ||
+                  (swz[0] == Ch::X && swz[1] == Ch::X) ||
+                  (swz[0] == Ch::Y && swz[1] == Ch::Y)));
+            if (m == 0x3 && !atomic_pair) {
+                Transfer t0, t1;
+                split_transfer({d, m, s, swz, ce.src.mod, inst.skip}, t0, t1);
+                pending.push_back(t0);
+                pending.push_back(t1);
+                continue;
+            }
+            pending.push_back({d, m, s, swz, ce.src.mod, inst.skip});
+        }
+
+        while (!pending.empty()) {
+            // 1. Find an unblocked transfer (prefer one reading Bank::Internal to free i0..i2 first).
+            std::size_t pick = SIZE_MAX;
+            for (std::size_t i = 0; i < pending.size(); i++) {
+                const Transfer& t = pending[i];
+                bool blocked = false;
+                for (std::size_t j = 0; j < pending.size() && !blocked; j++) {
+                    if (j == i) {
+                        continue;
+                    }
+                    for (int l = 0; l < 2 && !blocked; l++) {
+                        if (((t.mask >> l) & 1u) != 0 &&
+                            reads_lane(pending[j], t.d_pair.bank,
+                                       static_cast<uint16_t>(t.d_pair.n + l))) {
+                            blocked = true;
+                        }
+                    }
+                }
+                if (!blocked) {
+                    if (pick == SIZE_MAX ||
+                        (pending[i].s_pair.bank == Bank::Internal &&
+                         pending[pick].s_pair.bank != Bank::Internal)) {
+                        pick = i;
+                    }
+                }
+            }
+            if (pick != SIZE_MAX) {
+                emit_transfer(out, pending[pick]);
+                pending.erase(pending.begin() + static_cast<std::ptrdiff_t>(pick));
+                continue;
+            }
+
+            // 2. Try splitting a 2-lane transfer whose two lanes are not mutually coupled.
+            bool did_split = false;
+            for (std::size_t i = 0; i < pending.size(); i++) {
+                if (pending[i].mask != 0x3) {
+                    continue;
+                }
+                bool b0 = false, b1 = false;
+                for (std::size_t j = 0; j < pending.size(); j++) {
+                    if (j == i) {
+                        continue;
+                    }
+                    b0 = b0 || reads_lane(pending[j], pending[i].d_pair.bank, pending[i].d_pair.n);
+                    b1 = b1 || reads_lane(pending[j], pending[i].d_pair.bank,
+                                          static_cast<uint16_t>(pending[i].d_pair.n + 1));
+                }
+                if (!b0 || !b1) {
+                    Transfer t0, t1;
+                    split_transfer(pending[i], t0, t1);
+                    pending[i] = t0;
+                    pending.push_back(t1);
+                    did_split = true;
+                    break;
+                }
+            }
+            if (did_split) {
+                continue;
+            }
+
+            // 3. True cycle: pick a transfer (prefer mask == 0x3 to save whole pair in 1 move)
+            // and save its overwritten destination lanes into a free internal register i0..i2.
+            std::size_t cyc = 0;
+            for (std::size_t i = 0; i < pending.size(); i++) {
+                if (pending[i].mask == 0x3) {
+                    cyc = i;
+                    break;
+                }
+            }
+            uint16_t free_i = 3;
+            for (uint16_t ir = 0; ir < 3; ir++) {
+                bool used_i = false;
+                for (const Transfer& o : pending) {
+                    if (o.s_pair.bank == Bank::Internal && o.s_pair.n == ir) {
+                        used_i = true;
+                        break;
+                    }
+                }
+                if (!used_i) {
+                    free_i = ir;
+                    break;
+                }
+            }
+            if (free_i >= 3) {
+                Fail("parallel copy cycle exhausted internal registers");
+            }
+            const Transfer t = pending[cyc];
+            const Reg ireg = Reg::I(free_i);
+            Inst save{Op::MoveInternal};
+            save.dst = {ireg, t.mask};
+            save.src[0] = {t.d_pair, XYZW, Mod::None};
+            save.skip = t.skip;
+            out.push_back(save);
+
+            // Rewrite every other pending transfer reading t's written lanes to read from ireg.
+            for (std::size_t j = 0; j < pending.size(); j++) {
+                if (j == cyc) {
+                    continue;
+                }
+                Transfer& o = pending[j];
+                if (o.s_pair.bank != t.d_pair.bank || o.s_pair.n != t.d_pair.n) {
+                    continue;
+                }
+                if (o.mask == 0x3 && t.mask != 0x3) {
+                    Transfer o0, o1;
+                    split_transfer(o, o0, o1);
+                    o = o0;
+                    pending.push_back(o1);
+                }
+                Transfer& cur = pending[j];
+                bool hits = false;
+                for (int l = 0; l < 2; l++) {
+                    if (((cur.mask >> l) & 1u) != 0 && !is_const_ch(cur.swz[l]) &&
+                        ((t.mask >> static_cast<unsigned>(cur.swz[l])) & 1u) != 0) {
+                        hits = true;
+                    }
+                }
+                if (hits) {
+                    cur.s_pair = ireg;
+                }
+            }
+            emit_transfer(out, t);
+            pending.erase(pending.begin() + static_cast<std::ptrdiff_t>(cyc));
+        }
+    }
+    insts.swap(out);
+}
+
+void Lowering::CleanupEmptyBranches() {
+    for (int iter = 0; iter < 16; iter++) {
+        bool changed = false;
+
+        // 1. Thread consecutive labels (Label L1; Label L2) and jump-to-jump (Label L1; Br L2).
+        std::map<int, int> redirect;
+        for (std::size_t i = 0; i + 1 < insts.size(); i++) {
+            if (insts[i].op == Op::Label && insts[i + 1].op == Op::Label &&
+                insts[i].label != insts[i + 1].label) {
+                redirect[insts[i].label] = insts[i + 1].label;
+            } else if (insts[i].op == Op::Label && insts[i + 1].op == Op::Br &&
+                       insts[i + 1].pred == Pred::None && !insts[i + 1].sync &&
+                       insts[i].label != insts[i + 1].label) {
+                redirect[insts[i].label] = insts[i + 1].label;
+            }
+        }
+        if (!redirect.empty()) {
+            for (Inst& inst : insts) {
+                if (inst.op == Op::Br) {
+                    int target = inst.label;
+                    for (int hops = 0; hops < 8; hops++) {
+                        auto it = redirect.find(target);
+                        if (it == redirect.end() || it->second == target) {
+                            break;
+                        }
+                        target = it->second;
+                    }
+                    if (target != inst.label) {
+                        inst.label = target;
+                        changed = true;
+                    }
+                }
+            }
+        }
+
+        // 2. Drop branches to the immediately following label, and flip empty-arm
+        //    `!p0 br L1; br L2; L1:` -> `p0 br L2; L1:`.
+        std::vector<Inst> out;
+        out.reserve(insts.size());
+        for (std::size_t i = 0; i < insts.size(); i++) {
+            const Inst& cur = insts[i];
+            if (cur.op == Op::Br && !cur.sync && i + 1 < insts.size() &&
+                insts[i + 1].op == Op::Label && insts[i + 1].label == cur.label) {
+                changed = true;
+                continue;
+            }
+            if (cur.op == Op::Br && (cur.pred == Pred::NotP0 || cur.pred == Pred::P0) &&
+                !cur.sync && i + 2 < insts.size() && insts[i + 1].op == Op::Br &&
+                insts[i + 1].pred == Pred::None && insts[i + 2].op == Op::Label &&
+                insts[i + 2].label == cur.label) {
+                Inst flipped = insts[i + 1];
+                flipped.pred = (cur.pred == Pred::NotP0) ? Pred::P0 : Pred::NotP0;
+                out.push_back(flipped);
+                i++; // skip insts[i + 1]
+                changed = true;
+                continue;
+            }
+            out.push_back(cur);
+        }
+        insts.swap(out);
+
+        // 3. Remove unreferenced labels so newly adjacent branches can collapse next round.
+        std::set<int> used_labels;
+        for (const Inst& inst : insts) {
+            if (inst.op == Op::Br) {
+                used_labels.insert(inst.label);
+            }
+        }
+        out.clear();
+        for (const Inst& inst : insts) {
+            if (inst.op == Op::Label && used_labels.count(inst.label) == 0) {
+                changed = true;
+                continue;
+            }
+            out.push_back(inst);
+        }
+        insts.swap(out);
+
+        if (!changed) {
+            break;
         }
     }
 }
@@ -4955,8 +8295,10 @@ uint32_t Lowering::PhaseTemps() const {
     };
     for (uint32_t q = 0; q < quad_count; q++) {
         if (q < split.size() && split[q]) {
-            take(halves[q][0], 2, q);
-            take(halves[q][1], 2, q);
+            const uint32_t r0 = (q < scalar_half.size() && scalar_half[q][0]) ? 1u : 2u;
+            const uint32_t r1 = (q < scalar_half.size() && scalar_half[q][1]) ? 1u : 2u;
+            take(halves[q][0], r0, q);
+            take(halves[q][1], r1, q);
         } else if (q < intervals.size()) {
             take(intervals[q], 4, q);
         }
@@ -4992,18 +8334,37 @@ std::vector<bool> Lowering::SkipInvalid() const {
     // named. A predicated write needs the predicate, so every test before it runs in every
     // instance too (predicates are not tracked apart).
     std::vector<bool> skip(insts.size(), true);
-    std::set<std::pair<int, int>> needed; // (bank, register); internal: (bank, 4 * n + lane)
+    uint64_t needed[8][2]{}; // bank (0..7) x reg/lane (0..127)
     RefList refs;
     bool predicates = false;
-    const auto regs_of = [](const Reg& r, uint8_t mask, std::vector<std::pair<int, int>>& out) {
-        out.clear();
-        for (int k = 0; k < 4; k++) {
-            if (mask & (1 << k)) {
-                out.push_back(r.bank == Bank::Internal
-                                  ? std::pair{static_cast<int>(r.bank), 4 * r.n + k}
-                                  : std::pair{static_cast<int>(r.bank), r.n + k});
+    const auto set_regs = [&](const Reg& r, uint8_t mask) {
+        const unsigned b = static_cast<unsigned>(r.bank) & 7u;
+        const unsigned base = (r.bank == Bank::Internal) ? (4u * r.n) : r.n;
+        for (unsigned k = 0; k < 4; k++) {
+            if ((mask & (1u << k)) && base + k < 128u) {
+                needed[b][(base + k) >> 6] |= 1ull << ((base + k) & 63u);
             }
         }
+    };
+    const auto clr_regs = [&](const Reg& r, uint8_t mask) {
+        const unsigned b = static_cast<unsigned>(r.bank) & 7u;
+        const unsigned base = (r.bank == Bank::Internal) ? (4u * r.n) : r.n;
+        for (unsigned k = 0; k < 4; k++) {
+            if ((mask & (1u << k)) && base + k < 128u) {
+                needed[b][(base + k) >> 6] &= ~(1ull << ((base + k) & 63u));
+            }
+        }
+    };
+    const auto any_needed = [&](const Reg& r, uint8_t mask) {
+        const unsigned b = static_cast<unsigned>(r.bank) & 7u;
+        const unsigned base = (r.bank == Bank::Internal) ? (4u * r.n) : r.n;
+        for (unsigned k = 0; k < 4; k++) {
+            if ((mask & (1u << k)) && base + k < 128u &&
+                ((needed[b][(base + k) >> 6] >> ((base + k) & 63u)) & 1ull) != 0) {
+                return true;
+            }
+        }
+        return false;
     };
     // The registers a definition certainly writes (an empty mask: not known, no kill) and
     // those it may write.
@@ -5028,6 +8389,8 @@ std::vector<bool> Lowering::SkipInvalid() const {
             return inst.dst.mask;
         case Op::Lda32:
             return static_cast<uint8_t>((1u << std::min<unsigned>(inst.u[1], 4)) - 1);
+        case Op::LoadSaIndexed:
+            return static_cast<uint8_t>((1u << std::min<unsigned>(inst.u[2], 4)) - 1);
         case Op::Bitwise:
         case Op::MadI16:
         case Op::MadI32:
@@ -5043,8 +8406,7 @@ std::vector<bool> Lowering::SkipInvalid() const {
             return certain ? 0 : 0xf; // F16 ops and packs: lanes are not registers
         }
     };
-    std::vector<std::pair<int, int>> regs;
-    const auto pred_n = [](Pred p) {
+    const auto pred_n = [](Pred p) -> uint8_t {
         return p == Pred::P0 || p == Pred::NotP0 ? 0 : p == Pred::P1 || p == Pred::NotP1 ? 1 : 2;
     };
     bool branches = false;
@@ -5059,8 +8421,7 @@ std::vector<bool> Lowering::SkipInvalid() const {
     };
     const auto need_sources = [&](const Inst& inst) {
         for (const Src* s : {&inst.src[0], &inst.src[1]}) {
-            regs_of(Map(s->reg), 0xf, regs);
-            needed.insert(regs.begin(), regs.end());
+            set_regs(Map(s->reg), 0xf);
         }
     };
     if (branches) {
@@ -5069,16 +8430,10 @@ std::vector<bool> Lowering::SkipInvalid() const {
                 need_sources(inst);
             }
         }
-        // A branch has no SKIPINV bit, so an invalid instance branches on its own predicates:
-        // what decides a branch runs in every instance, or that instance would branch on a stale
-        // predicate (and could stay in a loop), as Sony's compiler keeps the loop counter's
-        // operations. So do the reads that need their neighbours (above). Without an order to
-        // follow around the loops, any write to a register such an instruction reads is kept,
-        // until nothing changes.
-        std::set<int> preds;
+        uint8_t preds = 0;
         for (const Inst& inst : insts) {
             if (inst.op == Op::Br && inst.pred != Pred::None) {
-                preds.insert(pred_n(inst.pred));
+                preds |= static_cast<uint8_t>(1u << pred_n(inst.pred));
             }
         }
         for (bool changed = true; changed;) {
@@ -5090,13 +8445,11 @@ std::vector<bool> Lowering::SkipInvalid() const {
                 }
                 Refs(const_cast<Inst&>(inst), refs);
                 bool keep = (inst.op == Op::Sample2D && NeedsBlock(inst)) ||
-                            (inst.op == Op::Test && preds.count(inst.u[1]) != 0);
+                            (inst.op == Op::Test && ((preds >> inst.u[1]) & 1u) != 0);
                 for (const Ref& r : refs) {
-                    if (r.def) {
-                        regs_of(Map(*r.reg), written(inst, Map(*r.reg), false), regs);
-                        for (const auto& k : regs) {
-                            keep = keep || needed.count(k) != 0;
-                        }
+                    if (r.def && !keep) {
+                        const Reg mr = Map(*r.reg);
+                        keep = any_needed(mr, written(inst, mr, false));
                     }
                 }
                 if (!keep) {
@@ -5106,12 +8459,11 @@ std::vector<bool> Lowering::SkipInvalid() const {
                 changed = true;
                 for (const Ref& r : refs) {
                     if (!r.def || inst.pred != Pred::None) {
-                        regs_of(Map(*r.reg), 0xf, regs);
-                        needed.insert(regs.begin(), regs.end());
+                        set_regs(Map(*r.reg), 0xf);
                     }
                 }
                 if (inst.pred != Pred::None) {
-                    preds.insert(pred_n(inst.pred));
+                    preds |= static_cast<uint8_t>(1u << pred_n(inst.pred));
                 }
             }
         }
@@ -5126,11 +8478,9 @@ std::vector<bool> Lowering::SkipInvalid() const {
         bool keep = (inst.op == Op::Sample2D && NeedsBlock(inst)) ||
                     (inst.op == Op::Test && predicates);
         for (const Ref& r : refs) {
-            if (r.def) {
-                regs_of(Map(*r.reg), written(inst, Map(*r.reg), false), regs);
-                for (const auto& k : regs) {
-                    keep = keep || needed.count(k) != 0;
-                }
+            if (r.def && !keep) {
+                const Reg mr = Map(*r.reg);
+                keep = any_needed(mr, written(inst, mr, false));
             }
         }
         if (!keep) {
@@ -5139,16 +8489,13 @@ std::vector<bool> Lowering::SkipInvalid() const {
         skip[n] = false;
         for (const Ref& r : refs) {
             if (r.def && inst.pred == Pred::None) {
-                regs_of(Map(*r.reg), written(inst, Map(*r.reg), true), regs);
-                for (const auto& k : regs) {
-                    needed.erase(k);
-                }
+                const Reg mr = Map(*r.reg);
+                clr_regs(mr, written(inst, mr, true));
             }
         }
         for (const Ref& r : refs) {
             if (!r.def || inst.pred != Pred::None) {
-                regs_of(Map(*r.reg), 0xf, regs);
-                needed.insert(regs.begin(), regs.end());
+                set_regs(Map(*r.reg), 0xf);
             }
         }
         predicates = predicates || inst.pred != Pred::None;
@@ -5327,24 +8674,27 @@ void Lowering::Encode(Encoder& e, LowerResult& result) {
                 ia.op == Op::KillUnlessP1 || ib.op == Op::KillUnlessP1 ||
                 ia.op == Op::DepthF || ib.op == Op::DepthF ||
                 ia.op == Op::Test || ib.op == Op::Test ||
+                ia.op == Op::LoadSaIndexed || ib.op == Op::LoadSaIndexed ||
                 ia.op == Op::EndVertex || ib.op == Op::EndVertex) {
                 return false;
             }
             Refs(const_cast<Inst&>(ia), r1);
             Refs(const_cast<Inst&>(ib), r2);
             for (const Ref& x : r1) {
-                if (x.reg->bank == Bank::Internal) {
+                const Reg rx = Map(*x.reg);
+                if (rx.bank == Bank::Internal) {
                     return false;
                 }
-                if (x.reg->bank == Bank::Const) {
+                if (rx.bank == Bank::Const) {
                     continue;
                 }
                 for (const Ref& y : r2) {
-                    if (y.reg->bank == Bank::Internal) {
+                    const Reg ry = Map(*y.reg);
+                    if (ry.bank == Bank::Internal) {
                         return false;
                     }
-                    if ((x.def || y.def) && x.reg->bank == y.reg->bank &&
-                        x.reg->n < y.reg->n + 4 && y.reg->n < x.reg->n + 4) {
+                    if ((x.def || y.def) && rx.bank == ry.bank &&
+                        rx.n < ry.n + 4 && ry.n < rx.n + 4) {
                         return false;
                     }
                 }
@@ -5377,7 +8727,31 @@ void Lowering::Encode(Encoder& e, LowerResult& result) {
             e.skip_invalid = skip[n];
         }
         e.sync_start = i.sync && i.op == Op::Vec;
-        if (dual_issue && n + 1 < insts.size() && (!skip_auto || skip[n] == skip[n + 1]) &&
+        const auto is_self_move = [&](const Inst& mv) {
+            if (mv.op != Op::MoveInternal || mv.sync || mv.src[0].mod != Mod::None) {
+                return false;
+            }
+            const Reg d = Map(mv.dst.reg);
+            const Reg s = Map(mv.src[0].reg);
+            if (d.bank != s.bank || d.n != s.n || d.bank == Bank::Internal) {
+                return false;
+            }
+            if (mv.dst.mask == 0x3) {
+                return mv.src[0].swz == XYZW;
+            }
+            if (mv.dst.mask == 0x1) {
+                return mv.src[0].swz[0] == Ch::X;
+            }
+            if (mv.dst.mask == 0x2) {
+                return mv.src[0].swz[1] == Ch::Y;
+            }
+            return false;
+        };
+        if (is_self_move(i)) {
+            continue;
+        }
+        if (dual_issue && n + 1 < insts.size() && !is_self_move(insts[n + 1]) &&
+            (!skip_auto || skip[n] == skip[n + 1]) &&
             !i.sync && !insts[n + 1].sync && guarded(n)) {
             DualOp first, second;
             if (dual_of(i, first) && dual_of(insts[n + 1], second) && dual_apart(first, second) &&
@@ -5387,9 +8761,27 @@ void Lowering::Encode(Encoder& e, LowerResult& result) {
             }
         }
         switch (i.op) {
-        case Op::Phas:
+        case Op::Phas: {
             e.Phas(i.b[0], i.u[0]);
+            // PHAS carries no nosched bit: emit a nosched NOP only when the first emitted
+            // instruction after PHAS writes an internal register (matching psp2cgc and Op::Label).
+            std::size_t k = n + 1;
+            while (k < insts.size() &&
+                   (insts[k].op == Op::PhaseStart || is_self_move(insts[k]))) {
+                k++;
+            }
+            if (k < insts.size() && insts[k].op != Op::Label) {
+                bool writes_internal = false;
+                Refs(const_cast<Inst&>(insts[k]), refs);
+                for (const Ref& r : refs) {
+                    writes_internal |= r.def && r.reg->bank == Bank::Internal;
+                }
+                if (writes_internal) {
+                    e.Nop();
+                }
+            }
             break;
+        }
         case Op::Nop:
             if (i.sync) {
                 e.NopSyncEnd();
@@ -5441,6 +8833,15 @@ void Lowering::Encode(Encoder& e, LowerResult& result) {
                 insts[n + 1].label == i.label && !i.sync) {
                 break;
             }
+            if ((i.pred == Pred::NotP0 || i.pred == Pred::P0) && !i.sync &&
+                n + 2 < insts.size() &&
+                insts[n + 1].op == Op::Br && insts[n + 1].pred == Pred::None &&
+                insts[n + 2].op == Op::Label && insts[n + 2].label == i.label) {
+                const Pred flipped = (i.pred == Pred::NotP0) ? Pred::P0 : Pred::NotP0;
+                fixups.emplace_back(e.Br(flipped, insts[n + 1].sync), insts[n + 1].label);
+                n++; // skip the unconditional branch
+                break;
+            }
             fixups.emplace_back(e.Br(i.pred, i.sync), i.label);
             break;
         case Op::PhaseStart:
@@ -5478,12 +8879,13 @@ void Lowering::Encode(Encoder& e, LowerResult& result) {
             if (i.b[0]) {
                 e.UnpackF16x4(D(i.dst), Map(i.reg[0]));
             } else {
-                e.MoveF32x4(D(i.dst), Map(i.reg[0]), Map(i.reg[1]));
+                e.MoveF32x4(D(i.dst), Map(i.reg[0]), Map(i.reg[1]), false,
+                            i.b[1] ? i.u[0] : PackSelIdentity);
             }
             break;
         case Op::PackF16:
             e.PackF16(D(i.dst), Map(i.reg[0]), Map(i.reg[1]), false,
-                      i.b[1] ? PackSelBroadcast(0) : PackSelIdentity);
+                      i.b[1] ? PackSelBroadcast(i.u[0] & 1u) : PackSelIdentity);
             break;
         case Op::MoveInternal:
             e.MoveInternal(D(i.dst), S(i.src[0]), i.pred);
@@ -5541,7 +8943,7 @@ void Lowering::Encode(Encoder& e, LowerResult& result) {
         case Op::MadI32:
             if (i.ctl == 1) {
                 e.Ima32(Map(i.reg[0]), Map(i.reg[1]), I(i.iop[0]), I(i.iop[1]), i.u[1], i.b[1],
-                        i.u[2] != 0);
+                        i.u[2] != 0, i.pred);
                 break;
             }
             if (i.b[0]) {
@@ -5597,6 +8999,17 @@ void Lowering::Encode(Encoder& e, LowerResult& result) {
         case Op::UnpackU8:
             e.UnpackU8(D(i.dst), Map(i.reg[0]), i.u[0]);
             break;
+        case Op::LoadSaIndexed: {
+            const Reg dst = Map(i.reg[0]);
+            const Reg idx = Map(i.reg[1]);
+            e.SetIndex1(idx, i.u[0], i.u[1]);
+            for (uint8_t k = 0; k < i.u[2]; k++) {
+                e.ReadSaIndexed(Reg{dst.bank, static_cast<uint16_t>(dst.n + k)}, k);
+            }
+            break;
+        }
+        case Op::ParallelCopy:
+            Fail("unlowered parallel copy reached encoder");
         }
     }
     for (const auto& [word, label] : fixups) {
@@ -5627,13 +9040,16 @@ LowerResult Lowering::Run(Encoder& e, int level) {
     // ranges; when the registers then do not fit, the program is lowered again without
     // it. The first tier places registers by each quad's hull (Hulls): no dataflow.
     std::vector<Inst> original;
+    std::vector<std::vector<CopyEntry>> original_par_copies;
     if (level >= 2) {
         original = insts;
+        original_par_copies = par_copies;
     }
     const uint32_t original_quads = quad_count;
     // The intervals and sets stay: Liveness makes them again in place.
     const auto reset = [&] {
         insts = original;
+        par_copies = original_par_copies;
         quad_count = original_quads;
         coalesced_outputs.clear();
         spilled = temp_count = pa_count = peak_live = peak_at = 0;
@@ -5649,7 +9065,8 @@ LowerResult Lowering::Run(Encoder& e, int level) {
             MarkReach(); // on the input, which the spills are applied to
         }
     }
-    const auto lower = [&](int hoist) {
+    const auto lower = [&](int hoist, bool* hoist_reverted = nullptr) -> bool {
+      bool hoisted = false;
       for (;;) {
         if (level >= 2) {
             for (const uint32_t q : spill_set) {
@@ -5662,10 +9079,10 @@ LowerResult Lowering::Run(Encoder& e, int level) {
             Dump("input");
             if (hoist >= 2) {
                 if (hoist == 3) {
-                    HoistLoadsGlobal();
+                    hoisted |= HoistLoadsGlobal();
                     Dump("hoist global");
                 }
-                HoistLoads(hoist);
+                hoisted |= HoistLoads(hoist, hoist_reverted);
                 Dump("hoist");
             }
             CoalesceOutputs();
@@ -5688,21 +9105,29 @@ LowerResult Lowering::Run(Encoder& e, int level) {
             Dump("two-wide again");
             InternalDeadWrites();
             Liveness(true);
-            DeadStores();
+            bool dirty = DeadStores();
+            dirty |= InternalDeadWrites();
+            CoalesceVirtualMoves(!dirty);
             Dump("final");
         }
         // The first tier spills in place (it runs no passes); the second lowers again from
         // its input with the quad added to the spill set.
         bool again = false;
+        bool liveness_ready = (level >= 2 && split_pairs);
         for (;;) {
             if (level < 2) {
                 Hulls();
-            } else {
+            } else if (!liveness_ready) {
                 Liveness(split_pairs);
             }
+            liveness_ready = false;
             try {
                 if (split_pairs) {
-                    AllocatePairs();
+                    if (level >= 2) {
+                        AllocateGraph();
+                    } else {
+                        AllocatePairs();
+                    }
                 } else {
                     Allocate();
                 }
@@ -5729,16 +9154,19 @@ LowerResult Lowering::Run(Encoder& e, int level) {
             FoldOutputCopy();
             SinkSampleWaits();
         }
+        return hoisted;
     };
     if (level >= 2 && occupancy) {
         // The lowering with the most instances is kept as it ended, and encoded from that.
         struct Kept {
             std::vector<Inst> insts;
+            std::vector<std::vector<CopyEntry>> par_copies;
             uint32_t quad_count = 0;
-            std::vector<QuadLanes> live, uses, defs, live_in;
+            QuadLanesTable live, uses, defs, live_in;
             std::vector<Interval> intervals;
             std::vector<bool> split;
             std::vector<std::array<Interval, 2>> halves;
+            std::vector<std::array<bool, 2>> scalar_half;
             std::set<uint32_t> coalesced_outputs;
             uint32_t spilled = 0, temp_count = 0, pa_count = 0, peak_live = 0, peak_at = 0;
             std::vector<uint16_t> peak_regs;
@@ -5748,6 +9176,7 @@ LowerResult Lowering::Run(Encoder& e, int level) {
         };
         const auto swap_state = [this](Kept& k) {
             std::swap(insts, k.insts);
+            std::swap(par_copies, k.par_copies);
             std::swap(quad_count, k.quad_count);
             std::swap(live, k.live);
             std::swap(uses, k.uses);
@@ -5756,6 +9185,7 @@ LowerResult Lowering::Run(Encoder& e, int level) {
             std::swap(intervals, k.intervals);
             std::swap(split, k.split);
             std::swap(halves, k.halves);
+            std::swap(scalar_half, k.scalar_half);
             std::swap(coalesced_outputs, k.coalesced_outputs);
             std::swap(spilled, k.spilled);
             std::swap(temp_count, k.temp_count);
@@ -5770,9 +9200,12 @@ LowerResult Lowering::Run(Encoder& e, int level) {
         };
         std::optional<Kept> kept;
         uint32_t best = 0;
+        const uint32_t max_instances = occupancy(0, 0);
         for (const int hoist : {3, 2, 1}) {
+            bool hoisted = false;
+            bool reverted = false;
             try {
-                lower(hoist);
+                hoisted = lower(hoist, &reverted);
             } catch (const std::exception&) {
                 reset();
                 continue;
@@ -5782,6 +9215,12 @@ LowerResult Lowering::Run(Encoder& e, int level) {
                 best = instances;
                 kept.emplace();
                 swap_state(*kept);
+            }
+            if ((!hoisted && !reverted) || best >= max_instances) {
+                if (!kept) {
+                    reset();
+                }
+                break;
             }
             reset();
         }
@@ -5805,8 +9244,6 @@ LowerResult Lowering::Run(Encoder& e, int level) {
             break;
         }
     }
-    CheckInternals();
-    CheckTemps();
     LowerResult result;
     result.temp_count = temp_count;
     result.phase_temps = PhaseTemps();
@@ -5816,11 +9253,58 @@ LowerResult Lowering::Run(Encoder& e, int level) {
     result.pa_count = pa_count;
     result.spilled = spilled;
     result.scratch_bytes = spill_slots * 16;
+    LowerParallelCopies();
+    // Strip coalesced physical self-moves before Encode so Dual pairing and empty-arm branch
+    // collapse operate on the cleaned stream (PhaseTemps ran above on original indices).
+    if (level >= 2) {
+        std::vector<Inst> cleaned;
+        cleaned.reserve(insts.size());
+        for (const Inst& mv : insts) {
+            bool self_mv = false;
+            if (mv.op == Op::MoveInternal && !mv.sync && mv.src[0].mod == Mod::None) {
+                const Reg d = Map(mv.dst.reg);
+                const Reg s = Map(mv.src[0].reg);
+                if (d.bank == s.bank && d.n == s.n && d.bank != Bank::Internal) {
+                    if (mv.dst.mask == 0x3) {
+                        self_mv = (mv.src[0].swz == XYZW);
+                    } else if (mv.dst.mask == 0x1) {
+                        self_mv = (mv.src[0].swz[0] == Ch::X);
+                    } else if (mv.dst.mask == 0x2) {
+                        self_mv = (mv.src[0].swz[1] == Ch::Y);
+                    }
+                }
+            }
+            if (!self_mv) {
+                cleaned.push_back(mv);
+            }
+        }
+        insts.swap(cleaned);
+        CleanupEmptyBranches();
+    }
+    CheckInternals();
+    CheckTemps();
     Encode(e, result);
     return result;
 }
 
 } // Anonymous namespace
+
+void Builder::RemapSecAttr(uint16_t sym_base, uint16_t new_base, bool to_pa) {
+    RefList refs;
+    for (Inst& inst : insts) {
+        Refs(inst, refs, &par_copies);
+        for (const Ref& r : refs) {
+            if (r.reg->bank == Bank::SecAttr) {
+                if (r.reg->n >= sym_base) {
+                    r.reg->n = static_cast<uint16_t>(new_base + (r.reg->n - sym_base));
+                }
+                if (to_pa) {
+                    r.reg->bank = Bank::PrimAttr;
+                }
+            }
+        }
+    }
+}
 
 LowerResult Builder::Lower(Encoder& e, int level) {
     e.skip_invalid = skip_invalid;
@@ -5830,7 +9314,7 @@ LowerResult Builder::Lower(Encoder& e, int level) {
         cls.push_back({Bank::Temp, 0, 64});
     }
     LoweringScratch s;
-    Lowering lowering{insts, cls, s};
+    Lowering lowering{insts, par_copies, cls, s};
     lowering.skip_auto = skip_invalid_auto;
     lowering.split_pairs = split_pairs;
     lowering.dual_issue = dual_issue;

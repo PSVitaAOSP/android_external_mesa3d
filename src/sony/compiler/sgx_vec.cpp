@@ -28,6 +28,8 @@
 #include <stdexcept>
 #include <algorithm>
 #include <bitset>
+#include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #include "compiler/nir/nir.h"
@@ -55,7 +57,7 @@ const Src ConstZero{Reg::C(0), XXXX};
 const Src ConstOne{Reg::C(2), XXXX};
 
 /* the IR's MaxVirtualQuads (usse_ir.cpp), less room for the quads its passes add */
-constexpr unsigned MaxQuads = 224;
+constexpr unsigned MaxQuads = 16000;
 /* the secondary attribute words a translation may take, past SGX_MAX_SA (sgx_compile) */
 constexpr unsigned SaRoom = 4 * SGX_MAX_SA;
 
@@ -76,11 +78,23 @@ struct Operand {
    bool f16 = false;
 };
 
-struct Cmp {
+struct CmpLeaf {
    Cond cond = Cond::Ne;
    Operand a, b;
    /* 0 float; 1 and 2 32-bit integers, signed and unsigned (IntTest) */
    uint8_t kind = 0;
+};
+
+struct Cmp {
+   static constexpr unsigned MaxLeaves = 8;
+   Cond cond = Cond::Ne;
+   Operand a, b;
+   /* 0 float; 1 and 2 32-bit integers, signed and unsigned (IntTest) */
+   uint8_t kind = 0;
+   /* Optional chained comparisons: 0 = single leaf, 1 = AND, 2 = OR */
+   uint8_t chain = 0;
+   uint8_t extra_count = 0;
+   CmpLeaf extra[MaxLeaves - 1];
 };
 
 struct Val {
@@ -126,6 +140,40 @@ Inverted(Cond c)
    }
 }
 
+Cmp
+InvertCmp(const Cmp &c)
+{
+   Cmp r = c;
+   r.cond = Inverted(r.cond);
+   if (r.chain) {
+      for (unsigned k = 0; k < r.extra_count; k++)
+         r.extra[k].cond = Inverted(r.extra[k].cond);
+      r.chain = (r.chain == 1) ? 2 : 1;
+   }
+   return r;
+}
+
+/* Under strict IEEE-754 (Vulkan/GLES), inverting a float order comparison
+ * (`!(a < b)` -> `a >= b`) returns false on NaN instead of true. Eq/Ne and
+ * integer comparisons are exact to invert. */
+bool
+CanInvertCmp(const Cmp &c, bool gxp_mode)
+{
+   if (gxp_mode)
+      return true;
+   auto leaf_ok = [](uint8_t k, Cond cond) {
+      return k != 0 || cond == Cond::Eq || cond == Cond::Ne;
+   };
+   if (!leaf_ok(c.kind, c.cond))
+      return false;
+   if (c.chain) {
+      for (unsigned k = 0; k < c.extra_count; k++)
+         if (!leaf_ok(c.extra[k].kind, c.extra[k].cond))
+            return false;
+   }
+   return true;
+}
+
 Src
 Direct(const Operand &o)
 {
@@ -152,24 +200,44 @@ LoadConstIsInt16(const nir_load_const_instr *lc)
    if (lc->def.bit_size != 16)
       return false;
    bool saw_int = false;
-   nir_foreach_use(src, &lc->def) {
-      nir_instr *u = nir_src_use_instr(src);
-      if (!u || u->type != nir_instr_type_alu)
-         continue;
-      nir_alu_instr *alu = nir_instr_as_alu(u);
-      if (alu->op == nir_op_mov || alu->op == nir_op_vec2 ||
-          alu->op == nir_op_vec3 || alu->op == nir_op_vec4)
-         continue;
-      const nir_op_info &info = nir_op_infos[alu->op];
-      for (unsigned i = 0; i < info.num_inputs; i++) {
-         if (&alu->src[i].src == src) {
-            if (alu->op == nir_op_bcsel && i > 0)
-               continue;
-            nir_alu_type bt = nir_alu_type_get_base_type(info.input_types[i]);
-            if (bt == nir_type_float)
-               return false;
-            if (bt == nir_type_int || bt == nir_type_uint)
-               saw_int = true;
+   std::vector<const nir_def *> work{&lc->def};
+   std::unordered_set<const nir_def *> seen{&lc->def};
+   while (!work.empty()) {
+      const nir_def *cur = work.back();
+      work.pop_back();
+      nir_foreach_use(src, cur) {
+         nir_instr *u = nir_src_use_instr(src);
+         if (!u)
+            continue;
+         if (u->type == nir_instr_type_phi) {
+            const nir_def *pd = &nir_instr_as_phi(u)->def;
+            if (seen.insert(pd).second)
+               work.push_back(pd);
+            continue;
+         }
+         if (u->type != nir_instr_type_alu)
+            continue;
+         nir_alu_instr *alu = nir_instr_as_alu(u);
+         if (alu->op == nir_op_mov || alu->op == nir_op_vec2 ||
+             alu->op == nir_op_vec3 || alu->op == nir_op_vec4) {
+            if (seen.insert(&alu->def).second)
+               work.push_back(&alu->def);
+            continue;
+         }
+         const nir_op_info &info = nir_op_infos[alu->op];
+         for (unsigned i = 0; i < info.num_inputs; i++) {
+            if (&alu->src[i].src == src) {
+               if (alu->op == nir_op_bcsel && i > 0) {
+                  if (seen.insert(&alu->def).second)
+                     work.push_back(&alu->def);
+                  continue;
+               }
+               nir_alu_type bt = nir_alu_type_get_base_type(info.input_types[i]);
+               if (bt == nir_type_float)
+                  return false;
+               if (bt == nir_type_int || bt == nir_type_uint)
+                  saw_int = true;
+            }
          }
       }
    }
@@ -223,7 +291,7 @@ SwizzleConst(const float *v, unsigned comps, bool *negative)
 /* The secondary attribute words ConstVec gives v, its bits in bits; 0 when
  * the swizzle constants make it */
 unsigned
-LiteralWords(const float *v, unsigned comps, uint32_t bits[4])
+LiteralWords(const float *v, unsigned comps, uint32_t bits[4], bool pack_scalar = true)
 {
    bool negative;
 
@@ -233,6 +301,13 @@ LiteralWords(const float *v, unsigned comps, uint32_t bits[4])
       return 0;
    for (unsigned c = 0; c < comps; c++)
       memcpy(&bits[c], &v[c], 4);
+   if (pack_scalar) {
+      bool all_same = true;
+      for (unsigned c = 1; c < comps; c++)
+         all_same &= (bits[c] == bits[0]);
+      if (all_same)
+         return 1;
+   }
    return comps > 2 ? 4 : 2;
 }
 
@@ -244,9 +319,55 @@ ConstOnlyUse(nir_src *src)
 {
    nir_intrinsic_instr *in;
 
-   if (nir_src_is_if(src) || nir_src_use_instr(src)->type != nir_instr_type_intrinsic)
+   if (nir_src_is_if(src))
       return false;
-   in = nir_instr_as_intrinsic(nir_src_use_instr(src));
+   nir_instr *user = nir_src_use_instr(src);
+   if (user->type == nir_instr_type_alu &&
+       src->ssa->num_components == 1 &&
+       (src->ssa->bit_size == 32 || src->ssa->bit_size == 16) &&
+       nir_src_is_const(*src)) {
+      nir_alu_instr *alu = nir_instr_as_alu(user);
+      if (alu->def.bit_size == 32 || alu->def.bit_size == 16) {
+         const uint32_t v = nir_src_as_uint(*src);
+         const int32_t sv = static_cast<int32_t>(v);
+         const bool imm7_u = v <= 127u;
+         const bool imm7_s = imm7_u || (sv < 0 && -static_cast<int64_t>(sv) <= 127);
+         switch (alu->op) {
+         case nir_op_ishl:
+         case nir_op_ishr:
+         case nir_op_ushr:
+            if (src == &alu->src[1].src)
+               return true;
+            break;
+         case nir_op_iand:
+         case nir_op_ior:
+         case nir_op_ixor:
+         case nir_op_imul: {
+            const unsigned idx = src == &alu->src[0].src ? 0u : 1u;
+            if (imm7_u && !nir_src_is_const(alu->src[1u - idx].src))
+               return true;
+            break;
+         }
+         case nir_op_iadd: {
+            const unsigned idx = src == &alu->src[0].src ? 0u : 1u;
+            if (imm7_s && !nir_src_is_const(alu->src[1u - idx].src))
+               return true;
+            break;
+         }
+         case nir_op_isub:
+            if (src == &alu->src[1].src && imm7_s)
+               return true;
+            if (src == &alu->src[0].src && imm7_u && !nir_src_is_const(alu->src[1].src))
+               return true;
+            break;
+         default:
+            break;
+         }
+      }
+   }
+   if (user->type != nir_instr_type_intrinsic)
+      return false;
+   in = nir_instr_as_intrinsic(user);
    switch (in->intrinsic) {
    case nir_intrinsic_load_uniform:
       return src == &in->src[0];
@@ -291,7 +412,8 @@ OffsetUse(nir_src *src)
  * immediate and a register both); *offsets when storage accesses' byte
  * offsets alone do */
 unsigned
-ValueReads(nir_def *d, bool *alu_only, bool *offsets = nullptr)
+ValueReads(nir_def *d, bool *alu_only, bool *offsets = nullptr,
+           const std::unordered_set<const nir_instr *> *skip_users = nullptr)
 {
    std::vector<nir_instr *> seen;
    unsigned n = 0;
@@ -309,9 +431,11 @@ ValueReads(nir_def *d, bool *alu_only, bool *offsets = nullptr)
       }
       if (ConstOnlyUse(src))
          continue;
+      user = nir_src_use_instr(src);
+      if (skip_users && skip_users->count(user))
+         continue;
       if (offsets && !OffsetUse(src))
          *offsets = false;
-      user = nir_src_use_instr(src);
       if (user->type != nir_instr_type_alu) {
          *alu_only = false;
       } else {
@@ -337,6 +461,8 @@ public:
    void KeepMemTex();
    void Run();
    bool spill = false;          /* sgx_compile_options.spill: the scratch's words kept */
+   bool allow_sec_hoist = true;
+   bool UsedSecHoist() const { return !sec_outs.empty(); }
 
 private:
    nir_shader *s;
@@ -345,8 +471,7 @@ private:
    Ir::Builder e;
    std::vector<Val> vals;
 
-   uint8_t quad_refs[MaxQuads] = {};
-   std::vector<uint16_t> free_quads;
+   std::vector<bool> quad_is_phi;
    unsigned quads_made = 0;
 
    /* PlaceUniforms: the secondary attributes kept back for the translation's own literals */
@@ -355,12 +480,19 @@ private:
    bool wait_pending = false;
    bool uses_kill = false;
    bool has_kill = false;
+   bool use_p1_kills = false;
+   bool entry_kill = false;
+   bool p1_inited = false;
+   unsigned kill_count = 0;
+   nir_intrinsic_instr *early_kill_instr = nullptr;
+   bool early_killed = false;
    Operand kill;
    /* gl_FragDepth: `depthf` ends the first phase in the kill's place */
    bool writes_depth = false;
    bool has_depth = false;
    Operand depth;
    bool has_color = false;
+   bool color_owned = false;    /* color quad belongs solely to store_output accumulation */
    bool color_f16 = false;      /* color is the issued texel's F16 pair */
    Operand color;
    /* SampleBlend's F32 blend: past the primary attributes the colour crosses
@@ -379,6 +511,17 @@ private:
    std::vector<nir_tex_instr *> pds_same;     /* the same read elsewhere */
    unsigned pds_loc = 0;
    unsigned texel_pa = 0;
+   /* Multi-query PDS non-dependent texture table (GXP mode) */
+   struct GxpPdsEntry {
+      uint8_t unit;
+      uint8_t coord_slot;
+      uint8_t pa_base;
+      uint8_t pa_words;
+      uint8_t format; /* 0=f32x4, 1=f16x4, 2=raw u32 */
+      std::vector<nir_tex_instr *> texes;
+   };
+   std::vector<GxpPdsEntry> gxp_pds;
+   int GxpPdsIndex(const nir_tex_instr *tex) const;
    int loc_map[64];
    int out_map[64];
    int color_all = -1;          /* gl_FragColor's location: it writes every target */
@@ -419,16 +562,39 @@ private:
    std::vector<sgx_sa_word> mem_tex;
    bool ubo_const = false;           /* one read at a constant offset */
 
+   /* GXP Secondary Program uniform hoisting */
+   enum class SecState : uint8_t { None, Internal, Output };
+   static constexpr uint16_t SecSymBase = 128;
+   struct SecOut {
+      nir_def *def;
+      uint16_t sym_sa;
+      uint8_t comps;
+   };
+   std::vector<SecState> sec_state;
+   std::vector<Operand> sec_out_op;
+   std::vector<SecOut> sec_outs;
+   std::vector<nir_instr *> sec_instrs;
+   unsigned sec_out_words = 0;
+   bool in_secondary = false;
+   std::unordered_set<const nir_instr *> pack_u8_skip;
+   std::unordered_set<const nir_instr *> pred_alu_skip;
+   int const_data_sa = -1;
+   bool MatchPredAlu(const nir_alu_instr *sel, nir_alu_instr *&op_alu, unsigned &y_sel_idx,
+                     unsigned &op_k_idx, bool &y_neg, bool &k_neg) const;
+   void FindSecHoist();
+   void EmitSecondary();
+
    /* ---- virtual quads ---- */
-   int NewQuad();
+   int NewQuad(uint8_t bucket = 2);
    void Ref(const Operand &o);
    void Unref(Operand &o);
-   Operand Fresh(unsigned comps);
+   Operand Fresh(unsigned comps, bool temp_only = false, bool unsplit = false);
 
    /* ---- secondary attributes ---- */
    int SaAlloc(unsigned words, unsigned align);
    int SaUniform(unsigned slot);
    int SaLiteral(const uint32_t *bits, unsigned words);
+   int SaScalarLiteral(uint32_t bit_val);
    int SaSampler(unsigned unit, bool fetch = false);
    int SaTexPlane(unsigned unit, bool fetch = false);
    int SaBlendColor();
@@ -466,6 +632,7 @@ private:
    Val &V(nir_def *d) { return vals[d->index]; }
    void Define(nir_def *d, const Operand &o);
    void DefineCmp(nir_def *d, Cond cond, const Operand &a, const Operand &b, uint8_t kind = 0);
+   void DefineCmpObj(nir_def *d, const Cmp &c);
    Operand RawValue(nir_def *d);
    Operand Value(nir_def *d);
    Operand Value16(nir_def *d);
@@ -492,7 +659,7 @@ private:
    Operand Binary(VecOp op, const Operand &a, const Operand &b, unsigned comps);
    Operand ToFloat(const Cmp &c, unsigned comps);
    void CmpPrepare(const Cmp &c);
-   void CmpTest(const Cmp &c, uint8_t pred_n, unsigned lane);
+   void CmpTest(const Cmp &c, uint8_t pred_n, unsigned lane, Pred pred = Pred::None);
 
    /* ---- 32-bit integers ---- */
    Reg IntLit(uint32_t v);
@@ -502,9 +669,18 @@ private:
    Reg IntBits(const Operand &o, unsigned c, std::vector<Operand> &tmps);
    Reg IntWork(Reg r, std::vector<Operand> &tmps);
    bool IntAlu(nir_alu_instr *alu);
-   void IntTest(const Cmp &c, uint8_t pred_n, unsigned lane);
-   Operand IntToFloat(const Operand &o, unsigned comps, bool is_signed);
-   Operand FloatToInt(const Operand &o, unsigned comps, bool is_signed);
+   void IntTest(const Cmp &c, uint8_t pred_n, unsigned lane, Pred pred = Pred::None);
+   Operand IntToFloat(const Operand &o, unsigned comps, bool is_signed, bool narrow16 = false);
+   Operand FloatToInt(const Operand &o, unsigned comps, bool is_signed, bool narrow16 = false);
+   bool IsSmallInt16(nir_def *d, bool is_signed) const;
+   bool FloatRange(nir_def *d, uint8_t comp, float &lo, float &hi, int depth = 0) const;
+   bool Lo16OnlyUses(nir_def *d, int depth = 0) const;
+   bool IntRange(nir_def *d, int64_t &lo, int64_t &hi, int depth = 0,
+                 const nir_def *skip_reg = nullptr) const;
+   bool IsNonNeg31(nir_def *d) const;
+   bool MatchPackU8Scale(const nir_alu_instr *alu, nir_def *&out_def, uint8_t &out_comp) const;
+   bool CanAliasLoadReg(nir_intrinsic_instr *in) const;
+   bool CmpDirectFloat(const Cmp &c, unsigned lane, Src &s1, uint8_t &chan, Src &s2, bool &s2_scalar, Cond &cond) const;
    Operand Select(const Cmp &c, const Operand &x, const Operand &y, unsigned comps);
    Operand ConstVec(const float *v, unsigned comps);
    Operand InRegisters(const Operand &o, unsigned comps);
@@ -561,6 +737,7 @@ private:
       int top, exit;
       std::vector<nir_def *> held;
       bool sync;                         /* its body holds a sync section */
+      bool single_trip;                  /* no continue + body ends in jump */
       unsigned opened;                   /* defs when it began */
    };
    std::vector<Loop> loops;
@@ -591,55 +768,48 @@ private:
    void CfIf(nir_if *nif);
    void CfLoop(nir_loop *loop);
    void CfJump(nir_jump_instr *jump);
+   void PreAllocPhis(nir_function_impl *impl);
+   bool HasPhiCopies(nir_block *pred, nir_block *succ) const;
+   void EmitPhiCopies(nir_block *pred, nir_block *succ);
 };
 
 /* ---- virtual quads ---- */
 
 int
-Tx::NewQuad()
+Tx::NewQuad(uint8_t /*bucket*/)
 {
-   int q;
-
-   if (!free_quads.empty()) {
-      /* the one freed last: the shortest hole in its range */
-      q = free_quads.back();
-      free_quads.pop_back();
-   } else {
-      if (quads_made >= MaxQuads)
-         Refuse("too many values live at once");
-      q = static_cast<int>(quads_made++);
-   }
-   quad_refs[q] = 1;
+   if (quads_made >= MaxQuads)
+      Refuse("too many values in program");
+   const int q = static_cast<int>(quads_made++);
+   if (quad_is_phi.size() <= static_cast<size_t>(q))
+      quad_is_phi.resize(static_cast<size_t>(q) + 1, false);
    return q;
 }
 
 void
-Tx::Ref(const Operand &o)
+Tx::Ref(const Operand &/*o*/)
 {
-   if (o.quad >= 0)
-      quad_refs[o.quad]++;
 }
 
 void
 Tx::Unref(Operand &o)
 {
-   if (o.quad < 0)
-      return;
-   if (--quad_refs[o.quad] == 0)
-      free_quads.push_back(static_cast<uint16_t>(o.quad));
    o.quad = -1;
 }
 
 /* A new value of `comps` components in a quad of its own (one reference) */
 Operand
-Tx::Fresh(unsigned comps)
+Tx::Fresh(unsigned comps, bool temp_only, bool unsplit)
 {
    Operand o;
+   const uint8_t bucket =
+      temp_only ? 3u : unsplit ? 4u : (comps <= 1u ? 0u : comps == 2u ? 1u : 2u);
 
-   o.quad = NewQuad();
+   o.quad = NewQuad(bucket);
    o.reg = Reg::V(static_cast<uint16_t>(o.quad * 4));
+   const unsigned pad = comps == 3 ? 2u : 0u;
    for (unsigned c = 0; c < 4; c++)
-      o.swz[c] = static_cast<Ch>(c < comps ? c : 0);
+      o.swz[c] = static_cast<Ch>(c < comps ? c : pad);
    return o;
 }
 
@@ -679,7 +849,7 @@ Tx::SaFull() const
            ", fixed " + std::to_string(plan[2]) + ", kept back " + std::to_string(plan[3]) +
            ", rows in memory " + std::to_string(plan[4]) + "; literals";
    char hex[12];
-   for (unsigned i = 0, n = 0; i < sh->num_sa && n < 40; i += 2) {
+   for (unsigned i = 0, n = 0; i < sh->num_sa && n < 40; i++) {
       if (sh->sa[i].kind != SGX_SA_LITERAL)
          continue;
       snprintf(hex, sizeof(hex), " %x", sh->sa[i].value);
@@ -708,11 +878,26 @@ Tx::SaUniform(unsigned slot)
 }
 
 int
+Tx::SaScalarLiteral(uint32_t bit_val)
+{
+   const unsigned start = key->gxp_mode ? sh->gxp_data_base : 0u;
+   for (unsigned i = start; i < sh->num_sa; i++) {
+      if (sh->sa[i].kind == SGX_SA_LITERAL && sh->sa[i].value == bit_val)
+         return static_cast<int>(i);
+   }
+   int base = SaAlloc(1, 1);
+   sh->sa[base].kind = SGX_SA_LITERAL;
+   sh->sa[base].value = bit_val;
+   return base;
+}
+
+int
 Tx::SaLiteral(const uint32_t *bits, unsigned words)
 {
    int base;
+   const unsigned start = key->gxp_mode ? sh->gxp_data_base : 0u;
 
-   for (unsigned i = 0; i + words <= sh->num_sa; i += 2) {
+   for (unsigned i = start; i + words <= sh->num_sa; i += 2) {
       bool same = true;
 
       for (unsigned c = 0; c < words && same; c++)
@@ -732,7 +917,7 @@ Tx::SaLiteral(const uint32_t *bits, unsigned words)
 int
 Tx::SaSampler(unsigned unit, bool fetch)
 {
-   const uint32_t v = unit << 2 | (fetch ? SGX_SA_FETCH : 0);
+   const uint32_t v = unit << 2 | ((fetch && !key->gxp_mode) ? SGX_SA_FETCH : 0);
    int base;
 
    for (unsigned i = 0; i < sh->num_sa; i += 4)
@@ -909,6 +1094,17 @@ Tx::Define(nir_def *d, const Operand &o)
 void
 Tx::DefineCmp(nir_def *d, Cond cond, const Operand &a, const Operand &b, uint8_t kind)
 {
+   Cmp c{};
+   c.cond = cond;
+   c.a = a;
+   c.b = b;
+   c.kind = kind;
+   DefineCmpObj(d, c);
+}
+
+void
+Tx::DefineCmpObj(nir_def *d, const Cmp &c)
+{
    Val &v = V(d);
 
    v.set = true;
@@ -916,15 +1112,26 @@ Tx::DefineCmp(nir_def *d, Cond cond, const Operand &a, const Operand &b, uint8_t
    v.comps = d->num_components;
    v.seq = defs++;
    pending_defs.push_back(d);
-   v.cmp.cond = cond;
-   v.cmp.a = a;
-   v.cmp.b = b;
-   v.cmp.kind = kind;
-   Ref(a);
-   Ref(b);
+   v.cmp = c;
+   Ref(v.cmp.a);
+   Ref(v.cmp.b);
+   if (v.cmp.chain) {
+      for (unsigned k = 0; k < v.cmp.extra_count; k++) {
+         Ref(v.cmp.extra[k].a);
+         Ref(v.cmp.extra[k].b);
+      }
+   }
    if (!v.uses) {
       Unref(v.cmp.a);
       Unref(v.cmp.b);
+      if (v.cmp.chain) {
+         for (unsigned k = 0; k < v.cmp.extra_count; k++) {
+            Unref(v.cmp.extra[k].a);
+            Unref(v.cmp.extra[k].b);
+         }
+         v.cmp.chain = 0;
+         v.cmp.extra_count = 0;
+      }
    }
 }
 
@@ -1006,6 +1213,14 @@ Tx::Settle(nir_def *d)
    v.op = ToFloat(v.cmp, v.comps);
    Unref(v.cmp.a);
    Unref(v.cmp.b);
+   if (v.cmp.chain) {
+      for (unsigned k = 0; k < v.cmp.extra_count; k++) {
+         Unref(v.cmp.extra[k].a);
+         Unref(v.cmp.extra[k].b);
+      }
+      v.cmp.chain = 0;
+      v.cmp.extra_count = 0;
+   }
    v.pending = false;
 }
 
@@ -1014,9 +1229,10 @@ Tx::AluSrcRaw(nir_alu_instr *alu, unsigned i, unsigned comps)
 {
    Operand v = RawValue(alu->src[i].src.ssa);
    Operand o = v;
+   const unsigned pad = comps == 3 ? 2u : 0u;
 
    for (unsigned c = 0; c < 4; c++)
-      o.swz[c] = v.swz[alu->src[i].swizzle[c < comps ? c : 0]];
+      o.swz[c] = v.swz[alu->src[i].swizzle[c < comps ? c : pad]];
    return o;
 }
 
@@ -1025,9 +1241,10 @@ Tx::AluSrc16(nir_alu_instr *alu, unsigned i, unsigned comps)
 {
    Operand v = Value16(alu->src[i].src.ssa);
    Operand o = v;
+   const unsigned pad = comps == 3 ? 2u : 0u;
 
    for (unsigned c = 0; c < 4; c++)
-      o.swz[c] = v.swz[alu->src[i].swizzle[c < comps ? c : 0]];
+      o.swz[c] = v.swz[alu->src[i].swizzle[c < comps ? c : pad]];
    return o;
 }
 
@@ -1037,9 +1254,10 @@ Tx::AluSrc(nir_alu_instr *alu, unsigned i, unsigned comps)
 {
    Operand v = Value(alu->src[i].src.ssa);
    Operand o = v;
+   const unsigned pad = comps == 3 ? 2u : 0u;
 
    for (unsigned c = 0; c < 4; c++)
-      o.swz[c] = v.swz[alu->src[i].swizzle[c < comps ? c : 0]];
+      o.swz[c] = v.swz[alu->src[i].swizzle[c < comps ? c : pad]];
    return o;
 }
 
@@ -1055,8 +1273,15 @@ Tx::AluCmp(nir_alu_instr *alu, unsigned i, unsigned comps, Cmp &out)
       return false;
    out = v.cmp;
    for (unsigned c = 0; c < 4; c++) {
-      out.a.swz[c] = v.cmp.a.swz[alu->src[i].swizzle[c < comps ? c : 0]];
-      out.b.swz[c] = v.cmp.b.swz[alu->src[i].swizzle[c < comps ? c : 0]];
+      const unsigned sw = alu->src[i].swizzle[c < comps ? c : 0];
+      out.a.swz[c] = v.cmp.a.swz[sw];
+      out.b.swz[c] = v.cmp.b.swz[sw];
+      if (v.cmp.chain) {
+         for (unsigned k = 0; k < v.cmp.extra_count; k++) {
+            out.extra[k].a.swz[c] = v.cmp.extra[k].a.swz[sw];
+            out.extra[k].b.swz[c] = v.cmp.extra[k].b.swz[sw];
+         }
+      }
    }
    return true;
 }
@@ -1069,7 +1294,7 @@ Tx::Release(nir_def *d)
    if (!v.uses || --v.uses)
       return;
    for (Loop &l : loops) {
-      if (l.opened > v.seq) {
+      if (!l.single_trip && l.opened > v.seq) {
          l.held.push_back(d);
          return;
       }
@@ -1087,6 +1312,14 @@ Tx::Drop(Val &v)
    }
    Unref(v.cmp.a);
    Unref(v.cmp.b);
+   if (v.cmp.chain) {
+      for (unsigned k = 0; k < v.cmp.extra_count; k++) {
+         Unref(v.cmp.extra[k].a);
+         Unref(v.cmp.extra[k].b);
+      }
+      v.cmp.chain = 0;
+      v.cmp.extra_count = 0;
+   }
 }
 
 bool
@@ -1491,6 +1724,15 @@ Tx::StoreOperand(Reg quad, uint8_t mask, const Operand &o, unsigned first)
             e.MoveInternal({Pair(quad, h), 3}, {PairOf(o.reg, c0), sw});
             continue;
          }
+         if (IsConst(c0) && IsConst(c1)) {
+            if (c0 == c1) {
+               static const uint8_t bank[] = {0, 2, 4, 12};
+               e.MoveInternal({Pair(quad, h), 3}, {Reg::C(bank[static_cast<unsigned>(c0) - 4]), XXXX});
+            } else {
+               e.Vec(VecOp::Mul, {Pair(quad, h), 3}, {Reg::C(0), {c0, c1, c0, c1}}, ConstOne);
+            }
+            continue;
+         }
       }
       if (m & 1)
          MoveLane(Pair(quad, h), 1, o, c, Pred::None);
@@ -1499,10 +1741,41 @@ Tx::StoreOperand(Reg quad, uint8_t mask, const Operand &o, unsigned first)
    }
 }
 
-Operand
-Tx::Binary(VecOp op, const Operand &a, const Operand &b, unsigned comps)
+static bool
+UniformSwizzleConst(const Operand &o, unsigned comps, uint8_t &bank)
 {
+   if (o.mod != Mod::None || !IsConst(o.swz[0]))
+      return false;
+   for (unsigned c = 1; c < comps; c++) {
+      if (o.swz[c] != o.swz[0])
+         return false;
+   }
+   static const uint8_t cbank[] = {0, 2, 4, 12}; /* 0, 1, 2, 0.5 at lane x */
+   bank = cbank[static_cast<unsigned>(o.swz[0]) - 4];
+   return true;
+}
+
+Operand
+Tx::Binary(VecOp op, const Operand &a_in, const Operand &b_in, unsigned comps)
+{
+   Operand a = a_in, b = b_in;
    Operand d = Fresh(comps);
+   uint8_t cbank = 0;
+   const bool comm = op == VecOp::Add || op == VecOp::Mul ||
+                     (key->gxp_mode && (op == VecOp::Min || op == VecOp::Max));
+
+   if (UniformSwizzleConst(b, comps, cbank)) {
+      e.Vec(op, {I2, 0xf}, Direct(a), {Reg::C(cbank), XXXX});
+      Store(d.reg, static_cast<uint8_t>((1u << comps) - 1), I2);
+      return d;
+   }
+   if (comm && UniformSwizzleConst(a, comps, cbank)) {
+      e.Vec(op, {I2, 0xf}, Direct(b), {Reg::C(cbank), XXXX});
+      Store(d.reg, static_cast<uint8_t>((1u << comps) - 1), I2);
+      return d;
+   }
+   if (comm && b.mod != Mod::None && a.mod == Mod::None)
+      std::swap(a, b);
    /* the second source through i1: it takes neither a free swizzle nor a
     * negation, and only the first reads the unified store four wide */
    const Src sb = Materialize(I1, b);
@@ -1512,25 +1785,166 @@ Tx::Binary(VecOp op, const Operand &a, const Operand &b, unsigned comps)
    return d;
 }
 
+static Cond
+FlipCond(Cond c)
+{
+   switch (c) {
+   case Cond::Lt: return Cond::Gt;
+   case Cond::Le: return Cond::Ge;
+   case Cond::Gt: return Cond::Lt;
+   case Cond::Ge: return Cond::Le;
+   default: return c;
+   }
+}
+
+bool
+Tx::CmpDirectFloat(const Cmp &c, unsigned lane, Src &s1, uint8_t &chan,
+                   Src &s2, bool &s2_scalar, Cond &cond) const
+{
+   if (c.kind)
+      return false;
+   auto try_pair = [&](const Operand &a, const Operand &b, Cond cc) -> bool {
+      if (a.mod != Mod::None && a.mod != Mod::Neg)
+         return false;
+      if (b.mod != Mod::None)
+         return false;
+      const Ch ca = a.swz[lane], cb = b.swz[lane];
+      if (IsConst(ca) || a.reg.bank == Bank::Const || a.reg.bank == Bank::Internal)
+         return false;
+      const uint8_t al = static_cast<uint8_t>(static_cast<unsigned>(ca) & 1);
+      s1 = {PairOf(a.reg, ca), XYZW, a.mod};
+      chan = al;
+      cond = cc;
+      if (IsConst(cb)) {
+         static const uint8_t cbank[] = {0, 2, 4, 12}; /* 0, 1, 2, 0.5 at lane x */
+         s2 = {Reg::C(cbank[static_cast<unsigned>(cb) - 4]), XXXX};
+         s2_scalar = true;
+         return true;
+      }
+      if (b.reg.bank == Bank::Const || b.reg.bank == Bank::Internal)
+         return false;
+      const uint8_t bl = static_cast<uint8_t>(static_cast<unsigned>(cb) & 1);
+      if (bl != 0 && bl != al)
+         return false;
+      s2 = {PairOf(b.reg, cb), XYZW};
+      s2_scalar = (bl == 0);
+      return true;
+   };
+   if (try_pair(c.a, c.b, c.cond))
+      return true;
+   if (try_pair(c.b, c.a, FlipCond(c.cond)))
+      return true;
+   return false;
+}
+
 /* A comparison's sources where its tests read them: a float one's in i0
- * and i1, an integer one's in their registers */
+ * and i1 unless all tested lanes can read unified-store registers directly,
+ * an integer one's in their registers */
 void
 Tx::CmpPrepare(const Cmp &c)
 {
-   if (c.kind)
+   if (c.chain || c.kind)
       return;
+   {
+      Src s1, s2;
+      uint8_t ch;
+      bool sc;
+      Cond cc;
+      bool all_direct = true;
+      for (unsigned l = 0; l < 4 && all_direct; l++)
+         all_direct = CmpDirectFloat(c, l, s1, ch, s2, sc, cc);
+      if (all_direct)
+         return;
+   }
    Materialize(I0, c.a);
    Materialize(I1, c.b);
 }
 
 /* The comparison of lane `lane` into predicate pred_n (CmpPrepare first) */
 void
-Tx::CmpTest(const Cmp &c, uint8_t pred_n, unsigned lane)
+Tx::CmpTest(const Cmp &c, uint8_t pred_n, unsigned lane, Pred pred)
 {
-   if (c.kind)
-      IntTest(c, pred_n, lane);
-   else
-      e.Test(c.cond, pred_n, {I0}, static_cast<uint8_t>(lane), {I1}, false);
+   auto emit_leaf = [&](Cond lc, const Operand &la, const Operand &lb, uint8_t lkind,
+                        uint8_t pn, Pred lp, bool prepared) {
+      Cmp leaf{};
+      leaf.cond = lc;
+      leaf.a = la;
+      leaf.b = lb;
+      leaf.kind = lkind;
+      if (lkind) {
+         IntTest(leaf, pn, lane, lp);
+         return;
+      }
+      {
+         Src s1, s2;
+         uint8_t ch;
+         bool sc;
+         Cond cc;
+         if (CmpDirectFloat(leaf, lane, s1, ch, s2, sc, cc)) {
+            e.Test(cc, pn, s1, ch, s2, sc, lp);
+            return;
+         }
+      }
+      if (!prepared) {
+         Materialize(I0, la);
+         Materialize(I1, lb);
+      }
+      e.Test(lc, pn, {I0}, static_cast<uint8_t>(lane), {I1}, false, lp);
+   };
+
+   if (!c.chain) {
+      emit_leaf(c.cond, c.a, c.b, c.kind, pred_n, pred, true);
+      return;
+   }
+   if (c.chain == 1) {
+      /* A && B && ... */
+      if (pred == Pred::None) {
+         const Pred p_pos = pred_n == 0 ? Pred::P0 : pred_n == 1 ? Pred::P1 : Pred::P2;
+         emit_leaf(c.cond, c.a, c.b, c.kind, pred_n, Pred::None, false);
+         for (unsigned k = 0; k < c.extra_count; k++)
+            emit_leaf(c.extra[k].cond, c.extra[k].a, c.extra[k].b, c.extra[k].kind,
+                      pred_n, p_pos, false);
+         return;
+      }
+      if (pred == Pred::P1 && pred_n == 1) {
+         emit_leaf(c.cond, c.a, c.b, c.kind, 1, Pred::P1, false);
+         for (unsigned k = 0; k < c.extra_count; k++)
+            emit_leaf(c.extra[k].cond, c.extra[k].a, c.extra[k].b, c.extra[k].kind,
+                      1, Pred::P1, false);
+         return;
+      }
+   }
+   if (c.chain == 2 && pred == Pred::None && (pred_n == 0 || pred_n == 1)) {
+      /* A || B || ... using !p0 / !p1 */
+      const Pred p_neg = pred_n == 0 ? Pred::NotP0 : Pred::NotP1;
+      emit_leaf(c.cond, c.a, c.b, c.kind, pred_n, Pred::None, false);
+      for (unsigned k = 0; k < c.extra_count; k++)
+         emit_leaf(c.extra[k].cond, c.extra[k].a, c.extra[k].b, c.extra[k].kind,
+                   pred_n, p_neg, false);
+      return;
+   }
+   /* Fallback for A || B || ... when pred_n == 2 (no !p2 predicate exists):
+    * compute in p0 via !p0 and copy into p2. */
+   if (pred_n == 2 && pred == Pred::None) {
+      emit_leaf(c.cond, c.a, c.b, c.kind, 0, Pred::None, false);
+      for (unsigned k = 0; k < c.extra_count; k++)
+         emit_leaf(c.extra[k].cond, c.extra[k].a, c.extra[k].b, c.extra[k].kind,
+                   0, Pred::NotP0, false);
+      const Reg z = IntLit(0);
+      e.Test(Cond::Ne, 2, {z}, 0, {z}, false, Pred::None, TestAlu::Xor);
+      e.Test(Cond::Eq, 2, {z}, 0, {z}, false, Pred::P0, TestAlu::Xor);
+      return;
+   }
+   /* Fallback for A || B || ... with outer Pred::P1 (pred_n != 2):
+    * compute p2 = !A && !B && ..., then clear pred_n where p2 holds. */
+   emit_leaf(Inverted(c.cond), c.a, c.b, c.kind, 2, Pred::None, false);
+   for (unsigned k = 0; k < c.extra_count; k++)
+      emit_leaf(Inverted(c.extra[k].cond), c.extra[k].a, c.extra[k].b, c.extra[k].kind,
+                2, Pred::P2, false);
+   const Reg z = IntLit(0);
+   if (pred == Pred::None)
+      e.Test(Cond::Eq, pred_n, {z}, 0, {z}, false, Pred::None, TestAlu::Xor);
+   e.Test(Cond::Ne, pred_n, {z}, 0, {z}, false, Pred::P2, TestAlu::Xor);
 }
 
 /* ---- 32-bit integers ----
@@ -1544,7 +1958,7 @@ Tx::CmpTest(const Cmp &c, uint8_t pred_n, unsigned lane)
 Reg
 Tx::IntLit(uint32_t v)
 {
-   return Reg::Sa(static_cast<uint8_t>(SaLiteral(&v, 1)));
+   return Reg::Sa(static_cast<uint8_t>(SaScalarLiteral(v)));
 }
 
 /* A storage access's byte offset as an integer register: a literal the secondary attributes
@@ -1557,7 +1971,7 @@ Tx::OffsetWord(nir_src &src, std::vector<Operand> &tmps)
       const uint32_t c = nir_src_as_uint(src);
 
       for (const Lit &l : lits) {
-         if (l.words != 2 || l.bits[0] != c || l.bits[1] || !l.built)
+         if ((l.words != 1 && l.words != 2) || l.bits[0] != c || l.bits[1] || !l.built)
             continue;
          const unsigned shift = c ? static_cast<unsigned>(__builtin_ctz(c)) : 0;
          Operand t = Fresh(1);
@@ -1649,7 +2063,8 @@ Tx::IntBits(const Operand &o, unsigned c, std::vector<Operand> &tmps)
 Reg
 Tx::IntWork(Reg r, std::vector<Operand> &tmps)
 {
-   if (r.bank == Bank::Virtual || r.bank == Bank::Temp || r.bank == Bank::PrimAttr)
+   if (r.bank == Bank::Virtual || r.bank == Bank::Temp || r.bank == Bank::PrimAttr ||
+       (in_secondary && r.bank == Bank::SecAttr))
       return r;
    Operand t = Fresh(1);
 
@@ -1665,15 +2080,31 @@ Tx::IntWork(Reg r, std::vector<Operand> &tmps)
  * flipped first.
  */
 void
-Tx::IntTest(const Cmp &c, uint8_t pred_n, unsigned lane)
+Tx::IntTest(const Cmp &c, uint8_t pred_n, unsigned lane, Pred pred)
 {
    std::vector<Operand> tmps;
    Reg a = IntReg(c.a, lane), b = IntReg(c.b, lane);
    Cond cond = c.cond;
 
    if (cond == Cond::Eq || cond == Cond::Ne) {
-      e.Test(cond, pred_n, {a}, 0, {b}, false, Pred::None, TestAlu::Xor);
+      e.Test(cond, pred_n, {a}, 0, {b}, false, pred, TestAlu::Xor);
       return;
+   }
+   if (key->gxp_fast_int) {
+      if (c.kind == 1) {
+         e.Test(cond, pred_n, {a}, 0, {b}, false, pred, TestAlu::ISub32);
+         return;
+      }
+      if (c.kind == 2) {
+         const Reg top = IntLit(0x80000000u);
+         Operand fa = Fresh(1), fb = Fresh(1);
+         e.Bitwise(BwOp::Xor, fa.reg, IOp::R(a), IOp::R(top));
+         e.Bitwise(BwOp::Xor, fb.reg, IOp::R(b), IOp::R(top));
+         e.Test(cond, pred_n, {fa.reg}, 0, {fb.reg}, false, pred, TestAlu::ISub32);
+         Unref(fa);
+         Unref(fb);
+         return;
+      }
    }
    if (cond == Cond::Gt || cond == Cond::Le) {
       std::swap(a, b);
@@ -1697,7 +2128,7 @@ Tx::IntTest(const Cmp &c, uint8_t pred_n, unsigned lane)
    e.Bitwise(BwOp::Xor, y.reg, IOp::R(d.reg), IOp::R(a));
    e.Bitwise(BwOp::And, x.reg, IOp::R(x.reg), IOp::R(y.reg));
    e.Bitwise(BwOp::Xor, x.reg, IOp::R(x.reg), IOp::R(d.reg));
-   e.Test(cond, pred_n, {x.reg}, 0, {IntLit(0)}, false, Pred::None, TestAlu::Or);
+   e.Test(cond, pred_n, {x.reg}, 0, {IntLit(0)}, false, pred, TestAlu::Or);
    Unref(d);
    Unref(x);
    Unref(y);
@@ -1705,10 +2136,798 @@ Tx::IntTest(const Cmp &c, uint8_t pred_n, unsigned lane)
       Unref(t);
 }
 
+bool
+Tx::FloatRange(nir_def *d, uint8_t comp, float &lo, float &hi, int depth) const
+{
+   if (depth > 8 || d->bit_size != 32 || comp >= d->num_components)
+      return false;
+   nir_instr *instr = nir_def_instr(d);
+   if (instr->type == nir_instr_type_load_const) {
+      const float v = nir_instr_as_load_const(instr)->value[comp].f32;
+      if (!std::isfinite(v))
+         return false;
+      lo = hi = v;
+      return true;
+   }
+   if (instr->type == nir_instr_type_tex) {
+      const nir_tex_instr *t = nir_instr_as_tex(instr);
+      const bool is_sample = t->op == nir_texop_tex || t->op == nir_texop_txb ||
+                             t->op == nir_texop_txl || t->op == nir_texop_txd ||
+                             t->op == nir_texop_txf;
+      if (is_sample && nir_alu_type_get_base_type(t->dest_type) == nir_type_float &&
+          t->texture_index < SGX_MAX_SAMPLERS &&
+          (key->tex.tex_unorm & (1u << t->texture_index)) != 0) {
+         lo = 0.0f;
+         hi = 1.0f;
+         return true;
+      }
+      return false;
+   }
+   if (instr->type != nir_instr_type_alu)
+      return false;
+   const nir_alu_instr *alu = nir_instr_as_alu(instr);
+   switch (alu->op) {
+   case nir_op_mov:
+      return FloatRange(alu->src[0].src.ssa, alu->src[0].swizzle[comp], lo, hi, depth + 1);
+   case nir_op_vec2:
+   case nir_op_vec3:
+   case nir_op_vec4:
+      if (comp < nir_op_infos[alu->op].num_inputs)
+         return FloatRange(alu->src[comp].src.ssa, alu->src[comp].swizzle[0], lo, hi, depth + 1);
+      return false;
+   case nir_op_fsat:
+      lo = 0.0f;
+      hi = 1.0f;
+      return true;
+   case nir_op_fabs: {
+      float alo, ahi;
+      if (FloatRange(alu->src[0].src.ssa, alu->src[0].swizzle[comp], alo, ahi, depth + 1)) {
+         lo = (alo <= 0.0f && ahi >= 0.0f) ? 0.0f : std::min(std::fabs(alo), std::fabs(ahi));
+         hi = std::max(std::fabs(alo), std::fabs(ahi));
+         return true;
+      }
+      return false;
+   }
+   case nir_op_fmin: {
+      float alo, ahi, blo, bhi;
+      if (FloatRange(alu->src[0].src.ssa, alu->src[0].swizzle[comp], alo, ahi, depth + 1) &&
+          FloatRange(alu->src[1].src.ssa, alu->src[1].swizzle[comp], blo, bhi, depth + 1)) {
+         lo = std::min(alo, blo);
+         hi = std::min(ahi, bhi);
+         return true;
+      }
+      return false;
+   }
+   case nir_op_fmax: {
+      float alo, ahi, blo, bhi;
+      if (FloatRange(alu->src[0].src.ssa, alu->src[0].swizzle[comp], alo, ahi, depth + 1) &&
+          FloatRange(alu->src[1].src.ssa, alu->src[1].swizzle[comp], blo, bhi, depth + 1)) {
+         lo = std::max(alo, blo);
+         hi = std::max(ahi, bhi);
+         return true;
+      }
+      return false;
+   }
+   case nir_op_fmul: {
+      float alo, ahi, blo, bhi;
+      if (FloatRange(alu->src[0].src.ssa, alu->src[0].swizzle[comp], alo, ahi, depth + 1) &&
+          FloatRange(alu->src[1].src.ssa, alu->src[1].swizzle[comp], blo, bhi, depth + 1)) {
+         const float p0 = alo * blo, p1 = alo * bhi, p2 = ahi * blo, p3 = ahi * bhi;
+         lo = std::min({p0, p1, p2, p3});
+         hi = std::max({p0, p1, p2, p3});
+         return std::isfinite(lo) && std::isfinite(hi);
+      }
+      return false;
+   }
+   case nir_op_fadd: {
+      float alo, ahi, blo, bhi;
+      if (FloatRange(alu->src[0].src.ssa, alu->src[0].swizzle[comp], alo, ahi, depth + 1) &&
+          FloatRange(alu->src[1].src.ssa, alu->src[1].swizzle[comp], blo, bhi, depth + 1)) {
+         lo = alo + blo;
+         hi = ahi + bhi;
+         return std::isfinite(lo) && std::isfinite(hi);
+      }
+      return false;
+   }
+   case nir_op_ffma: {
+      float alo, ahi, blo, bhi, clo, chi;
+      if (FloatRange(alu->src[0].src.ssa, alu->src[0].swizzle[comp], alo, ahi, depth + 1) &&
+          FloatRange(alu->src[1].src.ssa, alu->src[1].swizzle[comp], blo, bhi, depth + 1) &&
+          FloatRange(alu->src[2].src.ssa, alu->src[2].swizzle[comp], clo, chi, depth + 1)) {
+         const float p0 = alo * blo, p1 = alo * bhi, p2 = ahi * blo, p3 = ahi * bhi;
+         lo = std::min({p0, p1, p2, p3}) + clo;
+         hi = std::max({p0, p1, p2, p3}) + chi;
+         return std::isfinite(lo) && std::isfinite(hi);
+      }
+      return false;
+   }
+   default:
+      return false;
+   }
+}
+
+/* True if every use of scalar 32-bit integer `d` only observes its low 16 bits (e.g. GXP
+ * UniformLoad MadI32, iand with <=0xffff, or lo16-only chains feeding narrow UnpackInt). */
+bool
+Tx::Lo16OnlyUses(nir_def *d, int depth) const
+{
+   if (depth > 4 || d->num_components != 1 || d->bit_size != 32)
+      return false;
+   bool any = false;
+   nir_foreach_use_including_if(src, d) {
+      any = true;
+      if (nir_src_is_if(src))
+         return false;
+      nir_instr *u = nir_src_use_instr(src);
+      if (u->type == nir_instr_type_intrinsic) {
+         const nir_intrinsic_instr *in = nir_instr_as_intrinsic(u);
+         if (in->intrinsic == nir_intrinsic_load_uniform && src == &in->src[0] &&
+             key->gxp_mode &&
+             static_cast<unsigned>(nir_intrinsic_base(in)) * 4u <= 127u &&
+             nir_intrinsic_range(in) <= 256u)
+            continue;
+         return false;
+      }
+      if (u->type != nir_instr_type_alu)
+         return false;
+      const nir_alu_instr *alu = nir_instr_as_alu(u);
+      if (alu->def.num_components != 1)
+         return false;
+      switch (alu->op) {
+      case nir_op_iand: {
+         bool masked16 = false;
+         for (unsigned k = 0; k < 2; k++) {
+            if (nir_src_is_const(alu->src[k].src) && nir_src_as_uint(alu->src[k].src) <= 0xffffu)
+               masked16 = true;
+         }
+         if (masked16 || Lo16OnlyUses(&const_cast<nir_alu_instr *>(alu)->def, depth + 1))
+            continue;
+         return false;
+      }
+      case nir_op_ior:
+      case nir_op_ixor:
+      case nir_op_iadd:
+      case nir_op_isub:
+      case nir_op_imul:
+         if (Lo16OnlyUses(&const_cast<nir_alu_instr *>(alu)->def, depth + 1))
+            continue;
+         return false;
+      case nir_op_ishl:
+         if (src == &alu->src[0].src && nir_src_is_const(alu->src[1].src) &&
+             Lo16OnlyUses(&const_cast<nir_alu_instr *>(alu)->def, depth + 1))
+            continue;
+         return false;
+      case nir_op_u2f32:
+      case nir_op_u2f16:
+         if (IsSmallInt16(alu->src[0].src.ssa, false))
+            continue;
+         return false;
+      case nir_op_i2f32:
+      case nir_op_i2f16:
+         if (IsSmallInt16(alu->src[0].src.ssa, true) || IsSmallInt16(alu->src[0].src.ssa, false))
+            continue;
+         return false;
+      default:
+         return false;
+      }
+   }
+   return any;
+}
+
+bool
+Tx::IntRange(nir_def *d, int64_t &lo, int64_t &hi, int depth, const nir_def *skip_reg) const
+{
+   if (depth > 8)
+      return false;
+   nir_instr *instr = nir_def_instr(d);
+   if (instr->type == nir_instr_type_phi) {
+      nir_phi_instr *phi = nir_instr_as_phi(instr);
+      if (d == skip_reg || depth > 5 || d->num_components != 1)
+         return false;
+      int64_t rlo = INT64_MAX, rhi = INT64_MIN;
+      bool any = false;
+      nir_foreach_phi_src(psrc, phi) {
+         nir_def *val = psrc->src.ssa;
+         if (val == d || val->num_components != 1 ||
+             nir_def_instr(val)->type == nir_instr_type_undef)
+            continue;
+         nir_instr *vi = nir_def_instr(val);
+         if (vi->type == nir_instr_type_alu && nir_instr_as_alu(vi)->op == nir_op_bcsel) {
+            nir_alu_instr *sel = nir_instr_as_alu(vi);
+            nir_def *s1 = sel->src[1].src.ssa;
+            nir_def *s2 = sel->src[2].src.ssa;
+            if (sel->src[1].swizzle[0] != 0 || sel->src[2].swizzle[0] != 0 ||
+                s1->num_components != 1 || s2->num_components != 1)
+               return false;
+            if (s1 == d && s2 == d)
+               continue;
+            if (s1 == d || s2 == d) {
+               int64_t slo, shi;
+               if (!IntRange(s1 == d ? s2 : s1, slo, shi, depth + 2, d))
+                  return false;
+               rlo = std::min(rlo, slo);
+               rhi = std::max(rhi, shi);
+               any = true;
+               continue;
+            }
+         }
+         int64_t slo, shi;
+         if (!IntRange(val, slo, shi, depth + 2, d))
+            return false;
+         rlo = std::min(rlo, slo);
+         rhi = std::max(rhi, shi);
+         any = true;
+      }
+      if (any) {
+         lo = rlo;
+         hi = rhi;
+         return true;
+      }
+      return false;
+   }
+   if (instr->type == nir_instr_type_intrinsic) {
+      const nir_intrinsic_instr *in = nir_instr_as_intrinsic(instr);
+      if (in->intrinsic == nir_intrinsic_load_reg && d->num_components == 1) {
+         nir_def *reg = in->src[0].ssa;
+         nir_intrinsic_instr *decl = nir_instr_as_intrinsic(nir_def_instr(reg));
+         if (reg == skip_reg || depth > 5 || nir_intrinsic_num_components(decl) != 1)
+            return false;
+         auto is_self_load = [reg](nir_def *x) {
+            nir_instr *xi = nir_def_instr(x);
+            return xi->type == nir_instr_type_intrinsic &&
+                   nir_instr_as_intrinsic(xi)->intrinsic == nir_intrinsic_load_reg &&
+                   nir_instr_as_intrinsic(xi)->src[0].ssa == reg;
+         };
+         int64_t rlo = INT64_MAX, rhi = INT64_MIN;
+         bool any = false;
+         nir_foreach_use_including_if(usrc, reg) {
+            if (nir_src_is_if(usrc))
+               return false;
+            nir_instr *ui = nir_src_use_instr(usrc);
+            if (ui->type != nir_instr_type_intrinsic)
+               return false;
+            nir_intrinsic_instr *uin = nir_instr_as_intrinsic(ui);
+            if (uin->intrinsic == nir_intrinsic_load_reg)
+               continue;
+            if (uin->intrinsic != nir_intrinsic_store_reg || usrc != &uin->src[1] ||
+                (nir_intrinsic_write_mask(uin) & 1u) == 0)
+               return false;
+            nir_def *val = uin->src[0].ssa;
+            if (val->num_components != 1)
+               return false;
+            if (is_self_load(val))
+               continue;
+            nir_instr *vi = nir_def_instr(val);
+            if (vi->type == nir_instr_type_alu && nir_instr_as_alu(vi)->op == nir_op_bcsel) {
+               nir_alu_instr *sel = nir_instr_as_alu(vi);
+               nir_def *s1 = sel->src[1].src.ssa;
+               nir_def *s2 = sel->src[2].src.ssa;
+               if (sel->src[1].swizzle[0] != 0 || sel->src[2].swizzle[0] != 0 ||
+                   s1->num_components != 1 || s2->num_components != 1)
+                  return false;
+               const bool self1 = is_self_load(s1);
+               const bool self2 = is_self_load(s2);
+               if (self1 && self2)
+                  continue;
+               if (self1 || self2) {
+                  int64_t slo, shi;
+                  if (!IntRange(self1 ? s2 : s1, slo, shi, depth + 2, reg))
+                     return false;
+                  rlo = std::min(rlo, slo);
+                  rhi = std::max(rhi, shi);
+                  any = true;
+                  continue;
+               }
+            }
+            int64_t slo, shi;
+            if (!IntRange(val, slo, shi, depth + 2, reg))
+               return false;
+            rlo = std::min(rlo, slo);
+            rhi = std::max(rhi, shi);
+            any = true;
+         }
+         if (any) {
+            lo = rlo;
+            hi = rhi;
+            return true;
+         }
+      }
+      return false;
+   }
+   if (instr->type == nir_instr_type_load_const) {
+      const nir_load_const_instr *lc = nir_instr_as_load_const(instr);
+      int64_t mn = INT64_MAX, mx = INT64_MIN;
+      for (unsigned c = 0; c < d->num_components; c++) {
+         int64_t v;
+         if (d->bit_size == 16) {
+            const uint16_t u = lc->value[c].u16;
+            if (u & 0x8000u)
+               return false;
+            v = static_cast<int64_t>(u);
+         } else {
+            v = static_cast<int64_t>(static_cast<int32_t>(lc->value[c].u32));
+         }
+         mn = std::min(mn, v);
+         mx = std::max(mx, v);
+      }
+      lo = mn;
+      hi = mx;
+      return true;
+   }
+   if (instr->type == nir_instr_type_tex) {
+      const nir_tex_instr *tex = nir_instr_as_tex(instr);
+      if (tex->texture_index < SGX_MAX_SAMPLERS &&
+          key->tex.tex_kind[tex->texture_index] == SGX_TEX_RAW_U8X4) {
+         lo = 0;
+         hi = 255;
+         return true;
+      }
+      return false;
+   }
+   if (instr->type != nir_instr_type_alu)
+      return false;
+   const nir_alu_instr *alu = nir_instr_as_alu(instr);
+   switch (alu->op) {
+   case nir_op_mov:
+      return IntRange(alu->src[0].src.ssa, lo, hi, depth + 1);
+   case nir_op_b2i32:
+   case nir_op_b2i16:
+      lo = 0;
+      hi = 1;
+      return true;
+   case nir_op_f2i32:
+   case nir_op_f2i16: {
+      nir_def *td = nullptr;
+      uint8_t tc = 0;
+      if (MatchPackU8Scale(alu, td, tc)) {
+         lo = 0;
+         hi = 255;
+         return true;
+      }
+      if (!key->gxp_fast_int && alu->op == nir_op_f2i32)
+         return false;
+      int64_t rlo = 32767, rhi = -32768;
+      bool all_ok = true;
+      for (unsigned c = 0; c < d->num_components; c++) {
+         float flo, fhi;
+         if (!FloatRange(alu->src[0].src.ssa, alu->src[0].swizzle[c], flo, fhi, 0)) {
+            all_ok = false;
+            break;
+         }
+         const float clo = std::clamp(std::floor(flo), -32768.0f, 32767.0f);
+         const float chi = std::clamp(std::ceil(fhi), -32768.0f, 32767.0f);
+         rlo = std::min(rlo, static_cast<int64_t>(clo));
+         rhi = std::max(rhi, static_cast<int64_t>(chi));
+      }
+      if (all_ok) {
+         lo = rlo;
+         hi = rhi;
+         return true;
+      }
+      lo = -32768;
+      hi = 32767;
+      return true;
+   }
+   case nir_op_f2u32:
+   case nir_op_f2u16: {
+      nir_def *td = nullptr;
+      uint8_t tc = 0;
+      if (MatchPackU8Scale(alu, td, tc)) {
+         lo = 0;
+         hi = 255;
+         return true;
+      }
+      if (!key->gxp_fast_int && alu->op == nir_op_f2u32)
+         return false;
+      int64_t rlo = 65535, rhi = 0;
+      bool all_ok = true;
+      for (unsigned c = 0; c < d->num_components; c++) {
+         float flo, fhi;
+         if (!FloatRange(alu->src[0].src.ssa, alu->src[0].swizzle[c], flo, fhi, 0)) {
+            all_ok = false;
+            break;
+         }
+         const float clo = std::clamp(std::floor(std::max(0.0f, flo)), 0.0f, 65535.0f);
+         const float chi = std::clamp(std::ceil(std::max(0.0f, fhi)), 0.0f, 65535.0f);
+         rlo = std::min(rlo, static_cast<int64_t>(clo));
+         rhi = std::max(rhi, static_cast<int64_t>(chi));
+      }
+      if (all_ok) {
+         lo = rlo;
+         hi = rhi;
+         return true;
+      }
+      lo = 0;
+      hi = 65535;
+      return true;
+   }
+   case nir_op_u2u32:
+      if (alu->src[0].src.ssa->bit_size <= 16) {
+         lo = 0;
+         hi = 65535;
+         return true;
+      }
+      return IntRange(alu->src[0].src.ssa, lo, hi, depth + 1);
+   case nir_op_i2i32:
+      if (alu->src[0].src.ssa->bit_size <= 16) {
+         lo = -32768;
+         hi = 32767;
+         return true;
+      }
+      return IntRange(alu->src[0].src.ssa, lo, hi, depth + 1);
+   case nir_op_iand: {
+      int64_t best_hi = INT64_MAX;
+      bool bounded = false;
+      for (unsigned i = 0; i < 2; i++) {
+         if (nir_src_is_const(alu->src[i].src)) {
+            uint32_t m = 0;
+            for (unsigned c = 0; c < d->num_components; c++)
+               m = std::max(m, static_cast<uint32_t>(
+                                  nir_src_comp_as_uint(alu->src[i].src, alu->src[i].swizzle[c])));
+            if (m <= 0x7fffffffu) {
+               best_hi = std::min<int64_t>(best_hi, m);
+               bounded = true;
+            }
+         }
+         int64_t slo, shi;
+         if (IntRange(alu->src[i].src.ssa, slo, shi, depth + 1) && slo >= 0) {
+            best_hi = std::min(best_hi, shi);
+            bounded = true;
+         }
+      }
+      if (bounded) {
+         lo = 0;
+         hi = best_hi;
+         return true;
+      }
+      return false;
+   }
+   case nir_op_ushr:
+      if (nir_src_is_const(alu->src[1].src)) {
+         const unsigned sh =
+            static_cast<unsigned>(nir_src_comp_as_uint(alu->src[1].src, alu->src[1].swizzle[0])) & 31u;
+         bool uniform_sh = true;
+         for (unsigned c = 1; c < d->num_components; c++) {
+            const unsigned csh =
+               static_cast<unsigned>(nir_src_comp_as_uint(alu->src[1].src, alu->src[1].swizzle[c])) & 31u;
+            if (csh != sh) {
+               uniform_sh = false;
+               break;
+            }
+         }
+         if (!uniform_sh)
+            return false;
+         int64_t alo, ahi;
+         if (IntRange(alu->src[0].src.ssa, alo, ahi, depth + 1) && alo >= 0) {
+            lo = alo >> sh;
+            hi = ahi >> sh;
+            return true;
+         }
+         if (sh >= 1) {
+            lo = 0;
+            hi = static_cast<int64_t>(0xffffffffu >> sh);
+            return true;
+         }
+      }
+      return false;
+   case nir_op_ishr:
+      if (nir_src_is_const(alu->src[1].src)) {
+         const unsigned sh =
+            static_cast<unsigned>(nir_src_comp_as_uint(alu->src[1].src, alu->src[1].swizzle[0])) & 31u;
+         bool uniform_sh = true;
+         for (unsigned c = 1; c < d->num_components; c++) {
+            const unsigned csh =
+               static_cast<unsigned>(nir_src_comp_as_uint(alu->src[1].src, alu->src[1].swizzle[c])) & 31u;
+            if (csh != sh) {
+               uniform_sh = false;
+               break;
+            }
+         }
+         if (!uniform_sh)
+            return false;
+         int64_t alo, ahi;
+         if (IntRange(alu->src[0].src.ssa, alo, ahi, depth + 1)) {
+            lo = alo >> sh;
+            hi = ahi >> sh;
+            return true;
+         }
+         if (sh >= 1) {
+            lo = static_cast<int64_t>(INT32_MIN) >> sh;
+            hi = static_cast<int64_t>(INT32_MAX) >> sh;
+            return true;
+         }
+      }
+      return false;
+   case nir_op_ishl:
+      if (nir_src_is_const(alu->src[1].src)) {
+         const unsigned sh =
+            static_cast<unsigned>(nir_src_comp_as_uint(alu->src[1].src, alu->src[1].swizzle[0])) & 31u;
+         bool uniform_sh = true;
+         for (unsigned c = 1; c < d->num_components; c++) {
+            const unsigned csh =
+               static_cast<unsigned>(nir_src_comp_as_uint(alu->src[1].src, alu->src[1].swizzle[c])) & 31u;
+            if (csh != sh) {
+               uniform_sh = false;
+               break;
+            }
+         }
+         if (!uniform_sh)
+            return false;
+         int64_t alo, ahi;
+         if (sh < 31 && IntRange(alu->src[0].src.ssa, alo, ahi, depth + 1) &&
+             alo >= INT32_MIN && ahi <= INT32_MAX) {
+            const int64_t scale = int64_t{1} << sh;
+            const int64_t nlo = alo * scale;
+            const int64_t nhi = ahi * scale;
+            if (nlo >= INT32_MIN && nhi <= INT32_MAX) {
+               lo = nlo;
+               hi = nhi;
+               return true;
+            }
+         }
+      }
+      return false;
+   case nir_op_iadd: {
+      int64_t alo, ahi, blo, bhi;
+      if (IntRange(alu->src[0].src.ssa, alo, ahi, depth + 1) &&
+          IntRange(alu->src[1].src.ssa, blo, bhi, depth + 1)) {
+         const int64_t nlo = alo + blo, nhi = ahi + bhi;
+         if (nlo >= INT32_MIN && nhi <= INT32_MAX) {
+            lo = nlo;
+            hi = nhi;
+            return true;
+         }
+      }
+      return false;
+   }
+   case nir_op_isub: {
+      int64_t alo, ahi, blo, bhi;
+      if (IntRange(alu->src[0].src.ssa, alo, ahi, depth + 1) &&
+          IntRange(alu->src[1].src.ssa, blo, bhi, depth + 1)) {
+         const int64_t nlo = alo - bhi, nhi = ahi - blo;
+         if (nlo >= INT32_MIN && nhi <= INT32_MAX) {
+            lo = nlo;
+            hi = nhi;
+            return true;
+         }
+      }
+      return false;
+   }
+   case nir_op_imul: {
+      int64_t alo, ahi, blo, bhi;
+      if (IntRange(alu->src[0].src.ssa, alo, ahi, depth + 1) &&
+          IntRange(alu->src[1].src.ssa, blo, bhi, depth + 1)) {
+         if (std::abs(alo) <= 0x1000000 && std::abs(ahi) <= 0x1000000 &&
+             std::abs(blo) <= 0x1000000 && std::abs(bhi) <= 0x1000000) {
+            const int64_t p0 = alo * blo, p1 = alo * bhi, p2 = ahi * blo, p3 = ahi * bhi;
+            const int64_t nlo = std::min({p0, p1, p2, p3});
+            const int64_t nhi = std::max({p0, p1, p2, p3});
+            if (nlo >= INT32_MIN && nhi <= INT32_MAX) {
+               lo = nlo;
+               hi = nhi;
+               return true;
+            }
+         }
+      }
+      return false;
+   }
+   case nir_op_ior:
+   case nir_op_ixor: {
+      int64_t alo, ahi, blo, bhi;
+      if (IntRange(alu->src[0].src.ssa, alo, ahi, depth + 1) &&
+          IntRange(alu->src[1].src.ssa, blo, bhi, depth + 1) &&
+          alo >= 0 && blo >= 0) {
+         const uint64_t u = static_cast<uint64_t>(ahi) | static_cast<uint64_t>(bhi);
+         const uint64_t mask = u ? ((1ull << (64 - __builtin_clzll(u))) - 1ull) : 0ull;
+         if (mask <= INT32_MAX) {
+            lo = 0;
+            hi = static_cast<int64_t>(mask);
+            return true;
+         }
+      }
+      return false;
+   }
+   case nir_op_bcsel: {
+      int64_t alo, ahi, blo, bhi;
+      if (IntRange(alu->src[1].src.ssa, alo, ahi, depth + 1) &&
+          IntRange(alu->src[2].src.ssa, blo, bhi, depth + 1)) {
+         lo = std::min(alo, blo);
+         hi = std::max(ahi, bhi);
+         return true;
+      }
+      return false;
+   }
+   case nir_op_imin: {
+      int64_t alo, ahi, blo, bhi;
+      if (IntRange(alu->src[0].src.ssa, alo, ahi, depth + 1) &&
+          IntRange(alu->src[1].src.ssa, blo, bhi, depth + 1)) {
+         lo = std::min(alo, blo);
+         hi = std::min(ahi, bhi);
+         return true;
+      }
+      return false;
+   }
+   case nir_op_imax: {
+      int64_t alo, ahi, blo, bhi;
+      if (IntRange(alu->src[0].src.ssa, alo, ahi, depth + 1) &&
+          IntRange(alu->src[1].src.ssa, blo, bhi, depth + 1)) {
+         lo = std::max(alo, blo);
+         hi = std::max(ahi, bhi);
+         return true;
+      }
+      return false;
+   }
+   case nir_op_umin: {
+      int64_t alo, ahi, blo, bhi;
+      if (IntRange(alu->src[0].src.ssa, alo, ahi, depth + 1) &&
+          IntRange(alu->src[1].src.ssa, blo, bhi, depth + 1) &&
+          alo >= 0 && blo >= 0) {
+         lo = std::min(alo, blo);
+         hi = std::min(ahi, bhi);
+         return true;
+      }
+      return false;
+   }
+   case nir_op_umax: {
+      int64_t alo, ahi, blo, bhi;
+      if (IntRange(alu->src[0].src.ssa, alo, ahi, depth + 1) &&
+          IntRange(alu->src[1].src.ssa, blo, bhi, depth + 1) &&
+          alo >= 0 && blo >= 0) {
+         lo = std::max(alo, blo);
+         hi = std::max(ahi, bhi);
+         return true;
+      }
+      return false;
+   }
+   default:
+      return false;
+   }
+}
+
+bool
+Tx::MatchPackU8Scale(const nir_alu_instr *alu, nir_def *&out_def, uint8_t &out_comp) const
+{
+   if (!key->gxp_fast_int || alu->def.num_components != 1 || alu->def.bit_size != 32)
+      return false;
+   if (alu->op != nir_op_f2u32 && alu->op != nir_op_f2i32)
+      return false;
+
+   auto is_const_f = [](const nir_alu_src &s, uint8_t lane, float target) {
+      nir_const_value *cv = nir_src_as_const_value(s.src);
+      if (!cv || s.src.ssa->bit_size != 32)
+         return false;
+      return cv[s.swizzle[lane]].f32 == target;
+   };
+   auto is_norm_tex = [&](nir_def *d) {
+      nir_instr *i = nir_def_instr(d);
+      if (i->type != nir_instr_type_tex)
+         return false;
+      const nir_tex_instr *t = nir_instr_as_tex(i);
+      return t->texture_index < SGX_MAX_SAMPLERS &&
+             key->tex.tex_kind[t->texture_index] <= SGX_TEX_WIDE;
+   };
+
+   const uint8_t l0 = alu->src[0].swizzle[0];
+   nir_instr *si = nir_def_instr(alu->src[0].src.ssa);
+   if (si->type != nir_instr_type_alu)
+      return false;
+   const nir_alu_instr *s = nir_instr_as_alu(si);
+
+   nir_def *cand = nullptr;
+   uint8_t ccomp = 0;
+   if (s->op == nir_op_ffma && is_const_f(s->src[2], l0, 0.5f)) {
+      if (is_const_f(s->src[1], l0, 255.0f)) {
+         cand = s->src[0].src.ssa;
+         ccomp = s->src[0].swizzle[l0];
+      } else if (is_const_f(s->src[0], l0, 255.0f)) {
+         cand = s->src[1].src.ssa;
+         ccomp = s->src[1].swizzle[l0];
+      }
+   } else if (s->op == nir_op_fmul) {
+      if (is_const_f(s->src[1], l0, 255.0f)) {
+         cand = s->src[0].src.ssa;
+         ccomp = s->src[0].swizzle[l0];
+      } else if (is_const_f(s->src[0], l0, 255.0f)) {
+         cand = s->src[1].src.ssa;
+         ccomp = s->src[1].swizzle[l0];
+      }
+   }
+   if (!cand || !is_norm_tex(cand))
+      return false;
+   out_def = cand;
+   out_comp = ccomp;
+   return true;
+}
+
+bool
+Tx::CanAliasLoadReg(nir_intrinsic_instr *in) const
+{
+   nir_def *reg = in->src[0].ssa;
+   nir_intrinsic_instr *decl = nir_instr_as_intrinsic(nir_def_instr(reg));
+   if (in->def.num_components != nir_intrinsic_num_components(decl))
+      return false;
+   nir_block *blk = in->instr.block;
+   nir_function_impl *impl = nir_shader_get_entrypoint(s);
+   const bool is_last_blk = (blk == nir_impl_last_block(impl));
+
+   std::unordered_map<nir_instr *, unsigned> pos;
+   unsigned idx = 0, my_pos = 0, store_pos = UINT_MAX;
+   bool seen_self = false;
+   nir_foreach_instr(inst, blk) {
+      pos[inst] = idx;
+      if (inst == &in->instr) {
+         my_pos = idx;
+         seen_self = true;
+      } else if (seen_self && store_pos == UINT_MAX &&
+                 inst->type == nir_instr_type_intrinsic) {
+         nir_intrinsic_instr *ii = nir_instr_as_intrinsic(inst);
+         if (ii->intrinsic == nir_intrinsic_store_reg && ii->src[1].ssa == reg)
+            store_pos = idx;
+      }
+      idx++;
+   }
+
+   std::vector<nir_def *> work = {&in->def};
+   std::unordered_set<nir_def *> visited = {&in->def};
+   while (!work.empty()) {
+      nir_def *cur = work.back();
+      work.pop_back();
+      nir_foreach_use_including_if(src, cur) {
+         if (nir_src_is_if(src)) {
+            if (store_pos != UINT_MAX ||
+                nir_block_get_following_if(blk) != nir_src_use_if(src))
+               return false;
+            continue;
+         }
+         nir_instr *u = nir_src_use_instr(src);
+         auto it = pos.find(u);
+         if (it == pos.end() || it->second >= store_pos || it->second <= my_pos)
+            return false;
+         if (u->type == nir_instr_type_intrinsic) {
+            nir_intrinsic_op iop = nir_instr_as_intrinsic(u)->intrinsic;
+            if (iop == nir_intrinsic_terminate_if || iop == nir_intrinsic_demote_if)
+               return false;
+            if (iop == nir_intrinsic_store_output && !(is_last_blk && store_pos == UINT_MAX))
+               return false;
+         } else if (u->type == nir_instr_type_alu) {
+            nir_alu_instr *au = nir_instr_as_alu(u);
+            const bool may_alias =
+               au->def.bit_size == 1 || au->op == nir_op_mov || au->op == nir_op_fneg ||
+               au->op == nir_op_fabs || au->op == nir_op_b2f32 || au->op == nir_op_vec2 ||
+               au->op == nir_op_vec3 || au->op == nir_op_vec4 || au->op == nir_op_i2i32;
+            if (may_alias && visited.insert(&au->def).second)
+               work.push_back(&au->def);
+         }
+      }
+   }
+   return true;
+}
+
+bool
+Tx::IsNonNeg31(nir_def *d) const
+{
+   if (d->bit_size <= 16)
+      return true;
+   int64_t lo, hi;
+   return IntRange(d, lo, hi) && lo >= 0 && hi <= 0x7fffffff;
+}
+
+bool
+Tx::IsSmallInt16(nir_def *d, bool is_signed) const
+{
+   if (d->bit_size <= 16)
+      return true;
+   int64_t lo, hi;
+   if (!IntRange(d, lo, hi))
+      return false;
+   return is_signed ? (lo >= -32768 && hi <= 32767) : (lo >= 0 && hi <= 65535);
+}
+
 /* Integers to floats: each lane's halves (VPCK from U16 and S16) as
- * hi x 65536 + lo, which rounds once */
+ * hi x 65536 + lo, which rounds once; or 1-instruction UnpackInt when
+ * guaranteed to fit in 16 bits. */
 Operand
-Tx::IntToFloat(const Operand &o, unsigned comps, bool is_signed)
+Tx::IntToFloat(const Operand &o, unsigned comps, bool is_signed, bool narrow16)
 {
    const float k = 65536.0f;
    Operand r = Fresh(comps);
@@ -1717,9 +2936,15 @@ Tx::IntToFloat(const Operand &o, unsigned comps, bool is_signed)
       const Reg x = IntReg(o, l);
       const Reg pair{x.bank, static_cast<uint16_t>(x.n & ~1u)};
       const uint8_t sel = static_cast<uint8_t>((x.n & 1) << 1);
-      Operand lo = Fresh(1), hi = Fresh(1), t, f;
 
       FlushWait();
+      if (narrow16) {
+         const Reg dst{r.reg.bank, static_cast<uint16_t>(r.reg.n + l)};
+         e.UnpackInt(dst, pair, sel, is_signed ? 4 : 3);
+         continue;
+      }
+      Operand lo = Fresh(1), hi = Fresh(1), t, f;
+
       e.UnpackInt(lo.reg, pair, sel, 3);
       e.UnpackInt(hi.reg, pair, static_cast<uint8_t>(sel | 1), is_signed ? 4 : 3);
       lo.swz = XXXX;
@@ -1741,13 +2966,35 @@ Tx::IntToFloat(const Operand &o, unsigned comps, bool is_signed)
  * PowerVR compiler converts (usc2 ExpandCVTFLT2INTInstruction): hi =
  * floor(|x| / 65536) and lo = floor(|x| - 65536 hi) are packed to U16
  * halves and joined, and a signed result takes x's sign bit, (u ^ m) - m
- * with m = x >> 31 arithmetically.
+ * with m = x >> 31 arithmetically. In fast-int / 16-bit mode, uses
+ * hardware PackS16/PackU16 + sign/zero extension (2-3 instructions).
  */
 Operand
-Tx::FloatToInt(const Operand &o, unsigned comps, bool is_signed)
+Tx::FloatToInt(const Operand &o, unsigned comps, bool is_signed, bool narrow16)
 {
    const float inv = 1.0f / 65536.0f, k = 65536.0f;
    Operand r = Fresh(comps);
+
+   if (narrow16 || key->gxp_fast_int) {
+      Operand src = InRegisters(o, comps);
+      FlushWait();
+      for (unsigned l = 0; l < comps; l++) {
+         const Reg dst{r.reg.bank, static_cast<uint16_t>(r.reg.n + l)};
+         const Ch ch = src.swz[l];
+         const Reg spair = PairOf(src.reg, ch);
+         const uint8_t comp = static_cast<uint8_t>(static_cast<unsigned>(ch) & 1);
+         if (is_signed) {
+            e.PackS16(dst, spair, comp);
+            e.Bitwise(BwOp::Shl, dst, IOp::R(dst), IOp::Imm(16));
+            e.Bitwise(BwOp::Asr, dst, IOp::R(dst), IOp::Imm(16));
+         } else {
+            e.PackU16(dst, spair, comp);
+            e.Bitwise(BwOp::And, dst, IOp::R(dst), IOp::R(IntLit(0xffffu)));
+         }
+      }
+      Unref(src);
+      return r;
+   }
 
    for (unsigned l = 0; l < comps; l++) {
       const Reg dst{r.reg.bank, static_cast<uint16_t>(r.reg.n + l)};
@@ -1865,12 +3112,15 @@ Tx::IntAlu(nir_alu_instr *alu)
             sa = ea;
             sb = eb;
          }
+         const bool uns = (op == nir_op_ult || op == nir_op_uge) &&
+                          !(key->gxp_fast_int &&
+                            IsNonNeg31(alu->src[0].src.ssa) &&
+                            IsNonNeg31(alu->src[1].src.ssa));
          DefineCmp(&alu->def,
                    op == nir_op_ilt || op == nir_op_ult ? Cond::Lt :
                    op == nir_op_ige || op == nir_op_uge ? Cond::Ge :
                    op == nir_op_ieq ? Cond::Eq : Cond::Ne,
-                   sa, sb,
-                   op == nir_op_ult || op == nir_op_uge ? 2 : 1);
+                   sa, sb, uns ? 2 : 1);
       }
       return true;
    case nir_op_i2i16:
@@ -1913,32 +3163,17 @@ Tx::IntAlu(nir_alu_instr *alu)
    }
    case nir_op_i2f16:
    case nir_op_u2f16: {
-      Operand sa = AluSrc(alu, 0, n);
-      if (sbits == 16) {
-         Operand ex = Fresh(n);
-         for (unsigned l = 0; l < n; l++) {
-            std::vector<Operand> tmps;
-            const Reg ra = IntBits(sa, l, tmps);
-            const Reg dl{ex.reg.bank, static_cast<uint16_t>(ex.reg.n + l)};
-            if (op == nir_op_i2f16) {
-               Operand t = Fresh(1);
-               e.Bitwise(BwOp::Shl, t.reg, IOp::R(ra), IOp::Imm(16));
-               e.Bitwise(BwOp::Asr, dl, IOp::R(t.reg), IOp::Imm(16));
-               tmps.push_back(t);
-            } else {
-               e.Bitwise(BwOp::And, dl, IOp::R(ra), IOp::R(IntLit(0xffffu)));
-            }
-            for (Operand &x : tmps)
-               Unref(x);
+      bool is_signed = op == nir_op_i2f16;
+      bool small = sbits == 16;
+      if (!small) {
+         if (IsSmallInt16(alu->src[0].src.ssa, is_signed)) {
+            small = true;
+         } else if (is_signed && IsSmallInt16(alu->src[0].src.ssa, false)) {
+            small = true;
+            is_signed = false;
          }
-         Operand f = IntToFloat(ex, n, op == nir_op_i2f16);
-         Unref(ex);
-         Operand h = ToF16(f, n);
-         Unref(f);
-         Define(&alu->def, h);
-         return true;
       }
-      Operand f = IntToFloat(sa, n, op == nir_op_i2f16);
+      Operand f = IntToFloat(AluSrc(alu, 0, n), n, is_signed, small);
       Operand h = ToF16(f, n);
       Unref(f);
       Define(&alu->def, h);
@@ -1946,9 +3181,27 @@ Tx::IntAlu(nir_alu_instr *alu)
    }
    case nir_op_f2i16:
    case nir_op_f2u16:
-      Define(&alu->def, FloatToInt(AluSrc(alu, 0, n), n, op == nir_op_f2i16));
+      Define(&alu->def, FloatToInt(AluSrc(alu, 0, n), n, op == nir_op_f2i16, true));
       return true;
    case nir_op_b2i16: {
+      Cmp p;
+      if (AluCmp(alu, 0, n, p)) {
+         bool invert = false;
+         if (p.chain == 2 && CanInvertCmp(p, key->gxp_mode)) {
+            p = InvertCmp(p);
+            invert = true;
+         }
+         r = Fresh(n);
+         CmpPrepare(p);
+         for (unsigned l = 0; l < n; l++) {
+            const Reg dl{r.reg.bank, static_cast<uint16_t>(r.reg.n + l)};
+            CmpTest(p, 2, l);
+            e.Bitwise(BwOp::Or, dl, IOp::Imm(0), IOp::Imm(invert ? 1 : 0));
+            e.Bitwise(BwOp::Or, dl, IOp::Imm(0), IOp::Imm(invert ? 0 : 1), Pred::P2);
+         }
+         Define(&alu->def, r);
+         return true;
+      }
       Operand b = AluSrc(alu, 0, n);
       r = Fresh(n);
       for (unsigned l = 0; l < n; l++)
@@ -1968,36 +3221,62 @@ Tx::IntAlu(nir_alu_instr *alu)
    }
    case nir_op_i2f32:
    case nir_op_u2f32: {
-      Operand sa = AluSrc(alu, 0, n);
-      if (sbits == 16) {
-         Operand ex = Fresh(n);
-         for (unsigned l = 0; l < n; l++) {
-            std::vector<Operand> tmps;
-            const Reg ra = IntBits(sa, l, tmps);
-            const Reg dl{ex.reg.bank, static_cast<uint16_t>(ex.reg.n + l)};
-            if (op == nir_op_i2f32) {
-               Operand t = Fresh(1);
-               e.Bitwise(BwOp::Shl, t.reg, IOp::R(ra), IOp::Imm(16));
-               e.Bitwise(BwOp::Asr, dl, IOp::R(t.reg), IOp::Imm(16));
-               tmps.push_back(t);
-            } else {
-               e.Bitwise(BwOp::And, dl, IOp::R(ra), IOp::R(IntLit(0xffffu)));
-            }
-            for (Operand &x : tmps)
-               Unref(x);
+      bool is_signed = op == nir_op_i2f32;
+      bool small = sbits == 16;
+      if (!small) {
+         if (IsSmallInt16(alu->src[0].src.ssa, is_signed)) {
+            small = true;
+         } else if (is_signed && IsSmallInt16(alu->src[0].src.ssa, false)) {
+            small = true;
+            is_signed = false;
          }
-         Operand f = IntToFloat(ex, n, op == nir_op_i2f32);
-         Unref(ex);
-         Define(&alu->def, f);
-         return true;
       }
-      Define(&alu->def, IntToFloat(sa, n, op == nir_op_i2f32));
+      Define(&alu->def, IntToFloat(AluSrc(alu, 0, n), n, is_signed, small));
       return true;
    }
    case nir_op_f2i32:
-   case nir_op_f2u32:
-      Define(&alu->def, FloatToInt(AluSrc(alu, 0, n), n, op == nir_op_f2i32));
+   case nir_op_f2u32: {
+      nir_def *tex_d = nullptr;
+      uint8_t tex_c = 0;
+      if (MatchPackU8Scale(alu, tex_d, tex_c)) {
+         Operand tv = Value(tex_d);
+         Operand src = InRegisters(tv, 4);
+         const Ch ch = src.swz[tex_c];
+         const Reg spair = PairOf(src.reg, ch);
+         const uint8_t comp = static_cast<uint8_t>(static_cast<unsigned>(ch) & 1);
+         r = Fresh(1);
+         e.PackU8(r.reg, spair, Reg::C(0), static_cast<uint8_t>(0xA8u | comp));
+         Unref(src);
+         Release(tex_d);
+         Define(&alu->def, r);
+         return true;
+      }
+      bool is_signed = op == nir_op_f2i32;
+      if (key->gxp_fast_int && n == 1) {
+         float flo = 0.0f, fhi = 0.0f;
+         if (is_signed && FloatRange(alu->src[0].src.ssa, alu->src[0].swizzle[0], flo, fhi, 0) &&
+             flo >= 0.0f && fhi <= 32767.0f) {
+            is_signed = false;
+         }
+         if (Lo16OnlyUses(&alu->def)) {
+            Operand src = InRegisters(AluSrc(alu, 0, 1), 1);
+            FlushWait();
+            r = Fresh(1);
+            const Ch ch = src.swz[0];
+            const Reg spair = PairOf(src.reg, ch);
+            const uint8_t comp = static_cast<uint8_t>(static_cast<unsigned>(ch) & 1);
+            if (is_signed)
+               e.PackS16(r.reg, spair, comp);
+            else
+               e.PackU16(r.reg, spair, comp);
+            Unref(src);
+            Define(&alu->def, r);
+            return true;
+         }
+      }
+      Define(&alu->def, FloatToInt(AluSrc(alu, 0, n), n, is_signed));
       return true;
+   }
    case nir_op_b2b32: {
       /* a 32-bit boolean (~0 or 0) from the float form: 1.0's bit 29 shifted to
        * the sign, then spread by an arithmetic shift */
@@ -2015,6 +3294,24 @@ Tx::IntAlu(nir_alu_instr *alu)
       return true;
    }
    case nir_op_b2i32: {
+      Cmp p;
+      if (AluCmp(alu, 0, n, p)) {
+         bool invert = false;
+         if (p.chain == 2 && CanInvertCmp(p, key->gxp_mode)) {
+            p = InvertCmp(p);
+            invert = true;
+         }
+         r = Fresh(n);
+         CmpPrepare(p);
+         for (unsigned l = 0; l < n; l++) {
+            const Reg dl{r.reg.bank, static_cast<uint16_t>(r.reg.n + l)};
+            CmpTest(p, 2, l);
+            e.Bitwise(BwOp::Or, dl, IOp::Imm(0), IOp::Imm(invert ? 1 : 0));
+            e.Bitwise(BwOp::Or, dl, IOp::Imm(0), IOp::Imm(invert ? 0 : 1), Pred::P2);
+         }
+         Define(&alu->def, r);
+         return true;
+      }
       /* the boolean's 1.0 (0x3f800000) or 0.0 shifted down to 1 or 0 */
       Operand b = AluSrc(alu, 0, n);
 
@@ -2064,7 +3361,11 @@ Tx::IntAlu(nir_alu_instr *alu)
       p.cond = Cond::Lt;
       p.a = a;
       p.b = b;
-      p.kind = is_unsigned ? 2 : 1;
+      const bool uns_cmp = is_unsigned &&
+                           !(key->gxp_fast_int &&
+                             IsNonNeg31(alu->src[0].src.ssa) &&
+                             IsNonNeg31(alu->src[1].src.ssa));
+      p.kind = uns_cmp ? 2 : 1;
       r = op == nir_op_imin || op == nir_op_umin ? Select(p, a, b, n) : Select(p, b, a, n);
       Define(&alu->def, r);
       return true;
@@ -2094,33 +3395,110 @@ Tx::IntAlu(nir_alu_instr *alu)
    for (unsigned l = 0; l < n; l++) {
       std::vector<Operand> tmps;
       const Reg d{r.reg.bank, static_cast<uint16_t>(r.reg.n + l)};
-      const Reg a = IntBits(AluSrc(alu, 0, n), l, tmps);
-      const Reg b = nir_op_infos[op].num_inputs > 1 ? IntBits(AluSrc(alu, 1, n), l, tmps) : a;
+      const bool has_b = nir_op_infos[op].num_inputs > 1;
+      auto get_const = [&](unsigned si, uint32_t &out) -> bool {
+         nir_const_value *cv = nir_src_as_const_value(alu->src[si].src);
+         if (!cv)
+            return false;
+         out = static_cast<uint32_t>(
+            nir_const_value_as_uint(cv[alu->src[si].swizzle[l]],
+                                    alu->src[si].src.ssa->bit_size));
+         return true;
+      };
+      auto is_work = [&](Reg reg) {
+         return reg.bank == Bank::Virtual || reg.bank == Bank::Temp || reg.bank == Bank::PrimAttr ||
+                (in_secondary && reg.bank == Bank::SecAttr);
+      };
+      uint32_t ca = 0, cb = 0;
+      const bool ka = get_const(0, ca);
+      const bool kb = has_b && get_const(1, cb);
 
       switch (op) {
-      case nir_op_iadd:
-         e.Ima32(d, IntWork(a, tmps), IOp::Imm(1), IOp::R(b), 0, false, true);
+      case nir_op_iadd: {
+         const int32_t sca = static_cast<int32_t>(ca);
+         const int32_t scb = static_cast<int32_t>(cb);
+         const bool kb_pos = kb && cb <= 127u;
+         const bool kb_neg = kb && scb < 0 && -static_cast<int64_t>(scb) <= 127;
+         const bool ka_pos = ka && ca <= 127u;
+         const bool ka_neg = ka && sca < 0 && -static_cast<int64_t>(sca) <= 127;
+         /* Use is_signed=false (mad.u32.s0): modular 32-bit math is identical, and
+          * hardware treats 7-bit immediates 64..127 as unsigned instead of -64..-1. */
+         if (!ka && (kb_pos || kb_neg)) {
+            const Reg a = IntBits(AluSrc(alu, 0, n), l, tmps);
+            const uint8_t imm = static_cast<uint8_t>(kb_pos ? cb : static_cast<uint32_t>(-scb));
+            e.Ima32(d, IntWork(a, tmps), IOp::Imm(1), IOp::Imm(imm), 0, kb_neg, false);
+         } else if (!kb && (ka_pos || ka_neg)) {
+            const Reg b = IntBits(AluSrc(alu, 1, n), l, tmps);
+            const uint8_t imm = static_cast<uint8_t>(ka_pos ? ca : static_cast<uint32_t>(-sca));
+            e.Ima32(d, IntWork(b, tmps), IOp::Imm(1), IOp::Imm(imm), 0, ka_neg, false);
+         } else {
+            Reg a = IntBits(AluSrc(alu, 0, n), l, tmps);
+            Reg b = IntBits(AluSrc(alu, 1, n), l, tmps);
+            if (!is_work(a) && is_work(b))
+               std::swap(a, b);
+            e.Ima32(d, IntWork(a, tmps), IOp::Imm(1), IOp::R(b), 0, false, false);
+         }
          break;
-      case nir_op_isub:
-         e.Ima32(d, IntWork(a, tmps), IOp::Imm(1), IOp::R(b), 0, true, true);
+      }
+      case nir_op_isub: {
+         const int32_t scb = static_cast<int32_t>(cb);
+         const bool kb_pos = kb && cb <= 127u;
+         const bool kb_neg = kb && scb < 0 && -static_cast<int64_t>(scb) <= 127;
+         if (kb_pos || kb_neg) {
+            const Reg a = IntBits(AluSrc(alu, 0, n), l, tmps);
+            const uint8_t imm = static_cast<uint8_t>(kb_pos ? cb : static_cast<uint32_t>(-scb));
+            e.Ima32(d, IntWork(a, tmps), IOp::Imm(1), IOp::Imm(imm), 0, kb_pos, false);
+         } else if (ka && ca <= 127u && !kb) {
+            const Reg b = IntBits(AluSrc(alu, 1, n), l, tmps);
+            Operand t = Fresh(1);
+            e.Bitwise(BwOp::Or, t.reg, IOp::Imm(0), IOp::Imm(static_cast<uint8_t>(ca)));
+            e.Ima32(d, t.reg, IOp::Imm(1), IOp::R(b), 0, true, false);
+            tmps.push_back(t);
+         } else {
+            const Reg a = IntBits(AluSrc(alu, 0, n), l, tmps);
+            const Reg b = IntBits(AluSrc(alu, 1, n), l, tmps);
+            e.Ima32(d, IntWork(a, tmps), IOp::Imm(1), IOp::R(b), 0, true, false);
+         }
          break;
+      }
       case nir_op_ineg: {
          /* ~a + 1 */
+         const Reg a = IntBits(AluSrc(alu, 0, n), l, tmps);
          Operand t = Fresh(1);
 
          e.Bitwise(BwOp::Xor, t.reg, IOp::R(a), IOp::R(IntLit(0xffffffffu)));
-         e.Ima32(d, t.reg, IOp::Imm(1), IOp::Imm(1), 0, false, true);
+         e.Ima32(d, t.reg, IOp::Imm(1), IOp::Imm(1), 0, false, false);
          tmps.push_back(t);
          break;
       }
       case nir_op_imul: {
-         /* a x lo16(b), then (a x hi16(b) << 16) + that */
-         Operand t = Fresh(1);
-         const Reg aw = IntWork(a, tmps);
+         if (!ka && kb && cb <= 127u) {
+            const Reg a = IntBits(AluSrc(alu, 0, n), l, tmps);
+            e.Ima32(d, IntWork(a, tmps), IOp::Imm(static_cast<uint8_t>(cb)), IOp::Imm(0), 0, false, false);
+         } else if (!kb && ka && ca <= 127u) {
+            const Reg b = IntBits(AluSrc(alu, 1, n), l, tmps);
+            e.Ima32(d, IntWork(b, tmps), IOp::Imm(static_cast<uint8_t>(ca)), IOp::Imm(0), 0, false, false);
+         } else if (!ka && kb && (cb >> 16) == 0) {
+            const Reg a = IntBits(AluSrc(alu, 0, n), l, tmps);
+            const Reg b = IntBits(AluSrc(alu, 1, n), l, tmps);
+            e.Ima32(d, IntWork(a, tmps), IOp::R(b), IOp::Imm(0), 0, false, false);
+         } else if (!kb && ka && (ca >> 16) == 0) {
+            const Reg a = IntBits(AluSrc(alu, 0, n), l, tmps);
+            const Reg b = IntBits(AluSrc(alu, 1, n), l, tmps);
+            e.Ima32(d, IntWork(b, tmps), IOp::R(a), IOp::Imm(0), 0, false, false);
+         } else {
+            /* a x lo16(b), then (a x hi16(b) << 16) + that */
+            Reg a = IntBits(AluSrc(alu, 0, n), l, tmps);
+            Reg b = IntBits(AluSrc(alu, 1, n), l, tmps);
+            if (!is_work(a) && is_work(b))
+               std::swap(a, b);
+            Operand t = Fresh(1);
+            const Reg aw = IntWork(a, tmps);
 
-         e.Ima32(t.reg, aw, IOp::R(b), IOp::Imm(0), 0, false, true);
-         e.Ima32(d, aw, IOp::R(b), IOp::R(t.reg), 1, false, true);
-         tmps.push_back(t);
+            e.Ima32(t.reg, aw, IOp::R(b), IOp::Imm(0), 0, false, false);
+            e.Ima32(d, aw, IOp::R(b), IOp::R(t.reg), 1, false, false);
+            tmps.push_back(t);
+         }
          break;
       }
       case nir_op_ishl:
@@ -2129,6 +3507,7 @@ Tx::IntAlu(nir_alu_instr *alu)
          /* the count modulo bit_size (NIR's shifts): the hardware's give 0 from 32 */
          const BwOp bw = op == nir_op_ishl ? BwOp::Shl : op == nir_op_ishr ? BwOp::Asr : BwOp::Shr;
          const uint8_t smask = alu->def.bit_size == 16 ? 15 : 31;
+         const Reg a = IntBits(AluSrc(alu, 0, n), l, tmps);
          Reg src_a = a;
          if (alu->def.bit_size == 16 && op != nir_op_ishl) {
             Operand ex = Fresh(1);
@@ -2150,26 +3529,43 @@ Tx::IntAlu(nir_alu_instr *alu)
                          nir_const_value_as_uint(cv[alu->src[1].swizzle[l]],
                                                  alu->src[1].src.ssa->bit_size) & smask)));
          } else {
-            Operand t = Fresh(1);
+            const Reg b = IntBits(AluSrc(alu, 1, n), l, tmps);
+            int64_t slo = 0, shi = 0;
+            if (alu->src[1].src.ssa->num_components == 1 &&
+                IntRange(alu->src[1].src.ssa, slo, shi) && slo >= 0 && shi <= smask) {
+               e.Bitwise(bw, d, IOp::R(src_a), IOp::R(b));
+            } else {
+               Operand t = Fresh(1);
 
-            e.Bitwise(BwOp::And, t.reg, IOp::R(b), IOp::Imm(smask));
-            e.Bitwise(bw, d, IOp::R(src_a), IOp::R(t.reg));
-            tmps.push_back(t);
+               e.Bitwise(BwOp::And, t.reg, IOp::R(b), IOp::Imm(smask));
+               e.Bitwise(bw, d, IOp::R(src_a), IOp::R(t.reg));
+               tmps.push_back(t);
+            }
          }
          break;
       }
       case nir_op_iand:
-         e.Bitwise(BwOp::And, d, IOp::R(a), IOp::R(b));
-         break;
       case nir_op_ior:
-         e.Bitwise(BwOp::Or, d, IOp::R(a), IOp::R(b));
+      case nir_op_ixor: {
+         const BwOp bw = op == nir_op_iand ? BwOp::And : op == nir_op_ior ? BwOp::Or : BwOp::Xor;
+         if (!ka && kb && cb <= 127u) {
+            const Reg a = IntBits(AluSrc(alu, 0, n), l, tmps);
+            e.Bitwise(bw, d, IOp::R(a), IOp::Imm(static_cast<uint8_t>(cb)));
+         } else if (!kb && ka && ca <= 127u) {
+            const Reg b = IntBits(AluSrc(alu, 1, n), l, tmps);
+            e.Bitwise(bw, d, IOp::R(b), IOp::Imm(static_cast<uint8_t>(ca)));
+         } else {
+            const Reg a = IntBits(AluSrc(alu, 0, n), l, tmps);
+            const Reg b = IntBits(AluSrc(alu, 1, n), l, tmps);
+            e.Bitwise(bw, d, IOp::R(a), IOp::R(b));
+         }
          break;
-      case nir_op_ixor:
-         e.Bitwise(BwOp::Xor, d, IOp::R(a), IOp::R(b));
-         break;
-      case nir_op_inot:
+      }
+      case nir_op_inot: {
+         const Reg a = IntBits(AluSrc(alu, 0, n), l, tmps);
          e.Bitwise(BwOp::Xor, d, IOp::R(a), IOp::R(IntLit(0xffffffffu)));
          break;
+      }
       default:
          break;
       }
@@ -2182,8 +3578,14 @@ Tx::IntAlu(nir_alu_instr *alu)
 
 /* The comparison's value: 1.0 where it holds, 0.0 elsewhere */
 Operand
-Tx::ToFloat(const Cmp &c, unsigned comps)
+Tx::ToFloat(const Cmp &c_in, unsigned comps)
 {
+   Cmp c = c_in;
+   bool invert = false;
+   if (c.chain == 2 && CanInvertCmp(c, key->gxp_mode)) {
+      c = InvertCmp(c);
+      invert = true;
+   }
    Operand d = Fresh(comps);
 
    CmpPrepare(c);
@@ -2191,19 +3593,73 @@ Tx::ToFloat(const Cmp &c, unsigned comps)
       const Dst lane{Pair(d.reg, l / 2), static_cast<uint8_t>(1u << (l & 1))};
 
       CmpTest(c, 2, l);
-      e.MoveInternal(lane, ConstZero);
-      e.MoveInternal(lane, ConstOne, Pred::P2);
+      e.MoveInternal(lane, invert ? ConstOne : ConstZero);
+      e.MoveInternal(lane, invert ? ConstZero : ConstOne, Pred::P2);
    }
    return d;
 }
 
 /* c ? x : y by component */
 Operand
-Tx::Select(const Cmp &c, const Operand &x, const Operand &y, unsigned comps)
+Tx::Select(const Cmp &c_in, const Operand &x_in, const Operand &y_in, unsigned comps)
 {
+   Cmp c = c_in;
+   Operand x = x_in, y = y_in;
+   if (c.chain == 2 && CanInvertCmp(c, key->gxp_mode)) {
+      c = InvertCmp(c);
+      std::swap(x, y);
+   }
    Operand d = Fresh(comps);
 
    CmpPrepare(c);
+   bool scalar_cond = comps > 1;
+   for (unsigned l = 1; l < comps && scalar_cond; l++) {
+      scalar_cond = c.a.swz[l] == c.a.swz[0] && c.b.swz[l] == c.b.swz[0];
+      if (c.chain) {
+         for (unsigned k = 0; k < c.extra_count && scalar_cond; k++)
+            scalar_cond = c.extra[k].a.swz[l] == c.extra[k].a.swz[0] &&
+                          c.extra[k].b.swz[l] == c.extra[k].b.swz[0];
+      }
+   }
+   if (scalar_cond) {
+      CmpTest(c, 2, 0);
+      auto emit_move = [&](Reg dst_pair, uint8_t m, const Operand &o, unsigned base_c, Pred pred) {
+         if (m == 3 && o.mod == Mod::None) {
+            const Ch c0 = o.swz[base_c], c1 = o.swz[base_c + 1];
+            if (!IsConst(c0) && !IsConst(c1) &&
+                static_cast<unsigned>(c0) / 2 == static_cast<unsigned>(c1) / 2 &&
+                (c0 == c1 || (static_cast<unsigned>(c0) & 1) == 0)) {
+               const Swizzle sw = c0 != c1 ? XYZW : (static_cast<unsigned>(c0) & 1) ? YYYY : XXXX;
+               e.MoveInternal({dst_pair, 3}, {PairOf(o.reg, c0), sw}, pred);
+               return;
+            }
+         }
+         if (m & 1)
+            MoveLane(dst_pair, 1, o, base_c, pred);
+         if (m & 2)
+            MoveLane(dst_pair, 2, o, base_c + 1, pred);
+      };
+      auto same_lane = [](const Operand &a, const Operand &b, unsigned l) {
+         if (a.mod != b.mod || a.swz[l] != b.swz[l])
+            return false;
+         if (IsConst(a.swz[l]))
+            return true;
+         return a.reg.bank == b.reg.bank && a.reg.n == b.reg.n;
+      };
+      for (unsigned h = 0; 2 * h < comps; h++) {
+         const uint8_t m = static_cast<uint8_t>(((1u << comps) - 1) >> (2 * h) & 3);
+         uint8_t diff_m = 0;
+         if ((m & 1u) && !same_lane(x, y, 2 * h))
+            diff_m |= 1u;
+         if ((m & 2u) && !same_lane(x, y, 2 * h + 1))
+            diff_m |= 2u;
+         const Reg pair = Pair(d.reg, h);
+         emit_move(pair, m, y, 2 * h, Pred::None);
+         if (diff_m)
+            emit_move(pair, diff_m, x, 2 * h, Pred::P2);
+      }
+      return d;
+   }
    for (unsigned l = 0; l < comps; l++) {
       const Reg pair = Pair(d.reg, l / 2);
       const uint8_t bit = static_cast<uint8_t>(1u << (l & 1));
@@ -2227,8 +3683,9 @@ Tx::ConstVec(const float *v, unsigned comps)
     * negative */
    if (!words) {
       SwizzleConst(v, comps, &negative);
+      const unsigned pad = comps == 3 ? 2u : 0u;
       for (unsigned c = 0; c < 4; c++) {
-         const float f = v[c < comps ? c : 0];
+         const float f = v[c < comps ? c : pad];
          const float m = f < 0 ? -f : f;
 
          o.swz[c] = m == 0.0f ? Ch::Zero : m == 1.0f ? Ch::One : m == 2.0f ? Ch::Two : Ch::Half;
@@ -2236,9 +3693,17 @@ Tx::ConstVec(const float *v, unsigned comps)
       o.mod = negative ? Mod::Neg : Mod::None;
       return o;
    }
+   if (words == 1) {
+      const int idx = SaScalarLiteral(bits[0]);
+      const Ch ch = (idx & 1) ? Ch::Y : Ch::X;
+      o.reg = Reg::Sa(static_cast<uint8_t>(idx & ~1u));
+      o.swz = {ch, ch, ch, ch};
+      return o;
+   }
    o.reg = Reg::Sa(static_cast<uint8_t>(SaLiteral(bits, words)));
+   const unsigned pad = comps == 3 ? 2u : 0u;
    for (unsigned c = 0; c < 4; c++)
-      o.swz[c] = static_cast<Ch>(c < comps ? c : 0);
+      o.swz[c] = static_cast<Ch>(c < comps ? c : pad);
    return o;
 }
 
@@ -2278,7 +3743,7 @@ Tx::Alu(nir_alu_instr *alu)
    switch (alu->op) {
    case nir_op_mov:
       if (AluCmp(alu, 0, n, p)) {
-         DefineCmp(d, p.cond, p.a, p.b, p.kind);
+         DefineCmpObj(d, p);
          return;
       }
       r = AluSrc(alu, 0, n);
@@ -2302,6 +3767,58 @@ Tx::Alu(nir_alu_instr *alu)
    case nir_op_vec2:
    case nir_op_vec3:
    case nir_op_vec4: {
+      if (key->gxp_mode && key->gxp_frag_f16 && alu->op == nir_op_vec4 &&
+          alu->def.bit_size == 32) {
+         /* If this vec4 passes through lanes of a pa0 F16 PDS texel and replaces the
+          * remaining lane(s) with F32 scalars straight into store_output, update pa0..pa1
+          * in place with 1-instruction PackF16X instead of unpacking to F32 and repacking. */
+         nir_def *f16_def = nullptr;
+         bool f16_ok = true;
+         unsigned kept = 0;
+         for (unsigned i = 0; i < 4; i++) {
+            nir_def *sd = alu->src[i].src.ssa;
+            Operand raw = RawValue(sd);
+            if (raw.f16) {
+               if (!f16_def)
+                  f16_def = sd;
+               if (sd != f16_def || alu->src[i].swizzle[0] != i ||
+                   raw.mod != Mod::None || raw.swz != XYZW ||
+                   raw.reg.bank != Bank::PrimAttr || raw.reg.n != 0) {
+                  f16_ok = false;
+                  break;
+               }
+               kept++;
+            }
+         }
+         if (f16_def && f16_ok && kept >= 2 && list_is_singular(&d->uses)) {
+            nir_src *u = list_first_entry(&d->uses, nir_src, use_link);
+            if (!nir_src_is_if(u) && nir_src_use_instr(u)->type == nir_instr_type_intrinsic &&
+                nir_instr_as_intrinsic(nir_src_use_instr(u))->intrinsic ==
+                   nir_intrinsic_store_output) {
+               Operand base = RawValue(f16_def);
+               FlushWait();
+               for (unsigned i = 0; i < 4; i++) {
+                  if (alu->src[i].src.ssa == f16_def)
+                     continue;
+                  Operand lv = AluSrc(alu, i, 1);
+                  const uint8_t bit = static_cast<uint8_t>(1u << i);
+                  if (lv.mod != Mod::None || IsConst(lv.swz[0]) ||
+                      lv.reg.bank == Bank::Const || lv.reg.bank == Bank::Internal) {
+                     Operand tmp = Fresh(1);
+                     MoveLane(tmp.reg, 1, lv, 0, Pred::None);
+                     e.PackF16X({Reg::Pa(0), bit}, tmp.reg, 0);
+                     Unref(tmp);
+                  } else {
+                     const Ch ch = lv.swz[0];
+                     e.PackF16X({Reg::Pa(0), bit}, PairOf(lv.reg, ch),
+                                static_cast<uint8_t>(static_cast<unsigned>(ch) & 1u));
+                  }
+               }
+               Define(d, base);
+               return;
+            }
+         }
+      }
       Operand lane[4];
       bool one = true, have = false;
 
@@ -2343,10 +3860,111 @@ Tx::Alu(nir_alu_instr *alu)
             break;
          }
       }
+      auto is_float_def = [&](nir_def *fd) -> bool {
+         nir_instr *fi = nir_def_instr(fd);
+         if (fi->type == nir_instr_type_tex) {
+            const nir_tex_instr *t = nir_instr_as_tex(fi);
+            return t->texture_index < SGX_MAX_SAMPLERS &&
+                   key->tex.tex_kind[t->texture_index] <= SGX_TEX_WIDE;
+         }
+         if (fi->type == nir_instr_type_intrinsic) {
+            const nir_intrinsic_instr *ii = nir_instr_as_intrinsic(fi);
+            if (ii->intrinsic == nir_intrinsic_load_input) {
+               const nir_alu_type bt = nir_alu_type_get_base_type(nir_intrinsic_dest_type(ii));
+               return bt == nir_type_float;
+            }
+            return false;
+         }
+         if (fi->type != nir_instr_type_alu)
+            return false;
+         switch (nir_instr_as_alu(fi)->op) {
+         case nir_op_fadd:
+         case nir_op_fsub:
+         case nir_op_fmul:
+         case nir_op_ffma:
+         case nir_op_fmin:
+         case nir_op_fmax:
+         case nir_op_fneg:
+         case nir_op_fabs:
+         case nir_op_frcp:
+         case nir_op_frsq:
+         case nir_op_ffloor:
+         case nir_op_fceil:
+         case nir_op_ffract:
+         case nir_op_ftrunc:
+         case nir_op_fround_even:
+         case nir_op_fexp2:
+         case nir_op_flog2:
+         case nir_op_fdot2:
+         case nir_op_fdot3:
+         case nir_op_fdot4:
+         case nir_op_i2f32:
+         case nir_op_u2f32:
+         case nir_op_f2f32:
+            return true;
+         default:
+            return false;
+         }
+      };
       r = Fresh(n);
-      for (unsigned i = 0; i < n; i++)
-         MoveLane(Pair(r.reg, i / 2), static_cast<uint8_t>(1u << (i & 1)), lane[i], 0,
-                  Pred::None);
+      for (unsigned h = 0; 2 * h < n; h++) {
+         const Reg pair = Pair(r.reg, h);
+         const unsigned i0 = 2 * h, i1 = i0 + 1;
+         if (i1 < n && lane[i0].mod == Mod::None && lane[i1].mod == Mod::None) {
+            const Ch c0 = lane[i0].swz[0], c1 = lane[i1].swz[0];
+            if (!IsConst(c0) && !IsConst(c1) &&
+                lane[i0].reg.bank == lane[i1].reg.bank && lane[i0].reg.n == lane[i1].reg.n &&
+                static_cast<unsigned>(c0) / 2 == static_cast<unsigned>(c1) / 2 &&
+                (c0 == c1 || ((static_cast<unsigned>(c0) & 1) == 0 &&
+                              static_cast<unsigned>(c1) == static_cast<unsigned>(c0) + 1))) {
+               const Swizzle sw = c0 != c1 ? XYZW : (static_cast<unsigned>(c0) & 1) ? YYYY : XXXX;
+               e.MoveInternal({pair, 3}, {PairOf(lane[i0].reg, c0), sw});
+               continue;
+            }
+            if (IsConst(c0) && IsConst(c1)) {
+               if (c0 == c1) {
+                  static const uint8_t bank[] = {0, 2, 4, 12};
+                  e.MoveInternal({pair, 3}, {Reg::C(bank[static_cast<unsigned>(c0) - 4]), XXXX});
+               } else {
+                  e.Vec(VecOp::Mul, {pair, 3}, {Reg::C(0), {c0, c1, c0, c1}}, ConstOne);
+               }
+               continue;
+            }
+            if (alu->def.bit_size == 32 &&
+                !IsConst(c0) && !IsConst(c1) &&
+                lane[i0].reg.bank != lane[i1].reg.bank &&
+                lane[i0].reg.bank != Bank::Const && lane[i0].reg.bank != Bank::Internal &&
+                lane[i1].reg.bank != Bank::Const && lane[i1].reg.bank != Bank::Internal &&
+                (lane[i0].reg.bank == Bank::SecAttr || lane[i1].reg.bank == Bank::SecAttr)) {
+               const uint8_t s0 = static_cast<uint8_t>(c0) & 1u;
+               const uint8_t s1 = static_cast<uint8_t>(2u + (static_cast<uint8_t>(c1) & 1u));
+               const uint8_t sel = static_cast<uint8_t>(s0 | (s1 << 2));
+               e.MoveF32x2({pair, 0x3}, PairOf(lane[i0].reg, c0), PairOf(lane[i1].reg, c1), sel);
+               continue;
+            }
+            if (key->gxp_mode && alu->def.bit_size == 32 &&
+                !IsConst(c0) && IsConst(c1) &&
+                lane[i0].reg.bank != Bank::Const && lane[i0].reg.bank != Bank::Internal &&
+                is_float_def(alu->src[i0].src.ssa)) {
+               const Ch rch = (static_cast<unsigned>(c0) & 1) ? Ch::Y : Ch::X;
+               e.Vec(VecOp::Mul, {pair, 3}, {PairOf(lane[i0].reg, c0), {rch, c1, rch, c1}},
+                     ConstOne);
+               continue;
+            }
+            if (key->gxp_mode && alu->def.bit_size == 32 &&
+                IsConst(c0) && !IsConst(c1) &&
+                lane[i1].reg.bank != Bank::Const && lane[i1].reg.bank != Bank::Internal &&
+                is_float_def(alu->src[i1].src.ssa)) {
+               const Ch rch = (static_cast<unsigned>(c1) & 1) ? Ch::Y : Ch::X;
+               e.Vec(VecOp::Mul, {pair, 3}, {PairOf(lane[i1].reg, c1), {c0, rch, c0, rch}},
+                     ConstOne);
+               continue;
+            }
+         }
+         MoveLane(pair, 1, lane[i0], 0, Pred::None);
+         if (i1 < n)
+            MoveLane(pair, 2, lane[i1], 0, Pred::None);
+      }
       break;
    }
 
@@ -2362,18 +3980,159 @@ Tx::Alu(nir_alu_instr *alu)
       r = Binary(VecOp::Mul, AluSrc(alu, 0, n), AluSrc(alu, 1, n), n);
       break;
    case nir_op_fmin:
-   case nir_op_iand:
       r = Binary(VecOp::Min, AluSrc(alu, 0, n), AluSrc(alu, 1, n), n);
       break;
-   case nir_op_fmax:
+   case nir_op_iand:
    case nir_op_ior:
+      if (d->bit_size == 1) {
+         Cmp p0, p1;
+         const bool c0 = AluCmp(alu, 0, n, p0);
+         const bool c1 = AluCmp(alu, 1, n, p1);
+         const uint8_t op_chain = (alu->op == nir_op_iand) ? 1 : 2;
+         const bool ok0 = !c0 || !p0.chain || p0.chain == op_chain;
+         const bool ok1 = !c1 || !p1.chain || p1.chain == op_chain;
+         const unsigned n0 = (c0 && p0.chain) ? (1u + p0.extra_count) : 1u;
+         const unsigned n1 = (c1 && p1.chain) ? (1u + p1.extra_count) : 1u;
+         if ((c0 || c1) && ok0 && ok1 && n0 + n1 <= Cmp::MaxLeaves) {
+            const float zero[4] = {0, 0, 0, 0};
+            if (!c0) {
+               p0 = {};
+               p0.cond = Cond::Ne;
+               p0.a = AluSrc(alu, 0, n);
+               p0.b = ConstVec(zero, n);
+            }
+            if (!c1) {
+               p1 = {};
+               p1.cond = Cond::Ne;
+               p1.a = AluSrc(alu, 1, n);
+               p1.b = ConstVec(zero, n);
+            }
+            Cmp comb = p0;
+            comb.chain = op_chain;
+            unsigned idx = p0.chain ? p0.extra_count : 0u;
+            comb.extra[idx++] = {p1.cond, p1.a, p1.b, p1.kind};
+            if (p1.chain) {
+               for (unsigned k = 0; k < p1.extra_count; k++)
+                  comb.extra[idx++] = p1.extra[k];
+            }
+            comb.extra_count = static_cast<uint8_t>(idx);
+            if (comb.chain != 2 || CanInvertCmp(comb, key->gxp_mode)) {
+               DefineCmpObj(d, comb);
+               return;
+            }
+         }
+      }
+      r = Binary(alu->op == nir_op_iand ? VecOp::Min : VecOp::Max,
+                 AluSrc(alu, 0, n), AluSrc(alu, 1, n), n);
+      break;
+   case nir_op_fmax:
       r = Binary(VecOp::Max, AluSrc(alu, 0, n), AluSrc(alu, 1, n), n);
       break;
 
    case nir_op_ffma: {
       a = AluSrc(alu, 0, n);
-      const Src sb = Materialize(I0, AluSrc(alu, 1, n));
-      const Src sc = Materialize(I1, AluSrc(alu, 2, n));
+      b = AluSrc(alu, 1, n);
+      c = AluSrc(alu, 2, n);
+
+      auto same_base_swz = [&](const Operand &x, const Operand &y) {
+         if (x.reg.bank != y.reg.bank || x.reg.n != y.reg.n || x.f16 != y.f16)
+            return false;
+         for (unsigned i = 0; i < n; i++)
+            if (x.swz[i] != y.swz[i])
+               return false;
+         return true;
+      };
+      auto is_splat_op = [&](const Operand &x) {
+         for (unsigned i = 1; i < n; i++)
+            if (x.swz[i] != x.swz[0])
+               return false;
+         return true;
+      };
+
+      /* In GXP mode, rewrite (-c) * f + c  or  f * (-c) + c  as  c * (1 - f)
+       * (avoids vmad2's rejection of negated src0 and saves 2 internal loads). */
+      if (key->gxp_mode && c.mod == Mod::None) {
+         const bool a_is_neg_c = (a.mod == Mod::Neg && same_base_swz(a, c));
+         const bool b_is_neg_c = (!a_is_neg_c && b.mod == Mod::Neg && same_base_swz(b, c));
+         if (a_is_neg_c || b_is_neg_c) {
+            Operand factor = a_is_neg_c ? b : a;
+            if (factor.mod == Mod::None || factor.mod == Mod::Neg) {
+               const float ones[4] = {1.0f, 1.0f, 1.0f, 1.0f};
+               const bool splat = is_splat_op(factor);
+               Operand nf = factor;
+               nf.mod = Negated(nf.mod);
+               if (splat) {
+                  for (unsigned i = 1; i < 4; i++)
+                     nf.swz[i] = nf.swz[0];
+               }
+               Operand omf = Binary(VecOp::Add, nf, ConstVec(ones, splat ? 1u : n), splat ? 1u : n);
+               if (splat)
+                  omf.swz = XXXX;
+               r = Binary(VecOp::Mul, c, omf, n);
+               Unref(omf);
+               break;
+            }
+         }
+      }
+
+      /* Bit-exact IEEE-754 sign folding so vmad2 can accept src0 without Mod::Neg:
+       * (-a) * (-b) == a * b, and (-a) * const_b == a * (-const_b). */
+      const bool sa_room_ok = key->gxp_mode || sh->num_sa + 4u < SGX_MAX_SA;
+      if (a.mod == Mod::Neg && b.mod == Mod::Neg) {
+         a.mod = Mod::None;
+         b.mod = Mod::None;
+      } else if (sa_room_ok && a.mod == Mod::Neg && b.mod == Mod::None &&
+                 alu->src[1].src.ssa->bit_size == 32 && nir_src_is_const(alu->src[1].src)) {
+         nir_const_value *cv = nir_src_as_const_value(alu->src[1].src);
+         float nv[4] = {};
+         for (unsigned i = 0; i < n; i++)
+            nv[i] = -cv[alu->src[1].swizzle[i]].f32;
+         a.mod = Mod::None;
+         b = ConstVec(nv, n);
+      } else if (sa_room_ok && b.mod == Mod::Neg && a.mod == Mod::None &&
+                 alu->src[0].src.ssa->bit_size == 32 && nir_src_is_const(alu->src[0].src)) {
+         nir_const_value *cv = nir_src_as_const_value(alu->src[0].src);
+         float nv[4] = {};
+         for (unsigned i = 0; i < n; i++)
+            nv[i] = -cv[alu->src[0].swizzle[i]].f32;
+         b.mod = Mod::None;
+         a = ConstVec(nv, n);
+      }
+      /* Prefer a Temp/PA/Virtual operand without Neg as src0 for vmad2. */
+      auto vmad2_src0_ok = [](const Operand &o) {
+         return (o.mod == Mod::None || o.mod == Mod::Abs) &&
+                (o.reg.bank == Bank::Virtual || o.reg.bank == Bank::Temp ||
+                 o.reg.bank == Bank::PrimAttr);
+      };
+      if (!vmad2_src0_ok(a) && vmad2_src0_ok(b))
+         std::swap(a, b);
+
+      if (n <= 2 && (key->gxp_mode || sh->num_sa + 4u < SGX_MAX_SA)) {
+         auto const_to_sa = [&](Operand &o) {
+            if (o.mod != Mod::None && o.mod != Mod::Neg)
+               return;
+            const Ch ch0 = o.swz[0];
+            if (!IsConst(ch0))
+               return;
+            if (n == 2 && o.swz[1] != ch0)
+               return;
+            static const float vals_f[] = {0.0f, 1.0f, 2.0f, 0.5f};
+            float f = vals_f[static_cast<unsigned>(ch0) - 4];
+            if (o.mod == Mod::Neg)
+               f = -f;
+            uint32_t bits;
+            memcpy(&bits, &f, 4);
+            const int idx = SaScalarLiteral(bits);
+            const Ch ch = (idx & 1) ? Ch::Y : Ch::X;
+            o.reg = Reg::Sa(static_cast<uint8_t>(idx & ~1u));
+            o.swz = {ch, ch, ch, ch};
+            o.mod = Mod::None;
+         };
+         const_to_sa(b);
+         const_to_sa(c);
+      }
+      const Src sb = Materialize(I0, b);
+      const Src sc = Materialize(I1, c);
       /* the multiply-add's first source only has the table swizzles */
       const Src sa = InVec4Tables(a.swz) ? Direct(a) : Materialize(I2, a);
 
@@ -2416,9 +4175,16 @@ Tx::Alu(nir_alu_instr *alu)
       const Src sa = Materialize(I0, AluSrc(alu, 0, n));
 
       r = Fresh(n);
-      e.Vec(VecOp::Frc, {I1, 0xf}, sa, sa);
-      e.Vec(VecOp::Add, {I2, 0xf}, {I1, XYZW, Mod::Neg}, sa);
-      Store(r.reg, mask, I2);
+      if (key->gxp_mode) {
+         e.Vec(VecOp::Frc, {I2, 0xf}, ConstZero, sa);
+         Store(r.reg, mask, I2);
+         r.mod = Mod::Neg;
+      } else {
+         /* Keep +0.0 sign bit for x in [0, 1) (dEQP floor.*_lowp_*). */
+         e.Vec(VecOp::Frc, {I1, 0xf}, sa, sa);
+         e.Vec(VecOp::Add, {I2, 0xf}, {I1, XYZW, Mod::Neg}, sa);
+         Store(r.reg, mask, I2);
+      }
       break;
    }
    case nir_op_fceil: {
@@ -2434,14 +4200,26 @@ Tx::Alu(nir_alu_instr *alu)
       break;
    }
    case nir_op_ftrunc: {
-      /* f = floor(|a|); min(f, max(-f, a)) is f where a >= 0, -f below */
-      Materialize(I0, AluSrc(alu, 0, n));
+      /* nf = -floor(|a|) = frc(0, |a|); min(-nf, max(nf, a)) is floor(a) for a >= 0,
+       * -floor(|a|) for a < 0 (3 ops instead of 4; 1 op when a >= 0 in gxp_mode). */
+      bool nonneg = key->gxp_mode;
+      for (unsigned c = 0; c < n && nonneg; c++) {
+         float flo = 0.0f, fhi = 0.0f;
+         nonneg = FloatRange(alu->src[0].src.ssa, alu->src[0].swizzle[c], flo, fhi, 0) &&
+                  flo >= 0.0f;
+      }
+      const Src sa = Materialize(I0, AluSrc(alu, 0, n));
       r = Fresh(n);
-      e.Vec(VecOp::Frc, {I1, 0xf}, {I0, XYZW, Mod::Abs}, {I0, XYZW, Mod::Abs});
-      e.Vec(VecOp::Add, {I1, 0xf}, {I1, XYZW, Mod::Neg}, {I0, XYZW, Mod::Abs});
-      e.Vec(VecOp::Max, {I2, 0xf}, {I1, XYZW, Mod::Neg}, {I0, XYZW});
-      e.Vec(VecOp::Min, {I2, 0xf}, {I1, XYZW}, {I2, XYZW});
-      Store(r.reg, mask, I2);
+      if (nonneg) {
+         e.Vec(VecOp::Frc, {I2, 0xf}, ConstZero, sa);
+         Store(r.reg, mask, I2);
+         r.mod = Mod::Neg;
+      } else {
+         e.Vec(VecOp::Frc, {I1, 0xf}, ConstZero, {I0, XYZW, Mod::Abs});
+         e.Vec(VecOp::Max, {I2, 0xf}, {I1, XYZW}, {I0, XYZW});
+         e.Vec(VecOp::Min, {I2, 0xf}, {I1, XYZW, Mod::Neg}, {I2, XYZW});
+         Store(r.reg, mask, I2);
+      }
       break;
    }
    case nir_op_fround_even:
@@ -2499,8 +4277,8 @@ Tx::Alu(nir_alu_instr *alu)
                 AluSrc(alu, 0, n), AluSrc(alu, 1, n));
       return;
    case nir_op_inot:
-      if (AluCmp(alu, 0, n, p)) {
-         DefineCmp(d, Inverted(p.cond), p.a, p.b, p.kind);
+      if (AluCmp(alu, 0, n, p) && CanInvertCmp(p, key->gxp_mode)) {
+         DefineCmpObj(d, InvertCmp(p));
          return;
       }
       /* 1 - b */
@@ -2524,9 +4302,8 @@ Tx::Alu(nir_alu_instr *alu)
                                             alu->src[1 - i].src.ssa->bit_size) == 0;
          if (!zeros)
             continue;
-         if (AluCmp(alu, i, n, p))
-            DefineCmp(d, cond == Cond::Ne ? p.cond : Inverted(p.cond), p.a, p.b,
-                      p.kind);
+         if (AluCmp(alu, i, n, p) && (cond == Cond::Ne || CanInvertCmp(p, key->gxp_mode)))
+            DefineCmpObj(d, cond == Cond::Ne ? p : InvertCmp(p));
          else
             DefineCmp(d, cond, AluSrc(alu, i, n), ConstVec(zero, n));
          return;
@@ -2541,7 +4318,96 @@ Tx::Alu(nir_alu_instr *alu)
       DefineCmp(d, Cond::Ne, AluSrc(alu, 0, n), ConstVec(zero, n));
       return;
    }
-   case nir_op_bcsel:
+   case nir_op_bcsel: {
+      nir_alu_instr *op_alu = nullptr;
+      unsigned y_sel_idx = 0, op_k_idx = 0;
+      bool y_neg = false, k_neg = false;
+      if (!in_secondary &&
+          MatchPredAlu(alu, op_alu, y_sel_idx, op_k_idx, y_neg, k_neg) &&
+          pred_alu_skip.count(&op_alu->instr)) {
+         if (!AluCmp(alu, 0, 1, p)) {
+            const float zero[4] = {0, 0, 0, 0};
+            p.cond = Cond::Ne;
+            p.a = AluSrc(alu, 0, 1);
+            p.b = ConstVec(zero, 1);
+         }
+         bool ok = true;
+         if (y_sel_idx == 1) {
+            if (CanInvertCmp(p, key->gxp_mode))
+               p = InvertCmp(p);
+            else
+               ok = false;
+         }
+         if (ok && p.chain == 2) {
+            /* No !p2 predicate exists; fall through to standard Select if OR-chain cannot run on p2. */
+            ok = false;
+         }
+         if (ok) {
+            Operand y = AluSrc(alu, y_sel_idx, 1);
+            r = Fresh(1);
+            MoveLane(r.reg, 1, y, 0, Pred::None);
+            CmpPrepare(p);
+            CmpTest(p, 2, 0);
+            if (op_alu->op == nir_op_iadd || op_alu->op == nir_op_isub) {
+               std::vector<Operand> tmps;
+               nir_const_value *cv = nir_src_as_const_value(op_alu->src[op_k_idx].src);
+               bool neg2 = k_neg;
+               IOp k_iop;
+               if (cv) {
+                  uint32_t uv = static_cast<uint32_t>(
+                     nir_const_value_as_uint(cv[op_alu->src[op_k_idx].swizzle[0]], 32));
+                  if (neg2) {
+                     uv = 0u - uv;
+                     neg2 = false;
+                  }
+                  const int64_t sv = static_cast<int32_t>(uv);
+                  if (sv >= 0 && sv <= 127) {
+                     k_iop = IOp::Imm(static_cast<uint8_t>(sv));
+                  } else if (sv < 0 && -sv <= 127) {
+                     k_iop = IOp::Imm(static_cast<uint8_t>(-sv));
+                     neg2 = true;
+                  } else {
+                     k_iop = IOp::R(IntLit(uv));
+                  }
+               } else {
+                  k_iop = IOp::R(IntBits(AluSrc(op_alu, op_k_idx, 1), 0, tmps));
+               }
+               e.Ima32(r.reg, r.reg, IOp::Imm(1), k_iop, 0, neg2, false, Pred::P2);
+               for (Operand &t : tmps)
+                  Unref(t);
+            } else {
+               const VecOp vop = (op_alu->op == nir_op_fmul) ? VecOp::Mul : VecOp::Add;
+               Operand k = AluSrc(op_alu, op_k_idx, 1);
+               if (k_neg)
+                  k.mod = Negated(k.mod);
+               Src s_y{r.reg, XXXX, y_neg ? Mod::Neg : Mod::None};
+               Src s_k;
+               uint8_t cbank = 0;
+               if (UniformSwizzleConst(k, 1, cbank)) {
+                  s_k = {Reg::C(cbank), XXXX, Mod::None};
+               } else if (IsConst(k.swz[0])) {
+                  static const uint8_t cb[] = {0, 2, 4, 12};
+                  s_k = {Reg::C(cb[static_cast<unsigned>(k.swz[0]) - 4]), XXXX, k.mod};
+               } else {
+                  const Ch ch = k.swz[0];
+                  const Swizzle sw = (static_cast<unsigned>(ch) & 1u) ? YYYY : XXXX;
+                  s_k = {PairOf(k.reg, ch), sw, k.mod};
+               }
+               if (s_k.mod != Mod::None && s_y.mod == Mod::None) {
+                  e.Vec(vop, {r.reg, 0x1}, s_k, s_y, Pred::P2);
+               } else if (s_k.mod != Mod::None) {
+                  Operand kt = Fresh(1);
+                  MoveLane(kt.reg, 1, k, 0, Pred::None);
+                  e.Vec(vop, {r.reg, 0x1}, s_y, {kt.reg, XXXX, Mod::None}, Pred::P2);
+                  Unref(kt);
+               } else {
+                  e.Vec(vop, {r.reg, 0x1}, s_y, s_k, Pred::P2);
+               }
+            }
+            Release(op_alu->src[op_k_idx].src.ssa);
+            break;
+         }
+      }
       a = AluSrc(alu, 1, n);
       b = AluSrc(alu, 2, n);
       if (!AluCmp(alu, 0, n, p)) {
@@ -2553,6 +4419,7 @@ Tx::Alu(nir_alu_instr *alu)
       }
       r = Select(p, a, b, n);
       break;
+   }
 
    default: {
       char why[96];
@@ -2585,7 +4452,8 @@ Tx::LoadConst(nir_load_const_instr *lc)
       const Lit *l = FindLit(bits, words);
 
       /* read as itself alone (a slot, an offset), or built at each access: no register */
-      if (!ValueReads(&lc->def, &alu_only) || (l && l->built))
+      if (!ValueReads(&lc->def, &alu_only, nullptr, &pack_u8_skip) ||
+          (l && l->built))
          return;
       if (l && l->mem >= 0) {
          Define(&lc->def, MemLoad(SaLiteralBase(), 16u * static_cast<unsigned>(l->mem), n));
@@ -2632,7 +4500,7 @@ Tx::MemLoad(int base_sa, unsigned offset, unsigned comps)
    if (offset & 3)
       Refuse("a load at an offset not a multiple of four bytes");
    FlushWait();
-   r = Fresh(4);
+   r = Fresh(4, false, true);
    at = Fresh(1);
    /* base + 16 x row, at most 63 a step (mad.i32's immediate); the words
     * within the row as the load's immediate */
@@ -2648,8 +4516,9 @@ Tx::MemLoad(int base_sa, unsigned offset, unsigned comps)
    e.Lda32(r.reg, at.reg, nullptr, static_cast<uint8_t>((offset & 15) / 4), 4, 0);
    Unref(at);
    wait_pending = true;
+   const unsigned pad = comps == 3 ? 2u : 0u;
    for (unsigned c = 0; c < 4; c++)
-      r.swz[c] = static_cast<Ch>(c < comps ? c : 0);
+      r.swz[c] = static_cast<Ch>(c < comps ? c : pad);
    return r;
 }
 
@@ -2669,12 +4538,41 @@ Tx::UniformLoad(nir_intrinsic_instr *in)
       return MemLoad(SaUniformBase(), slot * 16, in->num_components);
    }
    FlushWait();
-   r = Fresh(4);
-   /* the integer index as a float for the clamp and the pack */
-   off = IntToFloat(Value(in->src[0].ssa), 1, true);
+   r = Fresh(4, false, true);
    if (!range || base + range > 256)
       Refuse("uniform array past slot 255");
    sh->uniform_mem_slots = std::max(sh->uniform_mem_slots, base + range);
+   if (key->gxp_mode) {
+      std::vector<Operand> tmps;
+      Reg idx_reg = IntWork(IntReg(Value(in->src[0].ssa), 0), tmps);
+      idx = Fresh(1);
+      uint8_t word_off = 0;
+      if (base * 4 <= 127) {
+         word_off = static_cast<uint8_t>(base * 4);
+         e.MadI32(idx.reg, idx_reg, 16, Reg::Sa(static_cast<uint8_t>(SaUniformBase())));
+      } else {
+         Operand sum = Fresh(1);
+         if (base <= 127)
+            e.Ima32(sum.reg, idx_reg, IOp::Imm(1), IOp::Imm(static_cast<uint8_t>(base)), 0, false, false);
+         else
+            e.Ima32(sum.reg, idx_reg, IOp::Imm(1), IOp::R(IntLit(base)), 0, false, false);
+         tmps.push_back(sum);
+         idx_reg = sum.reg;
+         e.Ima32(idx.reg, idx_reg, IOp::Imm(16),
+                 IOp::R(Reg::Sa(static_cast<uint8_t>(SaUniformBase()))), 0, false, false);
+      }
+      for (Operand &o : tmps)
+         Unref(o);
+      e.Lda32(r.reg, idx.reg, nullptr, word_off, 4, 0);
+      Unref(idx);
+      wait_pending = true;
+      const unsigned pad = in->num_components == 3 ? 2u : 0u;
+      for (unsigned c = 0; c < 4; c++)
+         r.swz[c] = static_cast<Ch>(c < in->num_components ? c : pad);
+      return r;
+   }
+   /* the integer index as a float for the clamp and the pack */
+   off = IntToFloat(Value(in->src[0].ssa), 1, true, key->gxp_mode);
    t0 = Binary(VecOp::Max, off, ConstVec(&lo, 1), 1);
    Unref(off);
    t1 = Binary(VecOp::Min, t0, ConstVec(&hi, 1), 1);
@@ -2723,11 +4621,33 @@ Tx::UboLoad(nir_intrinsic_instr *in)
       return MemLoad(SaUbo(SGX_SA_UBO_BASE, slot), off, in->num_components);
    }
    FlushWait();
-   r = Fresh(4);
+   r = Fresh(4, false, true);
+   if (key->gxp_mode && key->gxp_ubo_size[slot] == 0) {
+      /* Standalone GXP mode with trusted/unclamped UBO indexing: direct integer add
+       * onto the UBO base pointer (-4), zero float conversion or clamp overhead. */
+      std::vector<Operand> tmps;
+      const Reg off_reg = OffsetWord(in->src[1], tmps);
+      idx = Fresh(1);
+      e.Ima32(idx.reg, off_reg, IOp::Imm(1),
+              IOp::R(Reg::Sa(static_cast<uint8_t>(SaUbo(SGX_SA_UBO_BASE, slot)))), 0, false, false);
+      for (Operand &o : tmps)
+         Unref(o);
+      e.Lda32(r.reg, idx.reg, nullptr, 0, 4, 0);
+      Unref(idx);
+      wait_pending = true;
+      for (unsigned c = 0; c < 4; c++)
+         r.swz[c] = static_cast<Ch>(c < in->num_components ? c : 0);
+      return r;
+   }
    off = IntToFloat(Value(in->src[1].ssa), 1, false);
    /* even: a float operand, which a vector operation addresses as a pair
     * (an odd word failed "cannot address a pair", dEQP ubo.random) */
-   limit.reg = Reg::Sa(static_cast<uint8_t>(SaUbo(SGX_SA_UBO_LIMIT, slot, 2)));
+   if (key->gxp_mode && key->gxp_ubo_size[slot] > 0) {
+      const float lim_f = static_cast<float>(key->gxp_ubo_size[slot] > 4 ? key->gxp_ubo_size[slot] - 4 : 0);
+      limit = ConstVec(&lim_f, 1);
+   } else {
+      limit.reg = Reg::Sa(static_cast<uint8_t>(SaUbo(SGX_SA_UBO_LIMIT, slot, 2)));
+   }
    t0 = Binary(VecOp::Max, off, ConstVec(&lo, 1), 1);
    Unref(off);
    t1 = Binary(VecOp::Min, t0, limit, 1);
@@ -3361,6 +5281,18 @@ Tx::Intrinsic(nir_intrinsic_instr *in)
             return;
          }
       }
+      if (key->gxp_mode && key->stage == SGX_STAGE_FRAGMENT &&
+          nir_intrinsic_io_semantics(in).location != FRAG_RESULT_DEPTH &&
+          out_map[loc] == 0 && comp == 0 && mask == 0xf && !has_color) {
+         Operand raw = RawValue(in->src[0].ssa);
+         if (raw.f16) {
+            color = raw;
+            Ref(color);
+            color_f16 = true;
+            has_color = true;
+            return;
+         }
+      }
       Operand v = Value(in->src[0].ssa);
 
       FlushWait();
@@ -3399,6 +5331,7 @@ Tx::Intrinsic(nir_intrinsic_instr *in)
                   store_extra(rt);
          if (comp == 0 && mask == 0xf && !has_color) {
             color = v;
+            color_owned = false;
             Ref(color);
          } else {
             /* written in parts: gathered in a quad of its own */
@@ -3406,14 +5339,16 @@ Tx::Intrinsic(nir_intrinsic_instr *in)
                const float zero[4] = {0, 0, 0, 0};
 
                color = Fresh(4);
+               color_owned = true;
                StoreOperand(color.reg, 0xf, ConstVec(zero, 4));
-            } else if (color.quad < 0 || quad_refs[color.quad] != 1 || color.mod != Mod::None ||
+            } else if (!color_owned || color.quad < 0 || color.mod != Mod::None ||
                        color.swz != XYZW) {
                Operand whole = Fresh(4);
 
                StoreOperand(whole.reg, 0xf, color);
                Unref(color);
                color = whole;
+               color_owned = true;
             }
             StoreOperand(color.reg, static_cast<uint8_t>(mask << comp), v, comp);
          }
@@ -3479,15 +5414,62 @@ Tx::Intrinsic(nir_intrinsic_instr *in)
    }
 
    /* kills take effect at the end either way: terminate and demote are the
-    * same here */
+    * same here (except an early top-level sole kill in GXP mode, which ends
+    * phase 0 immediately like psp2cgc). */
    case nir_intrinsic_terminate:
    case nir_intrinsic_terminate_if:
    case nir_intrinsic_demote:
    case nir_intrinsic_demote_if: {
-      Operand k;
-
+      const bool is_if = in->intrinsic == nir_intrinsic_terminate_if ||
+                         in->intrinsic == nir_intrinsic_demote_if;
+      if (in == early_kill_instr && is_if) {
+         nir_def *c = in->src[0].ssa;
+         BeforeBranch(c);
+         Val &v = V(c);
+         if (v.pending && CanInvertCmp(v.cmp, key->gxp_mode)) {
+            Cmp inv = InvertCmp(v.cmp);
+            CmpPrepare(inv);
+            CmpTest(inv, 1, 0);
+         } else {
+            Operand kv = InRegisters(Value(c), 1);
+            e.Test(Cond::Eq, 1, {PairOf(kv.reg, kv.swz[0])},
+                   static_cast<uint8_t>(static_cast<unsigned>(kv.swz[0]) & 1), ConstZero, true);
+            Unref(kv);
+         }
+         const uint32_t ctl[2] = {0xe000, 0};
+         kill_sa = SaLiteral(ctl, 2);
+         e.KillUnlessP1();
+         e.NopAfterKill();
+         e.PhaseStart();
+         e.Phas(true);
+         sh->uses_kill = true;
+         early_killed = true;
+         has_kill = true;
+         return;
+      }
       FlushWait();
-      if (in->intrinsic == nir_intrinsic_terminate || in->intrinsic == nir_intrinsic_demote) {
+      if (use_p1_kills) {
+         const Pred p = p1_inited ? Pred::P1 : Pred::None;
+         if (is_if && V(in->src[0].ssa).pending &&
+             CanInvertCmp(V(in->src[0].ssa).cmp, key->gxp_mode) &&
+             (p == Pred::None || V(in->src[0].ssa).cmp.chain != 1)) {
+            Cmp inv = InvertCmp(V(in->src[0].ssa).cmp);
+            CmpPrepare(inv);
+            CmpTest(inv, 1, 0, p);
+         } else if (!is_if) {
+            e.Test(Cond::Ne, 1, ConstZero, 0, ConstZero, true, p);
+         } else {
+            Operand k = InRegisters(Value(in->src[0].ssa), 1);
+            e.Test(Cond::Eq, 1, {PairOf(k.reg, k.swz[0])},
+                   static_cast<uint8_t>(static_cast<unsigned>(k.swz[0]) & 1), ConstZero, true, p);
+            Unref(k);
+         }
+         p1_inited = true;
+         has_kill = true;
+         return;
+      }
+      Operand k;
+      if (!is_if) {
          const float one[4] = {1, 1, 1, 1};
 
          k = ConstVec(one, 1);
@@ -3495,12 +5477,7 @@ Tx::Intrinsic(nir_intrinsic_instr *in)
          k = Value(in->src[0].ssa);
          Ref(k);
       }
-      if (flow) {
-         /* p1 stays only where p1 held and this kill does not */
-         Materialize(I1, k);
-         e.Test(Cond::Eq, 1, {I1}, 0, ConstZero, true, Pred::P1);
-         Unref(k);
-      } else if (has_kill) {
+      if (has_kill) {
          Operand both = Binary(VecOp::Max, kill, k, 1);
 
          Unref(kill);
@@ -3513,6 +5490,78 @@ Tx::Intrinsic(nir_intrinsic_instr *in)
       return;
    }
 
+   case nir_intrinsic_load_constant: {
+      const unsigned n = in->def.num_components;
+      const unsigned base_bytes = nir_intrinsic_base(in);
+      if (!s->constant_data || in->def.bit_size != 32 || (base_bytes & 3u) != 0)
+         Refuse("unsupported load_constant form");
+      nir_const_value *cv = nir_src_as_const_value(in->src[0]);
+      if (cv) {
+         const unsigned off = base_bytes + cv[0].u32;
+         if (off + n * 4u > s->constant_data_size)
+            Refuse("load_constant out of bounds");
+         float fv[4] = {};
+         memcpy(fv, static_cast<const uint8_t *>(s->constant_data) + off, n * 4u);
+         Define(&in->def, ConstVec(fv, n));
+         return;
+      }
+      if (const_data_sa < 0)
+         Refuse("dynamic load_constant without SA table");
+      const unsigned base_sa = static_cast<unsigned>(const_data_sa) + (base_bytes / 4u);
+      if (base_sa > 127u)
+         Refuse("load_constant SA base > 127");
+      /* Unwrap byte-offset scaling (idx << k or idx * c) directly into index1's multiplier
+       * (unless off_def was hoisted into the secondary program, in which case its inputs are not
+       * defined in primary). */
+      nir_def *off_def = in->src[0].ssa;
+      nir_def *idx_def = nullptr;
+      uint8_t idx_comp = 0;
+      uint8_t mul = 1;
+      const bool off_in_sec = !in_secondary && !sec_state.empty() &&
+                              off_def->index < sec_state.size() &&
+                              sec_state[off_def->index] != SecState::None;
+      if (!off_in_sec && nir_def_instr(off_def)->type == nir_instr_type_alu) {
+         nir_alu_instr *oa = nir_instr_as_alu(nir_def_instr(off_def));
+         if (oa->op == nir_op_ishl && nir_src_is_const(oa->src[1].src)) {
+            const unsigned sh = nir_src_as_uint(oa->src[1].src) & 31u;
+            if (sh >= 2 && sh <= 8) {
+               idx_def = oa->src[0].src.ssa;
+               idx_comp = oa->src[0].swizzle[0];
+               mul = static_cast<uint8_t>(1u << (sh - 2u));
+            }
+         } else if (oa->op == nir_op_imul) {
+            for (unsigned k = 0; k < 2; k++) {
+               if (nir_src_is_const(oa->src[k].src)) {
+                  const uint32_t c = nir_src_as_uint(oa->src[k].src);
+                  if (c >= 4u && (c & 3u) == 0u && (c / 4u) <= 127u) {
+                     idx_def = oa->src[1 - k].src.ssa;
+                     idx_comp = oa->src[1 - k].swizzle[0];
+                     mul = static_cast<uint8_t>(c / 4u);
+                     break;
+                  }
+               }
+            }
+         }
+      }
+      FlushWait();
+      std::vector<Operand> tmps;
+      Reg idx_reg;
+      if (idx_def) {
+         idx_reg = IntWork(IntReg(Value(idx_def), idx_comp), tmps);
+      } else {
+         Operand woff = Fresh(1);
+         e.Bitwise(BwOp::Shr, woff.reg, IOp::R(IntReg(Value(off_def), 0)), IOp::Imm(2));
+         idx_reg = woff.reg;
+         tmps.push_back(woff);
+      }
+      r = Fresh(n);
+      e.LoadSaIndexed(r.reg, idx_reg, mul, static_cast<uint8_t>(base_sa), static_cast<uint8_t>(n));
+      for (Operand &t : tmps)
+         Unref(t);
+      Define(&in->def, r);
+      return;
+   }
+
    /* the registers phis became (Run, nir_convert_from_ssa): a quad each
     * for the whole program, since loops read them round after round */
    case nir_intrinsic_decl_reg:
@@ -3520,6 +5569,7 @@ Tx::Intrinsic(nir_intrinsic_instr *in)
           (nir_intrinsic_bit_size(in) != 32 && nir_intrinsic_bit_size(in) != 16))
          Refuse("register array or not 16/32 bits");
       r = Fresh(nir_intrinsic_num_components(in));
+      quad_is_phi[r.quad] = true;
       Ref(r);
       Define(&in->def, r);
       return;
@@ -3542,6 +5592,12 @@ Tx::Intrinsic(nir_intrinsic_instr *in)
       if (nir_intrinsic_base(in) || nir_intrinsic_legacy_fabs(in) ||
           nir_intrinsic_legacy_fneg(in))
          Refuse("register load form not supported");
+      if (CanAliasLoadReg(in)) {
+         r = V(in->src[0].ssa).op;
+         Ref(r);
+         Define(&in->def, r);
+         return;
+      }
       /* a copy: a store to the register before the last read of this
        * value must not change it */
       r = Fresh(n);
@@ -3763,13 +5819,27 @@ Tx::Tex(nir_tex_instr *tex)
    /* the raw texel for 32-bit integer channels (an F32 read returns 0);
     * USSE2 SMP fconv=2 is not F16, so non-PDS reads always use F32 (fconv=3) */
    const uint8_t fconv =
-      kind == SGX_TEX_RAW || kind == SGX_TEX_RAW_PLANES || kind == SGX_TEX_RAW_1010102 ? 0 : 3;
+      kind == SGX_TEX_RAW || kind == SGX_TEX_RAW_PLANES ||
+      kind == SGX_TEX_RAW_1010102 || kind == SGX_TEX_RAW_U8X4 ? 0 : 3;
    const bool planes = kind == SGX_TEX_PLANES || kind == SGX_TEX_RAW_PLANES;
 
    /* the PDS read it: the texel is waiting in pa */
    if (issued) {
       Operand texel;
 
+      if (key->gxp_mode) {
+         const int pi = GxpPdsIndex(tex);
+         const GxpPdsEntry &pe = gxp_pds[static_cast<size_t>(pi)];
+         texel.reg = Reg::Pa(pe.pa_base);
+         texel.swz = XYZW;
+         if (pe.format == 1)
+            texel.f16 = true;
+         if (kind == SGX_TEX_RAW_U8X4)
+            DefineTexel(tex, texel);
+         else
+            Define(&tex->def, texel);
+         return;
+      }
       texel.reg = Reg::Pa(static_cast<uint8_t>(texel_pa));
       texel.swz = XYZW;
       texel.f16 = sh->pds_tex_f16;
@@ -3839,7 +5909,11 @@ Tx::Tex(nir_tex_instr *tex)
       coord = copy;
       at = copy.reg;
    }
-   r = Fresh(fconv == 2 ? 2 : 4);
+   const bool raw_single_word =
+      !planes && fconv == 0 &&
+      (kind == SGX_TEX_RAW_U8X4 || kind == SGX_TEX_RAW_1010102 ||
+       (key->gxp_mode && kind == SGX_TEX_RAW));
+   r = Fresh(raw_single_word ? 2 : (fconv == 2 ? 2 : 4), false, !raw_single_word && fconv != 2);
    if (fconv == 2)
       r.f16 = true;
    if (planes) {
@@ -3854,21 +5928,21 @@ Tx::Tex(nir_tex_instr *tex)
       if (tex->op != nir_texop_tex && tex->op != nir_texop_txl && tex->op != nir_texop_txd &&
           !(tex->op == nir_texop_txb && divergent))
          Refuse("four 32-bit channels read only plainly, at a named level or with gradients");
-      Operand hi = Fresh(4), lod0;
+      Operand hi = Fresh(4, false, true), lod0;
 
       if (tex->op == nir_texop_txl) {
          lod0 = ExplicitLevel(tex);
       } else if (vertex) {
          const float zero = 0.0f;
 
-         lod0 = Fresh(1);
+         lod0 = Fresh(1, true);
          FlushWait();
          StoreOperand(lod0.reg, 0x1, ConstVec(&zero, 1));
       }
       if (tex->is_array) {
          /* a layer (a 16-byte cube's face, sgx_nir.c lower_cube_layers): its state, and
           * the same words with the second plane's address, both read at one level */
-         Operand st = ArrayState(tex, layered), st1 = Fresh(4), d = Fresh(1), grad;
+         Operand st = ArrayState(tex, layered), st1 = Fresh(4, false, true), d = Fresh(1), grad;
          const int pl = SaTexPlane(tex->texture_index, tex->backend_flags & SGX_TEX_FETCH), smp = SaSampler(tex->texture_index, tex->backend_flags & SGX_TEX_FETCH);
          const Reg a1{st1.reg.bank, static_cast<uint16_t>(st1.reg.n + 2)};
          std::vector<Operand> tmps;
@@ -3889,7 +5963,7 @@ Tx::Tex(nir_tex_instr *tex)
          } else {
             const Src pair{at, XYZW};
 
-            grad = Fresh(4);
+            grad = Fresh(4, false, true);
             FlushWait();
             if (tex->op == nir_texop_txd) {
                /* a cube face's (sgx_nir.c lower_cube_layers) */
@@ -3916,7 +5990,7 @@ Tx::Tex(nir_tex_instr *tex)
       } else if (!at_level && (divergent || tex->op == nir_texop_txd)) {
          /* both planes at the level of one set of gradients: given, or the 2x2 block's in a
           * sync section, as the one-plane read per instance */
-         Operand grad = Fresh(4);
+         Operand grad = Fresh(4, false, true);
          const Src pair{at, XYZW};
 
          FlushWait();
@@ -3962,7 +6036,7 @@ Tx::Tex(nir_tex_instr *tex)
       /* The state is each instance's, so the level comes from gradients,
        * as the PowerVR compiler reads arrays (ExpandConditionalTextureSamples) */
       Operand st = ArrayState(tex, layered);
-      Operand grad = Fresh(4);
+      Operand grad = Fresh(4, false, true);
       const Src pair{at, XYZW};
 
       FlushWait();
@@ -4001,7 +6075,7 @@ Tx::Tex(nir_tex_instr *tex)
       Unref(lod);
    } else if (tex->op == nir_texop_txd) {
       /* the gradients HoistGradients computed before the branch */
-      Operand grad = Fresh(4);
+      Operand grad = Fresh(4, false, true);
 
       FlushWait();
       StoreOperand(grad.reg, 0x3,
@@ -4018,7 +6092,7 @@ Tx::Tex(nir_tex_instr *tex)
        * a nop with SYNCEND, the 2x2 block's gradients together (SYNCSTART
        * on the first), the level from them. Here at the top level or in a
        * per-pixel loop (HoistGradients), whose exits carry SYNCEND (CfJump). */
-      Operand grad = Fresh(4);
+      Operand grad = Fresh(4, false, true);
       const Src pair{at, XYZW};
 
       FlushWait();
@@ -4040,6 +6114,8 @@ Tx::Tex(nir_tex_instr *tex)
       e.Sample2D(r.reg, at, static_cast<uint8_t>(SaSampler(tex->texture_index, tex->backend_flags & SGX_TEX_FETCH)), nullptr, 0,
                  false, fconv);
    }
+   if (raw_single_word)
+      e.SetLastSampleMask(0x3);
    wait_pending = true;
    Unref(coord);
    DefineTexel(tex, r);
@@ -4050,7 +6126,7 @@ Tx::Tex(nir_tex_instr *tex)
 Operand
 Tx::ExplicitLevel(nir_tex_instr *tex)
 {
-   Operand lod = Fresh(1);
+   Operand lod = Fresh(1, true);
    const float zero = 0.0f;
 
    FlushWait();
@@ -4066,7 +6142,7 @@ Tx::ExplicitLevel(nir_tex_instr *tex)
 Operand
 Tx::BiasLevel(nir_tex_instr *tex)
 {
-   Operand bias = Fresh(1);
+   Operand bias = Fresh(1, true);
 
    FlushWait();
    StoreOperand(bias.reg, 0x1,
@@ -4125,6 +6201,25 @@ Tx::DefineTexel(nir_tex_instr *tex, Operand r)
       }
       Unref(r);
       r = v;
+   } else if (key->tex.tex_kind[tex->texture_index] == SGX_TEX_RAW_U8X4) {
+      /* raw U8U8U8U8 word in lane x: unpack only the read byte lanes into uint32 lanes */
+      const Reg w = r.reg;
+      const nir_component_mask_t read_mask = nir_def_components_read(&tex->def);
+      Operand v = Fresh(4);
+
+      FlushWait();
+      for (unsigned c = 0; c < 4; c++) {
+         if (!(read_mask & (1u << c)))
+            continue;
+         const Reg d{v.reg.bank, static_cast<uint16_t>(v.reg.n + c)};
+
+         if (c)
+            e.Bitwise(BwOp::Shr, d, IOp::R(w), IOp::Imm(static_cast<uint8_t>(8 * c)));
+         if (c < 3)
+            e.Bitwise(BwOp::And, d, IOp::R(c ? d : w), IOp::R(IntLit(0xff)));
+      }
+      Unref(r);
+      r = v;
    }
    Define(&tex->def, r);
 }
@@ -4158,7 +6253,7 @@ Tx::ArrayState(nir_tex_instr *tex, const Operand &coord)
    idx = Fresh(1);
    PackLow16(idx.reg, t1.reg);
    Unref(t1);
-   st = Fresh(4);
+   st = Fresh(4, false, true);
    for (unsigned w : {0u, 1u, 3u})
       e.Bitwise(BwOp::Or, Reg{st.reg.bank, static_cast<uint16_t>(st.reg.n + w)},
                 IOp::R(Reg::Sa(static_cast<uint8_t>(smp + w))), IOp::Imm(0));
@@ -4181,7 +6276,7 @@ Tx::PointState(nir_tex_instr *tex, Operand st)
       const int smp = SaSampler(tex->texture_index, tex->backend_flags & SGX_TEX_FETCH);
 
       FlushWait();
-      st = Fresh(4);
+      st = Fresh(4, false, true);
       for (unsigned w = 0; w < 4; w++)
          e.Bitwise(BwOp::Or, Reg{st.reg.bank, static_cast<uint16_t>(st.reg.n + w)},
                    IOp::R(Reg::Sa(static_cast<uint8_t>(smp + w))), IOp::Imm(0));
@@ -4227,10 +6322,22 @@ Tx::LayerDivergent(nir_tex_instr *tex)
    return nir_src_is_divergent(&tex->src[ci].src);
 }
 
+int
+Tx::GxpPdsIndex(const nir_tex_instr *tex) const
+{
+   for (size_t i = 0; i < gxp_pds.size(); i++) {
+      if (std::find(gxp_pds[i].texes.begin(), gxp_pds[i].texes.end(), tex) != gxp_pds[i].texes.end())
+         return static_cast<int>(i);
+   }
+   return -1;
+}
+
 /* The PDS issued the read (FindPdsTex): its texel waits in pa */
 bool
 Tx::Issued(const nir_tex_instr *tex) const
 {
+   if (key->gxp_mode)
+      return GxpPdsIndex(tex) >= 0;
    return tex == pds_tex || std::find(pds_same.begin(), pds_same.end(), tex) != pds_same.end();
 }
 
@@ -4359,8 +6466,20 @@ Tx::HoistGradients()
       if (!pick)
          return;
       tried.push_back(pick);
-      if (!Hoist(pick, before) && in_if)
-         unhoisted.push_back(pick);
+      if (!Hoist(pick, before) && in_if) {
+         if (key->gxp_mode && pick->type == nir_instr_type_tex) {
+            /* Implicit derivatives inside divergent control flow are undefined by spec
+             * and SYNCEND under a divergent if hangs SGX543; sample at LOD 0 instead. */
+            nir_tex_instr *tex = nir_instr_as_tex(pick);
+            nir_builder b = nir_builder_at(nir_before_instr(pick));
+            nir_steal_tex_src(tex, nir_tex_src_bias);
+            nir_tex_instr_add_src(tex, nir_tex_src_lod, nir_imm_float(&b, 0.0f));
+            tex->op = nir_texop_txl;
+            nir_progress(true, impl, nir_metadata_control_flow);
+         } else {
+            unhoisted.push_back(pick);
+         }
+      }
    }
 }
 
@@ -4505,7 +6624,67 @@ Tx::SetupIo()
    for (unsigned i = 0; i < 256; i++)
       uniform_sa[i] = -1;
 
-   if (key->stage == SGX_STAGE_FRAGMENT) {
+   if (key->stage == SGX_STAGE_FRAGMENT && key->gxp_mode) {
+      /* In GXP mode, emit only inputs still read after PDS promotion, then PDS
+       * non-dependent texture queries (4-word F32x4 before 1-word raw U32 so all
+       * F32x4 texels land on even PA registers). */
+      uint64_t used_locs = 0;
+      nir_foreach_block(block, nir_shader_get_entrypoint(s)) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_instr *in = nir_instr_as_intrinsic(instr);
+            if (in->intrinsic == nir_intrinsic_load_input) {
+               const unsigned l = static_cast<unsigned>(nir_intrinsic_base(in)) + ConstOffset(&in->src[0]);
+               if (l < 64)
+                  used_locs |= 1ull << l;
+            }
+         }
+      }
+      nir_foreach_shader_in_variable(var, s) {
+         const unsigned loc = var->data.driver_location;
+         const unsigned slot = var->data.location;
+         if (loc >= 64)
+            Refuse("input location out of range");
+         if (slot == VARYING_SLOT_PNTC || slot == VARYING_SLOT_FACE)
+            continue;
+         if (!(used_locs & (1ull << loc)))
+            continue;
+         if (sh->num_varyings >= SGX_MAX_VARYINGS)
+            Refuse("too many varyings");
+         const uint8_t words = VaryingWords(var);
+         sh->varyings[sh->num_varyings].slot = static_cast<uint8_t>(slot);
+         sh->varyings[sh->num_varyings].components = words;
+         sh->num_varying_words += words;
+         sh->num_varyings++;
+         loc_map[loc] = static_cast<int>(sh->num_pa_issued);
+         sh->num_pa_issued += words;
+      }
+      std::stable_sort(gxp_pds.begin(), gxp_pds.end(),
+                       [](const GxpPdsEntry &a, const GxpPdsEntry &b) {
+                          return a.pa_words > b.pa_words;
+                       });
+      sh->gxp_num_pds_tex = 0;
+      for (GxpPdsEntry &pe : gxp_pds) {
+         pe.pa_base = static_cast<uint8_t>(sh->num_pa_issued);
+         sh->num_pa_issued += pe.pa_words;
+         sh->gxp_pds_tex[sh->gxp_num_pds_tex++] = {
+            pe.unit, pe.coord_slot, pe.pa_base, pe.pa_words, pe.format,
+         };
+      }
+      nir_foreach_shader_out_variable(var, s) {
+         const unsigned loc = var->data.driver_location;
+         const int rt = var->data.location == FRAG_RESULT_COLOR ? 0 :
+                        static_cast<int>(var->data.location) - FRAG_RESULT_DATA0;
+         if (loc >= 64 || rt < 0 || rt >= SGX_MAX_RTS)
+            continue;
+         if (var->data.location == FRAG_RESULT_COLOR)
+            color_all = static_cast<int>(loc);
+         for (unsigned i = 0; i < glsl_count_attribute_slots(var->type, false); i++)
+            if (loc + i < 64 && rt + i < SGX_MAX_RTS)
+               out_map[loc + i] = rt + static_cast<int>(i);
+      }
+   } else if (key->stage == SGX_STAGE_FRAGMENT) {
       /* the input the PDS reads goes first: its iterator if the program
        * reads it too, then the texel */
       for (unsigned pass = pds_tex ? 0 : 1; pass < 2; pass++) {
@@ -4617,7 +6796,9 @@ Tx::PdsTexInput(nir_tex_instr *tex)
        (tex->sampler_dim != GLSL_SAMPLER_DIM_2D &&
         tex->sampler_dim != GLSL_SAMPLER_DIM_EXTERNAL) ||
        tex->is_array || tex->is_shadow || tex->texture_index >= SGX_MAX_SAMPLERS ||
-       key->tex.tex_kind[tex->texture_index] > SGX_TEX_WIDE)
+       (key->tex.tex_kind[tex->texture_index] > SGX_TEX_WIDE &&
+        !(key->gxp_mode && (key->tex.tex_kind[tex->texture_index] == SGX_TEX_RAW_U8X4 ||
+                            key->tex.tex_kind[tex->texture_index] == SGX_TEX_RAW))))
       return -1;
    nir_instr *p = nir_def_instr(tex->src[ci].src.ssa);
    /* a move or vec2 of the input's x and y is the same */
@@ -4643,10 +6824,17 @@ Tx::PdsTexInput(nir_tex_instr *tex)
       return -1;
    const unsigned loc = static_cast<unsigned>(nir_intrinsic_base(in)) + ConstOffset(&in->src[0]);
    nir_foreach_shader_in_variable(var, s) {
-      if (var->data.driver_location == loc)
+      if (var->data.driver_location == loc) {
+         if (key->gxp_mode) {
+            return (var->data.location >= VARYING_SLOT_VAR0 &&
+                    var->data.location < VARYING_SLOT_VAR0 + 10)
+                      ? static_cast<int>(loc)
+                      : -1;
+         }
          return var->data.location == VARYING_SLOT_POS ||
                 var->data.location == VARYING_SLOT_PNTC ||
                 var->data.location == VARYING_SLOT_FACE ? -1 : static_cast<int>(loc);
+      }
    }
    return -1;
 }
@@ -4665,6 +6853,164 @@ Tx::FindPdsTex()
    sh->pds_tex_unit = -1;
    if (key->stage != SGX_STAGE_FRAGMENT)
       return;
+   if (key->gxp_mode) {
+      /* Promote unconditional 2D texture reads of interpolated TexCoord0..9
+       * (including inside single-trip nir_lower_returns wrapper loops)
+       * into hardware GXP non-dependent PDS queries (up to SGX_MAX_PDS_TEX). */
+      std::function<bool(struct exec_list *)> has_continue = [&](struct exec_list *list) -> bool {
+         foreach_list_typed(nir_cf_node, n, node, list) {
+            if (n->type == nir_cf_node_block) {
+               nir_foreach_instr(inst, nir_cf_node_as_block(n)) {
+                  if (inst->type == nir_instr_type_jump &&
+                      nir_instr_as_jump(inst)->type == nir_jump_continue)
+                     return true;
+               }
+            } else if (n->type == nir_cf_node_if) {
+               nir_if *nif = nir_cf_node_as_if(n);
+               if (has_continue(&nif->then_list) || has_continue(&nif->else_list))
+                  return true;
+            }
+         }
+         return false;
+      };
+      std::function<void(struct exec_list *)> collect_list = [&](struct exec_list *list) {
+         foreach_list_typed(nir_cf_node, node, node, list) {
+            if (node->type == nir_cf_node_loop) {
+               nir_loop *loop = nir_cf_node_as_loop(node);
+               if (!has_continue(&loop->body))
+                  collect_list(&loop->body);
+               continue;
+            }
+            if (node->type != nir_cf_node_block)
+               continue;
+            nir_block *block = nir_cf_node_as_block(node);
+            nir_foreach_instr(instr, block) {
+               if (instr->type != nir_instr_type_tex)
+                  continue;
+               nir_tex_instr *tex = nir_instr_as_tex(instr);
+               const int loc = PdsTexInput(tex);
+               if (loc < 0)
+                  continue;
+               uint8_t coord_slot = 0;
+               nir_foreach_shader_in_variable(var, s) {
+                  if (var->data.driver_location == static_cast<unsigned>(loc)) {
+                     coord_slot = static_cast<uint8_t>(var->data.location);
+                     break;
+                  }
+               }
+               if (coord_slot < VARYING_SLOT_VAR0 || coord_slot >= VARYING_SLOT_VAR0 + 10)
+                  continue;
+               int existing = -1;
+               for (size_t i = 0; i < gxp_pds.size(); i++) {
+                  if (gxp_pds[i].unit == tex->texture_index && gxp_pds[i].coord_slot == coord_slot) {
+                     existing = static_cast<int>(i);
+                     break;
+                  }
+               }
+               if (existing >= 0) {
+                  gxp_pds[static_cast<size_t>(existing)].texes.push_back(tex);
+               } else if (gxp_pds.size() < SGX_MAX_PDS_TEX) {
+                  const uint8_t tk = key->tex.tex_kind[tex->texture_index];
+                  const bool is_raw = tk == SGX_TEX_RAW_U8X4 || tk == SGX_TEX_RAW;
+                  GxpPdsEntry pe{};
+                  pe.unit = static_cast<uint8_t>(tex->texture_index);
+                  pe.coord_slot = coord_slot;
+                  pe.pa_words = is_raw ? 1u : 4u;
+                  pe.format = is_raw ? 2u : 0u;
+                  pe.texes.push_back(tex);
+                  gxp_pds.push_back(std::move(pe));
+               }
+            }
+         }
+      };
+      collect_list(&impl->body);
+      if (gxp_pds.empty())
+         return;
+      for (GxpPdsEntry &pe : gxp_pds) {
+         for (nir_tex_instr *t : pe.texes)
+            nir_tex_instr_remove_src(t, nir_tex_instr_src_index(t, nir_tex_src_coord));
+      }
+      nir_opt_dce(s);
+      /* Promote a sole narrow PDS texel at pa0 to hardware F16 (2 PA words, format=1)
+       * when it flows directly (or via a single lane-replacing vec4) into TypeF16 output. */
+      if (key->gxp_frag_f16 && gxp_pds.size() == 1 && gxp_pds[0].texes.size() == 1 &&
+          gxp_pds[0].format == 0 && key->tex.tex_kind[gxp_pds[0].unit] == SGX_TEX_NARROW) {
+         bool any_input_left = false;
+         nir_foreach_block(block, impl) {
+            nir_foreach_instr(instr, block) {
+               if (instr->type == nir_instr_type_intrinsic &&
+                   nir_instr_as_intrinsic(instr)->intrinsic == nir_intrinsic_load_input)
+                  any_input_left = true;
+            }
+         }
+         if (!any_input_left) {
+            nir_tex_instr *tex = gxp_pds[0].texes[0];
+            auto is_color_out_store = [&](nir_instr *ui) -> bool {
+               if (!ui || ui->type != nir_instr_type_intrinsic)
+                  return false;
+               nir_intrinsic_instr *st = nir_instr_as_intrinsic(ui);
+               if (st->intrinsic != nir_intrinsic_store_output ||
+                   nir_intrinsic_component(st) != 0 || st->num_components != 4 ||
+                   (nir_intrinsic_write_mask(st) & 0xf) != 0xf)
+                  return false;
+               const unsigned out =
+                  static_cast<unsigned>(nir_intrinsic_base(st)) + ConstOffset(&st->src[1]);
+               nir_foreach_shader_out_variable(var, s) {
+                  if (var->data.driver_location == out &&
+                      (var->data.location == FRAG_RESULT_DATA0 ||
+                       var->data.location == FRAG_RESULT_COLOR))
+                     return true;
+               }
+               return false;
+            };
+            nir_instr *sole_user = nullptr;
+            bool single_instr_user = true;
+            nir_foreach_use_including_if(src, &tex->def) {
+               if (nir_src_is_if(src)) {
+                  single_instr_user = false;
+                  break;
+               }
+               nir_instr *ui = nir_src_use_instr(src);
+               if (!sole_user)
+                  sole_user = ui;
+               else if (sole_user != ui) {
+                  single_instr_user = false;
+                  break;
+               }
+            }
+            bool use_f16_pds = false;
+            if (single_instr_user && sole_user) {
+               if (is_color_out_store(sole_user)) {
+                  use_f16_pds = true;
+               } else if (sole_user->type == nir_instr_type_alu &&
+                          nir_instr_as_alu(sole_user)->op == nir_op_vec4 &&
+                          nir_instr_as_alu(sole_user)->def.bit_size == 32 &&
+                          list_is_singular(&nir_instr_as_alu(sole_user)->def.uses)) {
+                  nir_alu_instr *va = nir_instr_as_alu(sole_user);
+                  nir_src *vu = list_first_entry(&va->def.uses, nir_src, use_link);
+                  if (!nir_src_is_if(vu) && is_color_out_store(nir_src_use_instr(vu))) {
+                     bool ok = true;
+                     unsigned kept = 0;
+                     for (unsigned c = 0; c < 4; c++) {
+                        if (va->src[c].src.ssa == &tex->def) {
+                           if (va->src[c].swizzle[0] != c)
+                              ok = false;
+                           else
+                              kept++;
+                        }
+                     }
+                     use_f16_pds = ok && kept >= 2;
+                  }
+               }
+            }
+            if (use_f16_pds) {
+               gxp_pds[0].pa_words = 2;
+               gxp_pds[0].format = 1;
+            }
+         }
+      }
+      return;
+   }
    nir_foreach_block(block, impl) {
       nir_foreach_instr(instr, block) {
          if (instr->type != nir_instr_type_tex)
@@ -4711,6 +7057,79 @@ Tx::FindPdsTex()
       sh->pds_tex_f16 = true;
 }
 
+bool
+Tx::MatchPredAlu(const nir_alu_instr *sel, nir_alu_instr *&op_alu, unsigned &y_sel_idx,
+                 unsigned &op_k_idx, bool &y_neg, bool &k_neg) const
+{
+   if (sel->op != nir_op_bcsel || sel->def.num_components != 1 || sel->def.bit_size != 32)
+      return false;
+   auto same_src = [](const nir_alu_src &a, const nir_alu_src &b) {
+      return a.src.ssa == b.src.ssa && a.swizzle[0] == b.swizzle[0];
+   };
+   for (unsigned op_side = 1; op_side <= 2; op_side++) {
+      const unsigned y_side = 3u - op_side;
+      nir_def *od = sel->src[op_side].src.ssa;
+      if (od->num_components != 1 || od->bit_size != 32 || !list_is_singular(&od->uses))
+         continue;
+      nir_instr *oi = nir_def_instr(od);
+      if (oi->type != nir_instr_type_alu || oi->block != sel->instr.block)
+         continue;
+      nir_alu_instr *oa = nir_instr_as_alu(oi);
+      if (oa->op != nir_op_fadd && oa->op != nir_op_fsub && oa->op != nir_op_fmul &&
+          oa->op != nir_op_iadd && oa->op != nir_op_isub)
+         continue;
+      const nir_alu_src &ysrc = sel->src[y_side];
+      if (oa->op == nir_op_fadd || oa->op == nir_op_fmul || oa->op == nir_op_iadd) {
+         for (unsigned s = 0; s < 2; s++) {
+            if (same_src(oa->src[s], ysrc)) {
+               op_alu = oa;
+               y_sel_idx = y_side;
+               op_k_idx = 1u - s;
+               y_neg = false;
+               k_neg = false;
+               return true;
+            }
+            /* fadd(fneg(y), k) -> k - y (e.g. 1.0 - pos.x in obj_vert) */
+            if (oa->op == nir_op_fadd) {
+               nir_instr *ni = nir_def_instr(oa->src[s].src.ssa);
+               if (ni->type == nir_instr_type_alu && nir_instr_as_alu(ni)->op == nir_op_fneg) {
+                  const nir_alu_instr *nalu = nir_instr_as_alu(ni);
+                  const uint8_t lane = oa->src[s].swizzle[0];
+                  if (lane < nalu->def.num_components &&
+                      nalu->src[0].src.ssa == ysrc.src.ssa &&
+                      nalu->src[0].swizzle[lane] == ysrc.swizzle[0]) {
+                     op_alu = oa;
+                     y_sel_idx = y_side;
+                     op_k_idx = 1u - s;
+                     y_neg = true;
+                     k_neg = false;
+                     return true;
+                  }
+               }
+            }
+         }
+      } else if (oa->op == nir_op_fsub || oa->op == nir_op_isub) {
+         if (same_src(oa->src[0], ysrc)) {
+            op_alu = oa;
+            y_sel_idx = y_side;
+            op_k_idx = 1;
+            y_neg = false;
+            k_neg = true;
+            return true;
+         }
+         if (oa->op == nir_op_fsub && same_src(oa->src[1], ysrc)) {
+            op_alu = oa;
+            y_sel_idx = y_side;
+            op_k_idx = 0;
+            y_neg = true;
+            k_neg = false;
+            return true;
+         }
+      }
+   }
+   return false;
+}
+
 /* The reads of every value */
 void
 Tx::CountUses()
@@ -4725,6 +7144,76 @@ Tx::CountUses()
          nir_foreach_use_including_if(src, d)
             uses++;
          vals[d->index].uses = uses;
+      }
+   }
+   /* Extra ref for normalized texture source bypassed directly by MatchPackU8Scale,
+    * and skip emitting single-purpose bypassed ffma/fmul instructions (and their 255/0.5 lits). */
+   pack_u8_skip.clear();
+   nir_foreach_block(block, nir_shader_get_entrypoint(s)) {
+      nir_foreach_instr(instr, block) {
+         if (instr->type != nir_instr_type_alu)
+            continue;
+         nir_alu_instr *alu = nir_instr_as_alu(instr);
+         nir_def *tex_d = nullptr;
+         uint8_t tex_c = 0;
+         if (!MatchPackU8Scale(alu, tex_d, tex_c))
+            continue;
+         vals[tex_d->index].uses++;
+         nir_def *mid = alu->src[0].src.ssa;
+         bool all_pack = true;
+         nir_foreach_use_including_if(usrc, mid) {
+            if (nir_src_is_if(usrc) || nir_src_use_instr(usrc)->type != nir_instr_type_alu) {
+               all_pack = false;
+               break;
+            }
+            nir_def *dummy_d = nullptr;
+            uint8_t dummy_c = 0;
+            if (!MatchPackU8Scale(nir_instr_as_alu(nir_src_use_instr(usrc)), dummy_d, dummy_c)) {
+               all_pack = false;
+               break;
+            }
+         }
+         if (all_pack)
+            pack_u8_skip.insert(nir_def_instr(mid));
+      }
+   }
+   /* Also skip single-use scalar ALU ops folded into predicated bcsel. */
+   pred_alu_skip.clear();
+   {
+      nir_foreach_block(block, nir_shader_get_entrypoint(s)) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_alu)
+               continue;
+            nir_alu_instr *sel = nir_instr_as_alu(instr);
+            nir_alu_instr *op_alu = nullptr;
+            unsigned y_sel_idx = 0, op_k_idx = 0;
+            bool y_neg = false, k_neg = false;
+            if (!MatchPredAlu(sel, op_alu, y_sel_idx, op_k_idx, y_neg, k_neg))
+               continue;
+            if (!sec_state.empty() &&
+                ((sel->def.index < sec_state.size() && sec_state[sel->def.index] != SecState::None) ||
+                 (op_alu->def.index < sec_state.size() && sec_state[op_alu->def.index] != SecState::None)))
+               continue;
+            /* Only skip when the condition is a simple 32-bit single-op comparison in the same
+             * block so V(cond).pending is guaranteed a single-leaf Cmp (never p.chain == 2). */
+            nir_instr *ci = nir_def_instr(sel->src[0].src.ssa);
+            if (ci->type != nir_instr_type_alu || ci->block != block)
+               continue;
+            const nir_alu_instr *calu = nir_instr_as_alu(ci);
+            nir_op cop = calu->op;
+            const bool simple_cmp = cop == nir_op_ieq || cop == nir_op_ine || cop == nir_op_ilt ||
+                                    cop == nir_op_ige || cop == nir_op_feq || cop == nir_op_fneu ||
+                                    cop == nir_op_flt || cop == nir_op_fge;
+            if (!simple_cmp || calu->src[0].src.ssa->bit_size != 32 ||
+                calu->src[1].src.ssa->bit_size != 32)
+               continue;
+            /* Under strict IEEE-754 (non-GXP), bcsel with y_sel_idx == 1 must invert the
+             * comparison; float order compares (flt/fge) cannot be inverted without changing NaN. */
+            if (!key->gxp_mode && y_sel_idx == 1 && (cop == nir_op_flt || cop == nir_op_fge))
+               continue;
+            pred_alu_skip.insert(&op_alu->instr);
+            vals[op_alu->src[op_k_idx].src.ssa->index].uses++;
+         }
       }
    }
 }
@@ -4760,13 +7249,15 @@ Tx::Scan()
             words = LiteralWords(v, lc->def.num_components, bits);
             bool offsets;
 
-            reads = words ? ValueReads(&lc->def, &alu_only, &offsets) : 0;
+            reads = words ? ValueReads(&lc->def, &alu_only, &offsets, &pack_u8_skip)
+                          : 0;
             if (!reads)
                continue;
             l = FindLit(bits, words);
             if (!l) {
                lits.push_back(Lit{{bits[0], bits[1], bits[2], bits[3]}, words, 0, false, -1,
-                                  words == 2 && !bits[1] && bits[0] < (1u << 14), false});
+                                  (words == 1 || words == 2) && !bits[1] && bits[0] < (1u << 14),
+                                  false});
                l = &lits.back();
             }
             l->reads += reads;
@@ -4776,6 +7267,8 @@ Tx::Scan()
          }
          if (instr->type == nir_instr_type_tex) {
             const nir_tex_instr *tex = nir_instr_as_tex(instr);
+            if (Issued(tex))
+               continue;
             const uint32_t bit = 1u << tex->texture_index;
             const uint8_t kind = tex->texture_index < SGX_MAX_SAMPLERS ?
                                  key->tex.tex_kind[tex->texture_index] : 0;
@@ -4864,11 +7357,71 @@ Tx::Scan()
          case nir_intrinsic_demote:
          case nir_intrinsic_demote_if:
             uses_kill = true;
+            kill_count++;
             break;
          default:
             break;
          }
       }
+   }
+   if (key->stage == SGX_STAGE_FRAGMENT && uses_kill) {
+      nir_block *entry = nir_start_block(impl);
+      nir_foreach_instr(instr, entry) {
+         if (instr->type == nir_instr_type_intrinsic) {
+            const nir_intrinsic_op iop = nir_instr_as_intrinsic(instr)->intrinsic;
+            if (iop == nir_intrinsic_terminate || iop == nir_intrinsic_terminate_if ||
+                iop == nir_intrinsic_demote || iop == nir_intrinsic_demote_if) {
+               entry_kill = true;
+               break;
+            }
+         }
+      }
+   }
+   if (key->stage == SGX_STAGE_FRAGMENT && kill_count == 1 &&
+       !writes_depth && !SampleRate() && !SampleBlend() && !s->info.writes_memory) {
+      /* If the sole kill is a terminate_if (or GXP demote_if) in the entry block
+       * before any branch, and (outside GXP) no derivatives/implicit-LOD textures
+       * appear after it, emit the hardware kill immediately there instead of carrying p1. */
+      nir_block *entry = nir_start_block(impl);
+      nir_intrinsic_instr *cand_kill = nullptr;
+      bool deriv_after = false;
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block) {
+            if (!cand_kill) {
+               if (block == entry && instr->type == nir_instr_type_intrinsic) {
+                  nir_intrinsic_instr *in = nir_instr_as_intrinsic(instr);
+                  if (in->intrinsic == nir_intrinsic_terminate_if ||
+                      (key->gxp_mode && in->intrinsic == nir_intrinsic_demote_if))
+                     cand_kill = in;
+               }
+               continue;
+            }
+            if (key->gxp_mode)
+               break;
+            if (instr->type == nir_instr_type_tex) {
+               nir_tex_instr *t = nir_instr_as_tex(instr);
+               if (t->op == nir_texop_tex || t->op == nir_texop_txb || t->op == nir_texop_lod)
+                  deriv_after = true;
+            } else if (instr->type == nir_instr_type_intrinsic) {
+               switch (nir_instr_as_intrinsic(instr)->intrinsic) {
+               case nir_intrinsic_ddx:
+               case nir_intrinsic_ddx_fine:
+               case nir_intrinsic_ddx_coarse:
+               case nir_intrinsic_ddy:
+               case nir_intrinsic_ddy_fine:
+               case nir_intrinsic_ddy_coarse:
+               case nir_intrinsic_load_helper_invocation:
+               case nir_intrinsic_is_helper_invocation:
+                  deriv_after = true;
+                  break;
+               default:
+                  break;
+               }
+            }
+         }
+      }
+      if (cand_kill && !deriv_after)
+         early_kill_instr = cand_kill;
    }
 }
 
@@ -4902,6 +7455,9 @@ Tx::PlaceUniforms()
    if (key->stage == SGX_STAGE_FRAGMENT)
       for (unsigned i = 0; i < SGX_MAX_RTS; i++)
          extra += key->fs.rt[i] != SGX_RT_PBE ? 4 : 0;   /* SGX_SA_RT */
+   if (!key->gxp_mode && s->constant_data && s->constant_data_size > 0 &&
+       s->constant_data_size <= 256)
+      extra += ((s->constant_data_size + 3u) / 4u + 1u) & ~1u;
    /* where the samplers' words and the textures' others pass the attributes (sixteen units of
     * arrays and 3D textures), the size, 3D, array and border words go to the draw's block in
     * memory, a load before each read (TexWords); the second planes' stay, sampler words */
@@ -4946,6 +7502,48 @@ Tx::PlaceUniforms()
    }
    plan[1] = used;
    plan[4] = rows;
+   if (key->gxp_mode) {
+      /* GXP Container 14 (DefaultUniforms) must be contiguous starting at SA 0,
+       * followed by Container 19 (Data: buffer pointers, literals, samplers). */
+      unsigned max_res_end = 0;
+      for (unsigned slot = 0; slot < 256; slot++) {
+         if (uniform_reads[slot] && !uniform_mem[slot]) {
+            const unsigned end = slot * 4 + ((uniform_comps[slot] + 1u) & ~1u);
+            if (end <= budget)
+               max_res_end = std::max(max_res_end, end);
+            else
+               uniform_mem[slot] = true;
+         }
+      }
+      /* Round Container 14 up to even so Container 19 starts on a 64-bit SA pair boundary. */
+      max_res_end = (max_res_end + 1u) & ~1u;
+      if (max_res_end > 0) {
+         int base = SaAlloc(max_res_end, 2);
+         (void)base;
+         for (unsigned i = 0; i < max_res_end; i++) {
+            sh->sa[i].kind = SGX_SA_UNIFORM;
+            sh->sa[i].value = i;
+         }
+         for (unsigned slot = 0; slot < 256; slot++) {
+            if (uniform_reads[slot] && !uniform_mem[slot])
+               uniform_sa[slot] = static_cast<int>(slot * 4);
+         }
+      }
+      sh->gxp_uniform_floats = max_res_end;
+      sh->gxp_data_base = max_res_end;
+   }
+   if (s->constant_data && s->constant_data_size > 0 && s->constant_data_size <= 256) {
+      const unsigned cwords = (s->constant_data_size + 3u) / 4u;
+      const_data_sa = SaAlloc(cwords, 2);
+      const auto *src = static_cast<const uint8_t *>(s->constant_data);
+      for (unsigned i = 0; i < cwords; i++) {
+         uint32_t w = 0;
+         const unsigned avail = std::min(4u, s->constant_data_size - i * 4u);
+         memcpy(&w, src + i * 4u, avail);
+         sh->sa[const_data_sa + i].kind = SGX_SA_LITERAL;
+         sh->sa[const_data_sa + i].value = w;
+      }
+   }
    /* the copy's base word first, at sa0, where psp2cgc keeps its buffer
     * bases */
    bool mem = uniform_dynamic;
@@ -6174,7 +8772,7 @@ Tx::FragmentEnd()
          e.Bitwise(BwOp::Or, kept.reg, IOp::R(Reg::O(0)), IOp::Imm(0));
          sh->reads_target = true;
       }
-      if (!flow) {
+      if (!use_p1_kills) {
          Operand kv = InRegisters(kill, 1);
 
          e.Test(Cond::Eq, 1, {PairOf(kv.reg, kv.swz[0])},
@@ -6182,11 +8780,11 @@ Tx::FragmentEnd()
          Unref(kv);
          Unref(kill);
       }
-   } else if (has_kill || has_depth) {
+   } else if ((has_kill && !early_killed) || has_depth) {
       const uint32_t ctl[2] = {0xe000, 0};
 
-      /* p1: the fragment stays (with control flow, p1 already) */
-      if (has_kill && !flow) {
+      /* p1: the fragment stays (when use_p1_kills, p1 is already live) */
+      if (has_kill && !use_p1_kills) {
          Operand kv = InRegisters(kill, 1);
 
          e.Test(Cond::Eq, 1, {PairOf(kv.reg, kv.swz[0])},
@@ -6198,7 +8796,7 @@ Tx::FragmentEnd()
       if (has_depth) {
          /* the depth in a kill's place, a discard its predicate (Sony's compiler:
           * `p1 depthf r0`); the ISP takes it as depth feedback (psp2sgx_render.c) */
-         Operand dv = Fresh(1);
+         Operand dv = Fresh(1, true);
 
          StoreOperand(dv.reg, 0x1, depth);
          Unref(depth);
@@ -6215,9 +8813,72 @@ Tx::FragmentEnd()
          e.Phas(false, 1);
       else
          e.Phas(true);
-      e.Nop();
       sh->uses_kill = has_kill;
       sh->writes_depth = has_depth;
+   }
+
+   if (key->gxp_mode) {
+      /* GXP fragment programs leave the final colour in pa0 (half4 in pa0..pa1 for TypeF16,
+       * or packed U8888 in pa0) with no END flag; sceGxmShaderPatcher appends the output/blend
+       * move into o0 with END. */
+      if (key->gxp_frag_f16) {
+         if (color_f16) {
+            if (color.mod != Mod::None || color.swz != XYZW ||
+                color.reg.bank != Bank::PrimAttr || color.reg.n != 0)
+               e.Vec16(VecOp::Add, {Reg::Pa(0), 0x3}, Direct16(color), {Reg::C(0), XXXX});
+         } else if (color.mod == Mod::None && color.swz == XYZW &&
+                    (color.reg.bank == Bank::Virtual || color.reg.bank == Bank::PrimAttr ||
+                     color.reg.bank == Bank::SecAttr)) {
+            e.PackF16({Reg::Pa(0), 0xf}, Pair(color.reg, 0), Pair(color.reg, 1));
+         } else {
+            Materialize(I2, color);
+            e.PackF16({Reg::Pa(0), 0xf}, I2, I2);
+         }
+      } else {
+         bool plain = color.mod == Mod::None &&
+                      (color.reg.bank == Bank::Virtual || color.reg.bank == Bank::PrimAttr ||
+                       color.reg.bank == Bank::SecAttr);
+         uint8_t sel = 0;
+         for (unsigned c = 0; c < 4; c++) {
+            plain &= !IsConst(color.swz[c]);
+            sel |= static_cast<uint8_t>((static_cast<unsigned>(color.swz[c]) & 3) << (2 * c));
+         }
+         if (color_f16) {
+            e.PackU8F16(Reg::Pa(0), color.reg);
+         } else if (plain) {
+            e.PackU8(Reg::Pa(0), Pair(color.reg, 0), Pair(color.reg, 1), sel);
+         } else {
+            Materialize(I2, color);
+            e.PackU8(Reg::Pa(0), I2, I2);
+         }
+      }
+      Unref(color);
+
+      const unsigned pa = sh->num_pa_issued;
+      e.skip_invalid_auto = true;
+      e.skip_invalid = true;
+      e.split_pairs = true;
+      const unsigned pa_in = (pa + 3u) & ~3u;
+      const uint8_t temp_end = static_cast<uint8_t>(MIN2(64u, 124u - MIN2(pa_in, 124u)));
+      e.AddClass({Bank::PrimAttr, 0, static_cast<uint8_t>(pa), SIZE_MAX, true});
+      e.AddClass({Bank::Temp, 0, temp_end});
+      const unsigned free_pa = std::max<unsigned>((pa + 1u) & ~1u, 2u);
+      if (free_pa < 60)
+         e.AddClass({Bank::PrimAttr, static_cast<uint8_t>(free_pa), 60});
+
+      SpillScratch();
+      EmitSecondary();
+      e.dual_issue = true;
+      Encoder enc;
+      const Ir::LowerResult lowered = e.Lower(enc, 2);
+      sh->peak_live = lowered.peak_live;
+      sh->peak_at = lowered.peak_at;
+      sh->scratch_bytes = MAX2(sh->scratch_bytes, lowered.scratch_bytes);
+      if (sh->uses_kill)
+         enc.PatchKills(static_cast<uint32_t>(kill_sa));
+      sh->num_pa = std::max(pa, key->gxp_frag_f16 ? 2u : 1u);
+      Finish(lowered, enc, false, 0, false);
+      return;
    }
 
    /* the targets the program stores itself; then target 0's colour, if
@@ -6284,10 +8945,6 @@ Tx::FragmentEnd()
          e.NopAfterKill();
          e.PhaseStart();
          e.Phas(true);
-         /* the blend's values in quads of their own: a quad keeps one home,
-          * and one the colour's phase placed high would hold the blend's
-          * temporaries there, which every sample takes */
-         free_quads.clear();
          color = Operand();
          color.reg = Reg::Pa(p);
          color.swz = XYZW;
@@ -6402,6 +9059,7 @@ Tx::FragmentEnd()
    }
 
    SpillScratch();
+   EmitSecondary();
    e.dual_issue = true;
    Encoder enc;
    const Ir::LowerResult lowered = e.Lower(enc, 2);
@@ -6539,6 +9197,20 @@ Tx::VertexEnd()
    e.skip_invalid = true;
    /* in register pairs, as fragment programs: a scalar or a pair is not a whole quad */
    e.split_pairs = true;
+   unsigned in_pa = 0;
+   for (unsigned i = 0; i < SGX_MAX_ATTRIBS; i++)
+      if (sh->attribs_read & (1u << i))
+         in_pa = 4 * (i + 1);
+   if (sh->reads_vertex_id || sh->reads_instance_id)
+      in_pa = std::max(in_pa, sh->sysval_pa + 4u);
+   if (in_pa > 0)
+      e.AddClass({Bank::PrimAttr, 0, static_cast<uint8_t>(in_pa), SIZE_MAX, true});
+   /* Pre-epilogue vertex outputs (already allocated by VDM/MTE for this vertex task)
+    * can hold non-src0 temporaries before their first output write, like Sony psp2cgc. */
+   const unsigned out_regs = std::min(
+      64u, (4u + sh->num_varying_words + (!key->gxp_mode && sh->writes_psiz ? 1u : 0u)) & ~1u);
+   if (out_regs >= 2u)
+      e.AddClass({Bank::Output, 0, static_cast<uint8_t>(out_regs), SIZE_MAX, true});
    /* the temporaries (no more than 64 in a vertex program: docs/sgx usse.md), then primary
     * attributes past the inputs (the attributes, IR0 and IR1), which the task's size then
     * counts (num_pa, psp2sgx_vertex_dms) */
@@ -6547,6 +9219,7 @@ Tx::VertexEnd()
       e.AddClass({Bank::PrimAttr, static_cast<uint8_t>(sh->sysval_pa + 4u), 64});
 
    SpillScratch();
+   EmitSecondary();
    e.dual_issue = true;
    Encoder enc;
    const Ir::LowerResult lowered = e.Lower(enc, 2);
@@ -6584,8 +9257,452 @@ Tx::Finish(const Ir::LowerResult &lowered, Encoder &enc, bool end_on_last, uint6
    sh->num_instrs = count;
    sh->num_temps = lowered.temp_count;
    sh->pixel_temps = sh->num_temps;
+   sh->num_phases = static_cast<unsigned>(std::min<size_t>(lowered.phase_starts.size(), 8));
+   for (unsigned i = 0; i < sh->num_phases; i++)
+      sh->phase_starts[i] = lowered.phase_starts[i];
    if (lowered.pa_count > sh->num_pa)
       sh->num_pa = lowered.pa_count;
+}
+
+void
+Tx::FindSecHoist()
+{
+   nir_function_impl *impl = nir_shader_get_entrypoint(s);
+   const size_t n_defs = vals.size();
+   if (n_defs <= 1)
+      return;
+
+   std::vector<bool> is_uniform(n_defs, false);
+   std::vector<bool> has_real_alu(n_defs, false);
+   std::vector<nir_instr *> def_instr(n_defs, nullptr);
+   std::vector<nir_instr *> all_instrs;
+
+   auto sec_alu_kind = [](nir_op op) -> int {
+      /* 0 = unsupported, 1 = trivial (mov/neg/abs/vec), 2 = real ALU */
+      switch (op) {
+      case nir_op_mov:
+      case nir_op_fneg:
+      case nir_op_fabs:
+      case nir_op_b2f32:
+      case nir_op_vec2:
+      case nir_op_vec3:
+      case nir_op_vec4:
+         return 1;
+      case nir_op_iadd:
+      case nir_op_isub:
+      case nir_op_ineg:
+      case nir_op_imul:
+      case nir_op_ishl:
+      case nir_op_ishr:
+      case nir_op_ushr:
+      case nir_op_iand:
+      case nir_op_ior:
+      case nir_op_ixor:
+      case nir_op_inot:
+      case nir_op_imin:
+      case nir_op_imax:
+      case nir_op_umin:
+      case nir_op_umax:
+      case nir_op_i2f32:
+      case nir_op_u2f32:
+      case nir_op_f2i32:
+      case nir_op_f2u32:
+      case nir_op_b2i32:
+      case nir_op_b2b32:
+      case nir_op_b2b1:
+      case nir_op_fadd:
+      case nir_op_fsub:
+      case nir_op_fmul:
+      case nir_op_ffma:
+      case nir_op_fmin:
+      case nir_op_fmax:
+      case nir_op_frcp:
+      case nir_op_frsq:
+      case nir_op_ffloor:
+      case nir_op_fceil:
+      case nir_op_ffract:
+      case nir_op_ftrunc:
+      case nir_op_fround_even:
+      case nir_op_fsign:
+      case nir_op_fexp2:
+      case nir_op_flog2:
+      case nir_op_fdot2:
+      case nir_op_fdot3:
+      case nir_op_fdot4:
+      case nir_op_bcsel:
+      case nir_op_flt:
+      case nir_op_fge:
+      case nir_op_feq:
+      case nir_op_fneu:
+      case nir_op_ilt:
+      case nir_op_ige:
+      case nir_op_ieq:
+      case nir_op_ine:
+      case nir_op_ult:
+      case nir_op_uge:
+         return 2;
+      default:
+         return 0;
+      }
+   };
+
+   nir_foreach_block(block, impl) {
+      nir_foreach_instr(instr, block) {
+         all_instrs.push_back(instr);
+         nir_def *d = nir_instr_def(instr);
+         if (!d || d->index >= n_defs)
+            continue;
+         def_instr[d->index] = instr;
+         if (instr->type == nir_instr_type_load_const) {
+            nir_load_const_instr *lc = nir_instr_as_load_const(instr);
+            if (d->bit_size != 32 && d->bit_size != 1)
+               continue;
+            float v[4];
+            uint32_t bits[4];
+            LoadConstValue(lc, v);
+            const unsigned words = LiteralWords(v, d->num_components, bits, true);
+            if (words) {
+               const Lit *l = FindLit(bits, words);
+               if (l && (l->mem >= 0 || l->built))
+                  continue;
+            }
+            is_uniform[d->index] = true;
+         } else if (instr->type == nir_instr_type_intrinsic) {
+            nir_intrinsic_instr *in = nir_instr_as_intrinsic(instr);
+            if (in->intrinsic == nir_intrinsic_load_uniform) {
+               nir_const_value *cv = nir_src_as_const_value(in->src[0]);
+               if (cv) {
+                  const unsigned slot = static_cast<unsigned>(nir_intrinsic_base(in)) + cv[0].u32;
+                  if (slot < 256 && !uniform_mem[slot])
+                     is_uniform[d->index] = true;
+               }
+            }
+         } else if (instr->type == nir_instr_type_alu) {
+            nir_alu_instr *alu = nir_instr_as_alu(instr);
+            if (!key->gxp_mode && (alu->fp_math_ctrl & nir_fp_exact))
+               continue;
+            const int kind = sec_alu_kind(alu->op);
+            if (!kind || (d->bit_size != 32 && d->bit_size != 1) || d->num_components > 4)
+               continue;
+            if (alu->op == nir_op_bcsel && d->bit_size == 1)
+               continue;
+            bool ok = true;
+            bool any_real = (kind == 2);
+            bool any_uniform_root = false;
+            const unsigned nsrc = nir_op_infos[alu->op].num_inputs;
+            for (unsigned i = 0; i < nsrc && ok; i++) {
+               nir_def *sd = alu->src[i].src.ssa;
+               if (sd->index >= n_defs || !is_uniform[sd->index] ||
+                   (sd->bit_size != 32 && sd->bit_size != 1)) {
+                  ok = false;
+               } else {
+                  any_real |= has_real_alu[sd->index];
+                  if (nir_def_instr(sd)->type != nir_instr_type_load_const)
+                     any_uniform_root = true;
+               }
+            }
+            if (ok && any_uniform_root) {
+               is_uniform[d->index] = true;
+               has_real_alu[d->index] = any_real;
+            }
+         }
+      }
+   }
+
+   std::vector<bool> cand(n_defs, false);
+   for (size_t i = 0; i < n_defs; i++)
+      cand[i] = is_uniform[i] && has_real_alu[i];
+
+   /* 1-bit comparisons that have any primary (non-cand) use stay in primary so their
+    * 32-bit uniform sources become the hoisted SA outputs instead. */
+   for (bool changed = true; changed; ) {
+      changed = false;
+      for (auto it = all_instrs.rbegin(); it != all_instrs.rend(); ++it) {
+         nir_def *d = nir_instr_def(*it);
+         if (!d || !cand[d->index] || d->bit_size != 1)
+            continue;
+         bool primary_use = false;
+         nir_foreach_use_including_if(src, d) {
+            if (nir_src_is_if(src)) {
+               primary_use = true;
+               break;
+            }
+            nir_def *ud = nir_instr_def(nir_src_use_instr(src));
+            if (!ud || ud->index >= n_defs || !cand[ud->index]) {
+               primary_use = true;
+               break;
+            }
+         }
+         if (primary_use) {
+            cand[d->index] = false;
+            changed = true;
+         }
+      }
+   }
+
+   /* Estimate remaining SA headroom before committing hoisted outputs. */
+   const unsigned est_used = key->gxp_mode
+      ? (sh->num_sa +
+         4u * static_cast<unsigned>(__builtin_popcount(samplers_used)) +
+         2u * static_cast<unsigned>(__builtin_popcount(ubo_blocks)) +
+         static_cast<unsigned>(lits.size()) + 12u)
+      : (plan[1] + plan[3] + 8u);
+   const unsigned sa_limit = key->gxp_mode ? 116u : 112u;
+   const unsigned max_words = (est_used + 16u < sa_limit) ? (sa_limit - est_used - 16u) : 0u;
+   if (max_words == 0)
+      return;
+
+   sec_state.assign(n_defs, SecState::None);
+   sec_out_op.assign(n_defs, Operand{});
+   sec_outs.clear();
+   sec_instrs.clear();
+   sec_out_words = 0;
+
+   for (nir_instr *instr : all_instrs) {
+      nir_def *d = nir_instr_def(instr);
+      if (!d || !cand[d->index] || d->bit_size != 32)
+         continue;
+      bool primary_use = false;
+      nir_foreach_use_including_if(src, d) {
+         if (nir_src_is_if(src)) {
+            primary_use = true;
+            break;
+         }
+         nir_def *ud = nir_instr_def(nir_src_use_instr(src));
+         if (!ud || ud->index >= n_defs || !cand[ud->index]) {
+            primary_use = true;
+            break;
+         }
+      }
+      if (!primary_use)
+         continue;
+
+      const uint8_t comps = d->num_components;
+      unsigned slot, next_words;
+      Operand o{};
+      if (comps == 1) {
+         slot = sec_out_words;
+         next_words = slot + 1u;
+         if (next_words > max_words || SecSymBase + slot >= 254u)
+            continue;
+         const uint16_t sym = static_cast<uint16_t>(SecSymBase + slot);
+         const Ch ch = (sym & 1u) ? Ch::Y : Ch::X;
+         o.reg = Reg::Sa(static_cast<uint8_t>(sym & ~1u));
+         o.swz = {ch, ch, ch, ch};
+         sec_outs.push_back({d, sym, 1});
+      } else {
+         slot = (sec_out_words + 1u) & ~1u;
+         const unsigned need = (comps + 1u) & ~1u;
+         next_words = slot + need;
+         if (next_words > max_words || SecSymBase + slot + need >= 254u)
+            continue;
+         const uint16_t sym = static_cast<uint16_t>(SecSymBase + slot);
+         o.reg = Reg::Sa(static_cast<uint8_t>(sym));
+         const unsigned pad = comps == 3 ? 2u : 0u;
+         for (unsigned c = 0; c < 4; c++)
+            o.swz[c] = static_cast<Ch>(c < comps ? c : pad);
+         sec_outs.push_back({d, sym, comps});
+      }
+      sec_out_words = next_words;
+      sec_state[d->index] = SecState::Output;
+      sec_out_op[d->index] = o;
+   }
+
+   if (sec_outs.empty()) {
+      sec_state.clear();
+      sec_out_op.clear();
+      return;
+   }
+
+   /* Mark every def still needed in primary (walk backwards from all non-cand instrs and
+    * any skipped cand instrs, stopping at SecState::Output defs). Anything cand && !primary_needed
+    * is strictly internal to the secondary program and skipped in primary. */
+   std::vector<bool> primary_needed(n_defs, false);
+   std::function<void(nir_def *)> mark_prim = [&](nir_def *d) {
+      if (!d || d->index >= n_defs || primary_needed[d->index])
+         return;
+      if (sec_state[d->index] == SecState::Output)
+         return;
+      primary_needed[d->index] = true;
+      nir_instr *p = def_instr[d->index];
+      if (!p)
+         return;
+      nir_foreach_src(p, [](nir_src *src, void *st) -> bool {
+         (*static_cast<std::function<void(nir_def *)> *>(st))(src->ssa);
+         return true;
+      }, &mark_prim);
+   };
+   for (nir_instr *instr : all_instrs) {
+      nir_def *d = nir_instr_def(instr);
+      const bool skip_root = d && d->index < n_defs &&
+                             (cand[d->index] || sec_state[d->index] == SecState::Output);
+      if (skip_root)
+         continue;
+      nir_foreach_src(instr, [](nir_src *src, void *st) -> bool {
+         (*static_cast<std::function<void(nir_def *)> *>(st))(src->ssa);
+         return true;
+      }, &mark_prim);
+   }
+   nir_foreach_block(block, impl) {
+      if (nir_if *nif = nir_block_get_following_if(block))
+         mark_prim(nif->condition.ssa);
+   }
+   for (size_t i = 0; i < n_defs; i++) {
+      if (cand[i] && sec_state[i] != SecState::Output && !primary_needed[i])
+         sec_state[i] = SecState::Internal;
+   }
+
+   /* Collect all NIR instructions needed to compute sec_outs, in forward program order. */
+   std::vector<bool> sec_needed(n_defs, false);
+   std::function<void(nir_def *)> mark_sec = [&](nir_def *d) {
+      if (!d || d->index >= n_defs || sec_needed[d->index])
+         return;
+      sec_needed[d->index] = true;
+      nir_instr *p = def_instr[d->index];
+      if (!p || p->type == nir_instr_type_load_const || p->type == nir_instr_type_intrinsic)
+         return;
+      nir_foreach_src(p, [](nir_src *src, void *st) -> bool {
+         (*static_cast<std::function<void(nir_def *)> *>(st))(src->ssa);
+         return true;
+      }, &mark_sec);
+   };
+   for (const SecOut &so : sec_outs)
+      mark_sec(so.def);
+   for (nir_instr *instr : all_instrs) {
+      nir_def *d = nir_instr_def(instr);
+      if (d && d->index < n_defs && sec_needed[d->index])
+         sec_instrs.push_back(instr);
+   }
+}
+
+void
+Tx::EmitSecondary()
+{
+   if (sec_outs.empty())
+      return;
+
+   /* Save primary builder & value state, then translate sec_instrs into sec_e. */
+   Ir::Builder saved_e = std::move(e);
+   std::vector<Val> saved_vals = std::move(vals);
+   const unsigned saved_quads_made = quads_made;
+   std::vector<bool> saved_quad_is_phi = std::move(quad_is_phi);
+   std::vector<nir_def *> saved_pending_defs = std::move(pending_defs);
+   std::vector<Operand> saved_read_temps = std::move(read_temps);
+   std::vector<nir_def *> saved_block_alts = std::move(block_alts);
+   const bool saved_wait = wait_pending;
+   const bool saved_flow = flow;
+   const bool saved_div = divergent;
+   const unsigned saved_defs = defs;
+   const unsigned saved_block = cur_block;
+
+   e = Ir::Builder();
+   vals.assign(saved_vals.size(), Val{});
+   quads_made = 0;
+   quad_is_phi.clear();
+   pending_defs.clear();
+   read_temps.clear();
+   block_alts.clear();
+   wait_pending = false;
+   flow = false;
+   divergent = false;
+   defs = 0;
+   cur_block = 0;
+   in_secondary = true;
+   if (!key->gxp_mode)
+      e.Phas(true);
+
+   /* Count secondary-only uses so Release() reclaims virtual quads during secondary emission. */
+   for (nir_instr *instr : sec_instrs) {
+      nir_foreach_src(instr, [](nir_src *src, void *st) -> bool {
+         auto *v = static_cast<std::vector<Val> *>(st);
+         if (src->ssa->index < v->size())
+            (*v)[src->ssa->index].uses++;
+         return true;
+      }, &vals);
+   }
+   for (const SecOut &so : sec_outs)
+      vals[so.def->index].uses++;
+
+   for (nir_instr *instr : sec_instrs) {
+      switch (instr->type) {
+      case nir_instr_type_load_const:
+         LoadConst(nir_instr_as_load_const(instr));
+         break;
+      case nir_instr_type_intrinsic:
+         Intrinsic(nir_instr_as_intrinsic(instr));
+         break;
+      case nir_instr_type_alu:
+         Alu(nir_instr_as_alu(instr));
+         break;
+      default:
+         break;
+      }
+      nir_foreach_src(instr, ReleaseSrc, this);
+      for (Operand &t : read_temps)
+         Unref(t);
+      read_temps.clear();
+   }
+
+   for (const SecOut &so : sec_outs) {
+      Operand v = Value(so.def);
+      FlushWait();
+      if (so.comps == 1) {
+         const Reg pair = Reg::Sa(static_cast<uint8_t>(so.sym_sa & ~1u));
+         const uint8_t bit = (so.sym_sa & 1u) ? 2u : 1u;
+         MoveLane(pair, bit, v, 0, Pred::None);
+      } else {
+         StoreOperand(Reg::Sa(static_cast<uint8_t>(so.sym_sa)),
+                      static_cast<uint8_t>((1u << so.comps) - 1), v);
+      }
+      Release(so.def);
+      for (Operand &t : read_temps)
+         Unref(t);
+      read_temps.clear();
+   }
+   e.EndSecondary();
+
+   Ir::Builder sec_e = std::move(e);
+   e = std::move(saved_e);
+   vals = std::move(saved_vals);
+   quads_made = saved_quads_made;
+   quad_is_phi = std::move(saved_quad_is_phi);
+   pending_defs = std::move(saved_pending_defs);
+   read_temps = std::move(saved_read_temps);
+   block_alts = std::move(saved_block_alts);
+   wait_pending = saved_wait;
+   flow = saved_flow;
+   divergent = saved_div;
+   defs = saved_defs;
+   cur_block = saved_block;
+   in_secondary = false;
+
+   /* Container 19 (sh->num_sa) is now final. Place hoisted outputs right above it,
+    * then secondary scratch above the outputs (below 120 so 6-bit doubled regs stay clear). */
+   const uint16_t hoist_base = static_cast<uint16_t>((sh->num_sa + 1u) & ~1u);
+   const uint16_t scratch_base = static_cast<uint16_t>((hoist_base + sec_out_words + 1u) & ~1u);
+   if (scratch_base + 4u > 120u)
+      Refuse("secondary program SA budget exceeded");
+
+   e.RemapSecAttr(SecSymBase, hoist_base, false);
+   sec_e.RemapSecAttr(SecSymBase, hoist_base, true);
+
+   sec_e.secondary = true;
+   sec_e.skip_invalid = true;
+   sec_e.split_pairs = true;
+   sec_e.dual_issue = false;
+   sec_e.AddClass({Bank::PrimAttr, static_cast<uint8_t>(scratch_base), 120});
+
+   Encoder sec_enc;
+   const Ir::LowerResult sec_lowered = sec_e.Lower(sec_enc, 2);
+   sec_enc.FinishNosched();
+
+   const std::vector<uint64_t> &swords = sec_enc.Words();
+   sh->sec_code = static_cast<uint64_t *>(malloc(swords.size() * sizeof(uint64_t)));
+   if (!sh->sec_code)
+      Refuse("out of memory");
+   memcpy(sh->sec_code, swords.data(), swords.size() * sizeof(uint64_t));
+   sh->num_sec_instrs = static_cast<unsigned>(swords.size());
+   sh->gxp_sec_regs = std::max<unsigned>(hoist_base + sec_out_words, sec_lowered.pa_count);
 }
 
 void
@@ -6624,9 +9741,9 @@ Tx::Run()
    if (divergent && key->stage == SGX_STAGE_FRAGMENT)
       CubeLevels();
    if (flow) {
-      /* the values phis join live in registers (decl_reg), one quad each, 32 bits */
+      /* Widen 1-bit phis to 32-bit 0/1 integer phis; lower phis directly to Op::ParallelCopy. */
       NIR_PASS(_, s, sgx_nir_widen_bool_phis);
-      NIR_PASS(_, s, nir_convert_from_ssa, true, false);
+      NIR_PASS(_, s, nir_opt_constant_folding);
    }
    sh->per_instance = divergent;
    nir_index_ssa_defs(impl);
@@ -6636,6 +9753,28 @@ Tx::Run()
    PlaceUniforms();
    if (sh->num_mem_literals)
       RematLiterals();
+   if (allow_sec_hoist) {
+      FindSecHoist();
+      /* Drop any pred_alu_skip entry whose op or bcsel was hoisted into the secondary program. */
+      if (!pred_alu_skip.empty() && !sec_state.empty()) {
+         for (auto it = pred_alu_skip.begin(); it != pred_alu_skip.end(); ) {
+            nir_def *od = nir_instr_def(const_cast<nir_instr *>(*it));
+            bool hoisted = od && od->index < sec_state.size() && sec_state[od->index] != SecState::None;
+            if (!hoisted && od && list_is_singular(&od->uses)) {
+               nir_src *u = list_first_entry(&od->uses, nir_src, use_link);
+               if (!nir_src_is_if(u)) {
+                  nir_def *sd = nir_instr_def(nir_src_use_instr(u));
+                  if (sd && sd->index < sec_state.size() && sec_state[sd->index] != SecState::None)
+                     hoisted = true;
+               }
+            }
+            if (hoisted)
+               it = pred_alu_skip.erase(it);
+            else
+               ++it;
+         }
+      }
+   }
    /* the system values after the attributes, each in a pair of its own */
    sh->sysval_pa = static_cast<uint8_t>(4 * (max_attrib + 1));
 
@@ -6652,28 +9791,24 @@ Tx::Run()
    } else {
       e.Phas(!uses_kill && !writes_depth);
    }
-   e.Nop();
 
-   if (flow && uses_kill) {
-      /* Kills on some paths only: as Sony's compiler, p1 (the fragment
-       * stays) is set before the first branch and each kill clears it
-       * where it holds, by a test predicated on it; nothing else writes
-       * p1 (branches test p0, selects p2). */
-      e.MoveInternal({I0, 0x1}, ConstZero);
-      e.Test(Cond::Eq, 1, {I0}, 0, ConstZero, true);
+   use_p1_kills = uses_kill && !early_kill_instr;
+   if (use_p1_kills && !entry_kill) {
+      /* Kills on some paths only: p1 (the fragment stays) is initialized true via
+       * cmp.eq.f32 p1, {0}, {0} without writing i0 (avoiding a leading post-PHAS NOP). */
+      e.Test(Cond::Eq, 1, ConstZero, 0, ConstZero, true);
+      p1_inited = true;
       has_kill = true;
    }
    if (std::any_of(uniform_mem, uniform_mem + 256, [](bool m) { return m; }) ||
        sh->num_mem_literals || ubo_const || tex_mem) {
       /* the loads at constant offsets (MemLoad) multiply it by their rows,
        * for the whole program: defined here, before any branch */
-      const float f = 16.0f;
-      uint32_t bits;
-
-      memcpy(&bits, &f, 4);
       sixteen = Fresh(1);
-      PackLow16(sixteen.reg, Reg::Sa(static_cast<uint8_t>(SaLiteral(&bits, 1))));
+      e.Bitwise(BwOp::Or, sixteen.reg, IOp::Imm(0), IOp::Imm(16));
    }
+   if (flow)
+      PreAllocPhis(impl);
    CfList(&impl->body);
    if (!loops.empty())
       Refuse("a loop left open");
@@ -6713,19 +9848,137 @@ Tx::CfList(struct exec_list *list)
  * the stores would reach a fence at the program's end with none (DevKit vk27:
  * sgxv's copy of one row, rows 1-7 of its 8x8 group storing nothing) */
 void
+Tx::PreAllocPhis(nir_function_impl *impl)
+{
+   nir_foreach_block(block, impl) {
+      nir_foreach_phi(phi, block) {
+         if (phi->def.bit_size != 32 && phi->def.bit_size != 16)
+            Refuse("phi with unsupported bit size");
+         Operand r = Fresh(phi->def.num_components);
+         quad_is_phi[r.quad] = true;
+         Define(&phi->def, r);
+      }
+   }
+}
+
+bool
+Tx::HasPhiCopies(nir_block *pred, nir_block *succ) const
+{
+   if (!pred || !succ)
+      return false;
+   nir_foreach_phi(phi, succ) {
+      nir_foreach_phi_src(psrc, phi) {
+         if (psrc->pred == pred &&
+             nir_def_instr(psrc->src.ssa)->type != nir_instr_type_undef)
+            return true;
+      }
+   }
+   return false;
+}
+
+void
+Tx::EmitPhiCopies(nir_block *pred, nir_block *succ)
+{
+   if (!pred || !succ)
+      return;
+   std::vector<Ir::CopyEntry> entries;
+   nir_foreach_phi(phi, succ) {
+      nir_phi_src *match = nullptr;
+      nir_foreach_phi_src(psrc, phi) {
+         if (psrc->pred == pred) {
+            match = psrc;
+            break;
+         }
+      }
+      if (!match || nir_def_instr(match->src.ssa)->type == nir_instr_type_undef)
+         continue;
+      const unsigned n = phi->def.num_components;
+      const Reg dst_base = V(&phi->def).op.reg;
+      Operand v = Value(match->src.ssa);
+      if (v.mod != Mod::None) {
+         v = Unmodified(v, n);
+         read_temps.push_back(v);
+      }
+
+      auto push_lane = [&](Reg dpair, uint8_t bit, unsigned c) {
+         const Ch ch = v.swz[c];
+         if (IsConst(ch)) {
+            entries.push_back({dpair, bit, {Reg::C(0), {ch, ch, ch, ch}, Mod::None}});
+         } else {
+            const Ch rch = (static_cast<unsigned>(ch) & 1u) ? Ch::Y : Ch::X;
+            entries.push_back({dpair, bit, {PairOf(v.reg, ch), {rch, rch, rch, rch}, Mod::None}});
+         }
+      };
+
+      for (unsigned h = 0; 2 * h < n; h++) {
+         const Reg dpair = Pair(dst_base, h);
+         const unsigned i0 = 2 * h;
+         const unsigned i1 = i0 + 1;
+         if (i1 >= n) {
+            push_lane(dpair, 0x1, i0);
+            continue;
+         }
+         const Ch c0 = v.swz[i0], c1 = v.swz[i1];
+         if (IsConst(c0) && IsConst(c1)) {
+            entries.push_back({dpair, 0x3, {Reg::C(0), {c0, c1, c0, c1}, Mod::None}});
+         } else if (!IsConst(c0) && !IsConst(c1) &&
+                    (static_cast<unsigned>(c0) / 2) == (static_cast<unsigned>(c1) / 2)) {
+            const Ch r0 = (static_cast<unsigned>(c0) & 1u) ? Ch::Y : Ch::X;
+            const Ch r1 = (static_cast<unsigned>(c1) & 1u) ? Ch::Y : Ch::X;
+            entries.push_back(
+               {dpair, 0x3, {PairOf(v.reg, c0), {r0, r1, Ch::Z, Ch::W}, Mod::None}});
+         } else {
+            push_lane(dpair, 0x1, i0);
+            push_lane(dpair, 0x2, i1);
+         }
+      }
+   }
+   if (!entries.empty())
+      e.ParallelCopy(std::move(entries));
+   for (Operand &t : read_temps)
+      Unref(t);
+   read_temps.clear();
+   for (nir_def *d : block_alts) {
+      Val &v = V(d);
+      if (v.has_alt) {
+         Unref(v.alt);
+         v.has_alt = false;
+      }
+   }
+   block_alts.clear();
+}
+
+void
 Tx::BeforeBranch(nir_def *cond)
 {
    FlushWait();
    for (nir_def *d : pending_defs) {
       Val &v = V(d);
 
-      if (v.pending && v.uses > (d == cond ? 1u : 0u))
+      if (!v.pending)
+         continue;
+      auto is_phi_op = [&](const Operand &o) {
+         return o.quad >= 0 && static_cast<size_t>(o.quad) < quad_is_phi.size() &&
+                quad_is_phi[o.quad];
+      };
+      const bool cheap_cmp = !v.cmp.chain && v.cmp.kind != 2 &&
+                             (key->gxp_fast_int || v.cmp.kind == 0 ||
+                              v.cmp.cond == Cond::Eq || v.cmp.cond == Cond::Ne);
+      const bool immutable_ops =
+         !is_phi_op(v.cmp.a) && !is_phi_op(v.cmp.b) &&
+         v.cmp.a.reg.bank != Bank::Internal && v.cmp.b.reg.bank != Bank::Internal;
+      if (cond && cheap_cmp && immutable_ops &&
+          (d == cond || (v.comps == 1 && v.uses <= 4u)))
+         continue;
+      if (v.uses > (d == cond ? 1u : 0u))
          Settle(d);
    }
    pending_defs.clear();
    if (stores_unfenced)
       FenceStores();
 }
+
+static bool CfListEndsInJump(struct exec_list *list);
 
 void
 Tx::CfIf(nir_if *nif)
@@ -6736,6 +9989,18 @@ Tx::CfIf(nir_if *nif)
 
    if (!v.set)
       Refuse("value read before it is defined");
+   nir_block *after = nir_cf_node_as_block(nir_cf_node_next(&nif->cf_node));
+   nir_block *then_last = nir_if_last_then_block(nif);
+   nir_block *else_last = nir_if_last_else_block(nif);
+   const bool then_empty =
+      nir_cf_list_is_empty_block(&nif->then_list) && !HasPhiCopies(then_last, after);
+   const bool else_empty =
+      nir_cf_list_is_empty_block(&nif->else_list) && !HasPhiCopies(else_last, after);
+   if (then_empty && else_empty) {
+      BeforeBranch();
+      Release(c);
+      return;
+   }
    BeforeBranch(c);
    if (v.pending) {
       t = v.cmp;
@@ -6750,22 +10015,76 @@ Tx::CfIf(nir_if *nif)
    CmpTest(t, 0, 0);
    Release(c);
 
+   if (then_empty && !else_empty) {
+      const int end = e.NewLabel();
+      e.Br(Pred::P0, end);
+      CfList(&nif->else_list);
+      if (!CfListEndsInJump(&nif->else_list)) {
+         BeforeBranch();
+         EmitPhiCopies(else_last, after);
+      }
+      e.Bind(end);
+      return;
+   }
+
    const int otherwise = e.NewLabel();
 
    e.Br(Pred::NotP0, otherwise);
    CfList(&nif->then_list);
-   BeforeBranch();
-   if (nir_cf_list_is_empty_block(&nif->else_list)) {
+   const bool then_jumps = CfListEndsInJump(&nif->then_list);
+   if (!then_jumps) {
+      BeforeBranch();
+      EmitPhiCopies(then_last, after);
+   }
+   if (else_empty) {
       e.Bind(otherwise);
       return;
    }
    const int end = e.NewLabel();
 
-   e.Br(Pred::None, end);
+   if (!then_jumps)
+      e.Br(Pred::None, end);
    e.Bind(otherwise);
    CfList(&nif->else_list);
-   BeforeBranch();
+   if (!CfListEndsInJump(&nif->else_list)) {
+      BeforeBranch();
+      EmitPhiCopies(else_last, after);
+   }
    e.Bind(end);
+}
+
+static bool
+LoopHasContinue(struct exec_list *list)
+{
+   foreach_list_typed(nir_cf_node, node, node, list) {
+      if (node->type == nir_cf_node_block) {
+         nir_block *b = nir_cf_node_as_block(node);
+         if (nir_block_ends_in_jump(b) &&
+             nir_instr_as_jump(nir_block_last_instr(b))->type == nir_jump_continue)
+            return true;
+      } else if (node->type == nir_cf_node_if) {
+         nir_if *nif = nir_cf_node_as_if(node);
+         if (LoopHasContinue(&nif->then_list) || LoopHasContinue(&nif->else_list))
+            return true;
+      }
+   }
+   return false;
+}
+
+static bool
+CfListEndsInJump(struct exec_list *list)
+{
+   foreach_list_typed(nir_cf_node, node, node, list) {
+      if (node->type == nir_cf_node_block) {
+         if (nir_block_ends_in_jump(nir_cf_node_as_block(node)))
+            return true;
+      } else if (node->type == nir_cf_node_if) {
+         nir_if *nif = nir_cf_node_as_if(node);
+         if (CfListEndsInJump(&nif->then_list) && CfListEndsInJump(&nif->else_list))
+            return true;
+      }
+   }
+   return false;
 }
 
 void
@@ -6773,13 +10092,23 @@ Tx::CfLoop(nir_loop *loop)
 {
    if (nir_loop_has_continue_construct(loop))
       Refuse("loop with a continue construct");
+   nir_block *pre = nir_cf_node_as_block(nir_cf_node_prev(&loop->cf_node));
+   nir_block *header = nir_loop_first_block(loop);
+   nir_block *latch = nir_loop_last_block(loop);
    BeforeBranch();
+   EmitPhiCopies(pre, header);
+   const bool single_trip = !LoopHasContinue(&loop->body) && CfListEndsInJump(&loop->body);
    loops.push_back({e.NewLabel(), e.NewLabel(), {},
-                    nir_loop_is_divergent(loop) && SyncIn(&loop->body), defs});
-   e.Bind(loops.back().top);
+                    !single_trip && nir_loop_is_divergent(loop) && SyncIn(&loop->body),
+                    single_trip, defs});
+   if (!single_trip)
+      e.Bind(loops.back().top);
    CfList(&loop->body);
-   BeforeBranch();
-   e.Br(Pred::None, loops.back().top);
+   if (!single_trip && !CfListEndsInJump(&loop->body)) {
+      BeforeBranch();
+      EmitPhiCopies(latch, header);
+      e.Br(Pred::None, loops.back().top);
+   }
    e.Bind(loops.back().exit);
 
    std::vector<nir_def *> held = std::move(loops.back().held);
@@ -6794,7 +10123,10 @@ Tx::CfJump(nir_jump_instr *jump)
 {
    if (loops.empty())
       Refuse("a jump outside a loop");
+   nir_block *blk = jump->instr.block;
    BeforeBranch();
+   if (blk->successors[0])
+      EmitPhiCopies(blk, blk->successors[0]);
    switch (jump->type) {
    /* out of, or past the rest of, a body that holds a sync section: the
     * instances that leave say so (SYNCEND), as psp2cgc's loop exits */
@@ -6814,6 +10146,25 @@ Tx::CfBlock(nir_block *block)
 {
    cur_block++;
    nir_foreach_instr(instr, block) {
+      if (instr->type == nir_instr_type_phi)
+         continue;
+      if (!in_secondary &&
+          ((!pack_u8_skip.empty() && pack_u8_skip.count(instr)) ||
+           (!pred_alu_skip.empty() && pred_alu_skip.count(instr)))) {
+         nir_foreach_src(instr, ReleaseSrc, this);
+         continue;
+      }
+      if (!in_secondary && !sec_state.empty()) {
+         if (nir_def *d = nir_instr_def(instr)) {
+            const SecState st = sec_state[d->index];
+            if (st == SecState::Internal)
+               continue;
+            if (st == SecState::Output) {
+               Define(d, sec_out_op[d->index]);
+               continue;
+            }
+         }
+      }
       switch (instr->type) {
       case nir_instr_type_alu:
          Alu(nir_instr_as_alu(instr));
@@ -6929,6 +10280,7 @@ sgx_compile(struct nir_shader *s, const struct sgx_key *key,
       sgx_nir_lower_query_lod(s, key);
       sgx_nir_lower_ms(s, key);
       sgx_nir_lower_gather(s, key);
+      sgx_nir_lower_const_tex_size(s, key);
       sgx_nir_lower_cube_layers(s, key);
       sgx_nir_lower_npot_wrap(s, key);
       sgx_nir_lower_tex3d(s, key);
@@ -6966,16 +10318,42 @@ sgx_compile(struct nir_shader *s, const struct sgx_key *key,
                                      nir_move_load_input | nir_move_load_global));
       }
       sgx_nir_inf_compares(s);
-      Tx tx{s, key, sh, opts && opts->sa_reserve ? opts->sa_reserve : 16u};
+      const unsigned saved_num_images = sh->num_images;
+      const unsigned saved_image_slot = sh->image_slot;
+      const unsigned sa_reserve = opts && opts->sa_reserve ? opts->sa_reserve : 16u;
+      for (int attempt = 0; attempt < 2; attempt++) {
+         Tx tx{s, key, sh, sa_reserve};
 
-      tx.spill = opts && opts->spill;
-      tx.Run();
-      tx.KeepMemTex();
-      if (sh->num_sa > SGX_MAX_SA) {
-         /* the words it lacked: the caller compiles again keeping them back */
-         if (opts)
-            opts->sa_short = sh->num_sa - SGX_MAX_SA;
-         Refuse(tx.SaFull().c_str());
+         tx.spill = opts && opts->spill;
+         tx.allow_sec_hoist = (attempt == 0);
+         try {
+            tx.Run();
+            tx.KeepMemTex();
+            if (sh->num_sa > SGX_MAX_SA) {
+               /* the words it lacked: the caller compiles again keeping them back */
+               if (opts)
+                  opts->sa_short = sh->num_sa - SGX_MAX_SA;
+               Refuse(tx.SaFull().c_str());
+            }
+            break;
+         } catch (const std::exception &) {
+            if (attempt == 0 && !key->gxp_mode && tx.UsedSecHoist() && sh->num_sa <= SGX_MAX_SA) {
+               sgx_sa_word *saved_sa = sh->sa;
+               free(sh->code);
+               free(sh->sec_code);
+               free(sh->mem_literals);
+               free(sh->mem_tex);
+               memset(sh, 0, sizeof(*sh));
+               memset(saved_sa, 0, SaRoom * sizeof(*saved_sa));
+               sh->sa = saved_sa;
+               sh->stage = key->stage;
+               sh->pds_tex_unit = -1;
+               sh->num_images = saved_num_images;
+               sh->image_slot = saved_image_slot;
+               continue;
+            }
+            throw;
+         }
       }
       if (sh->num_sa) {
          sgx_sa_word *fit = static_cast<sgx_sa_word *>(realloc(sh->sa, sh->num_sa * sizeof(*sh->sa)));
@@ -7026,6 +10404,7 @@ sgx_compile(struct nir_shader *s, const struct sgx_key *key,
       if (opts && !opts->spill && strstr(message, "register budget"))
          opts->spill_short = true;
       free(sh->code);
+      free(sh->sec_code);
       free(sh->mem_literals);
       free(sh->mem_tex);
       free(sh->sa);
@@ -7067,6 +10446,7 @@ sgx_shader_free(struct sgx_shader *sh)
    if (!sh)
       return;
    free(sh->code);
+   free(sh->sec_code);
    free(sh->mem_literals);
    free(sh->mem_tex);
    free(sh->disasm);
