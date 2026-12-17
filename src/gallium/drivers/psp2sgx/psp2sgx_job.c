@@ -126,6 +126,8 @@ psp2sgx_job_create(struct psp2sgx_context *ctx)
    job->pds.heap = PSP2SGX_BO_HEAP_PDS;
    job->bg_slot = -1;
    job->bg_slot2 = -1;
+   job->ta_wait_3d = ctx->next_ta_wait_3d;
+   ctx->next_ta_wait_3d = false;
    if (job->cbuf.texture)
       psp2sgx_job_add_bo(job, psp2sgx_resource(job->cbuf.texture)->bo, true);
    if (job->zsbuf.texture)
@@ -186,23 +188,36 @@ find_bo(struct psp2sgx_job *job, struct psp2sgx_bo *bo)
    return -1;
 }
 
-void
-psp2sgx_job_add_bo(struct psp2sgx_job *job, struct psp2sgx_bo *bo, bool write)
+static void
+job_add_bo_flags(struct psp2sgx_job *job, struct psp2sgx_bo *bo, uint8_t flags)
 {
    int i = find_bo(job, bo);
 
-   if (write)
+   if (flags & PSP2SGX_SUBMIT_BO_WRITE)
       bo->gpu_written = true;
    if (i >= 0) {
-      if (write)
-         ((uint8_t *)job->bo_flags.data)[i] = 1;
+      ((uint8_t *)job->bo_flags.data)[i] |= flags;
       return;
    }
    bo->last_job = job;
    bo->last_job_idx = util_dynarray_num_elements(&job->bos, struct psp2sgx_bo *);
    util_dynarray_append_typed(&job->bos, struct psp2sgx_bo *,
                               psp2sgx_bo_reference(bo));
-   util_dynarray_append_typed(&job->bo_flags, uint8_t, write ? 1 : 0);
+   util_dynarray_append_typed(&job->bo_flags, uint8_t, flags);
+}
+
+void
+psp2sgx_job_add_bo(struct psp2sgx_job *job, struct psp2sgx_bo *bo, bool write)
+{
+   job_add_bo_flags(job, bo, write ? PSP2SGX_SUBMIT_BO_WRITE : 0);
+}
+
+void
+psp2sgx_job_add_bo_ta(struct psp2sgx_job *job, struct psp2sgx_bo *bo, bool write)
+{
+   job_add_bo_flags(job, bo,
+                    (write ? PSP2SGX_SUBMIT_BO_WRITE : 0) |
+                    (job->ctx->is_vulkan ? 0 : PSP2SGX_SUBMIT_BO_TA));
 }
 
 bool
@@ -213,7 +228,8 @@ psp2sgx_job_uses_bo(struct psp2sgx_job *job, struct psp2sgx_bo *bo,
 
    if (i < 0)
       return false;
-   return !write_only || ((uint8_t *)job->bo_flags.data)[i];
+   return !write_only ||
+          (((uint8_t *)job->bo_flags.data)[i] & PSP2SGX_SUBMIT_BO_WRITE) != 0;
 }
 
 struct psp2sgx_bo *
@@ -292,8 +308,7 @@ psp2sgx_job_submit(struct psp2sgx_context *ctx, struct psp2sgx_job *job)
    }
    for (i = 0; i < n; i++) {
       sbos[i].handle = ((struct psp2sgx_bo **)job->bos.data)[i]->handle;
-      sbos[i].flags = ((uint8_t *)job->bo_flags.data)[i] ?
-                      PSP2SGX_SUBMIT_BO_WRITE : 0;
+      sbos[i].flags = ((uint8_t *)job->bo_flags.data)[i];
    }
 
    memset(&submit, 0, sizeof(submit));
@@ -303,7 +318,8 @@ psp2sgx_job_submit(struct psp2sgx_context *ctx, struct psp2sgx_job *job)
    submit.nr_cmds = util_dynarray_num_elements(&ops,
                                                struct drm_psp2sgx_reg_op);
    submit.type = PSP2SGX_JOB_RENDER;
-   submit.flags = PSP2SGX_SUBMIT_FENCE_FD_OUT;
+   submit.flags = PSP2SGX_SUBMIT_FENCE_FD_OUT |
+                  (job->ta_wait_3d ? PSP2SGX_SUBMIT_WAIT_3D : 0);
    submit.fence_fd = -1;
    if (ctx->in_fence_fd >= 0) {
       submit.flags |= PSP2SGX_SUBMIT_FENCE_FD_IN;

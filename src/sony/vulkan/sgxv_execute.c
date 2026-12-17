@@ -2237,19 +2237,65 @@ replay(struct exec *x, struct sgxv_cmd_buffer *cmd)
          const VkAccessFlags2 write_mask =
             VK_ACCESS_2_SHADER_WRITE_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT |
             VK_ACCESS_2_MEMORY_WRITE_BIT;
+         const VkAccessFlags2 gpu_write_mask =
+            write_mask | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT |
+            VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT |
+            VK_ACCESS_2_TRANSFER_WRITE_BIT;
+         const VkPipelineStageFlags2 src_3d =
+            VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT |
+            VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT |
+            VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT |
+            VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT |
+            VK_PIPELINE_STAGE_2_TRANSFER_BIT |
+            VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT |
+            VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+         const VkPipelineStageFlags2 dst_ta =
+            VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT |
+            VK_PIPELINE_STAGE_2_VERTEX_INPUT_BIT |
+            VK_PIPELINE_STAGE_2_VERTEX_ATTRIBUTE_INPUT_BIT |
+            VK_PIPELINE_STAGE_2_INDEX_INPUT_BIT |
+            VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT |
+            VK_PIPELINE_STAGE_2_TESSELLATION_CONTROL_SHADER_BIT |
+            VK_PIPELINE_STAGE_2_TESSELLATION_EVALUATION_SHADER_BIT |
+            VK_PIPELINE_STAGE_2_GEOMETRY_SHADER_BIT |
+            VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT |
+            VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT |
+            VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
          bool flush_writes = false;
+         bool wait_3d_for_ta = false;
 
-         for (uint32_t i = 0; i < dep->memoryBarrierCount && !flush_writes; i++)
-            if (dep->pMemoryBarriers[i].srcAccessMask & write_mask)
+         for (uint32_t i = 0; i < dep->memoryBarrierCount; i++) {
+            const VkMemoryBarrier2 *b = &dep->pMemoryBarriers[i];
+            if (b->srcAccessMask & write_mask)
                flush_writes = true;
-         for (uint32_t i = 0; i < dep->bufferMemoryBarrierCount && !flush_writes; i++)
-            if (dep->pBufferMemoryBarriers[i].srcAccessMask & write_mask)
+            if ((b->srcAccessMask & gpu_write_mask) &&
+                (b->srcStageMask & src_3d) && (b->dstStageMask & dst_ta))
+               wait_3d_for_ta = true;
+         }
+         for (uint32_t i = 0; i < dep->bufferMemoryBarrierCount; i++) {
+            const VkBufferMemoryBarrier2 *b = &dep->pBufferMemoryBarriers[i];
+            if (b->srcAccessMask & write_mask)
                flush_writes = true;
-         for (uint32_t i = 0; i < dep->imageMemoryBarrierCount && !flush_writes; i++)
-            if (dep->pImageMemoryBarriers[i].srcAccessMask & write_mask)
+            if ((b->srcAccessMask & gpu_write_mask) &&
+                (b->srcStageMask & src_3d) && (b->dstStageMask & dst_ta))
+               wait_3d_for_ta = true;
+         }
+         for (uint32_t i = 0; i < dep->imageMemoryBarrierCount; i++) {
+            const VkImageMemoryBarrier2 *b = &dep->pImageMemoryBarriers[i];
+            if (b->srcAccessMask & write_mask)
                flush_writes = true;
+            if ((b->srcAccessMask & gpu_write_mask) &&
+                (b->srcStageMask & src_3d) && (b->dstStageMask & dst_ta))
+               wait_3d_for_ta = true;
+         }
          if (flush_writes)
             x->pctx->memory_barrier(x->pctx, ~0u);
+         if (wait_3d_for_ta) {
+            struct psp2sgx_context *pctx = psp2sgx_context(x->pctx);
+            if (pctx->job)
+               psp2sgx_flush(pctx, NULL);
+            pctx->next_ta_wait_3d = true;
+         }
          break;
       }
       case VK_CMD_WRITE_TIMESTAMP2:

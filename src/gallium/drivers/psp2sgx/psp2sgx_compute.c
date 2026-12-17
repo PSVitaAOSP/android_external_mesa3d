@@ -551,17 +551,17 @@ launch_grid(struct pipe_context *pctx, const struct pipe_grid_info *info)
           * draw's job */
          for (unsigned i = 0; i < cs->images; i++)
             if (ctx->images[PSP2SGX_STAGE_COMPUTE][i].resource)
-               psp2sgx_job_add_bo(ctx->job, psp2sgx_resource(ctx->images[PSP2SGX_STAGE_COMPUTE][i].resource)->bo,
-                                  true);
+               psp2sgx_job_add_bo_ta(ctx->job, psp2sgx_resource(ctx->images[PSP2SGX_STAGE_COMPUTE][i].resource)->bo,
+                                     true);
          for (unsigned i = 0; i < 2; i++)
             if (mem[i])
-               psp2sgx_job_add_bo(ctx->job, mem[i], true);
+               psp2sgx_job_add_bo_ta(ctx->job, mem[i], true);
          for (unsigned i = 0; i < 3; i++)
             if (ctx->dispatch_bo[i])
-               psp2sgx_job_add_bo(ctx->job, ctx->dispatch_bo[i], i >= 1);
+               psp2sgx_job_add_bo_ta(ctx->job, ctx->dispatch_bo[i], i >= 1);
          /* an indirect dispatch's programs load the group counts */
          if (indirect)
-            psp2sgx_job_add_bo(ctx->job, psp2sgx_resource(ctx->dispatch_cmds)->bo, false);
+            psp2sgx_job_add_bo_ta(ctx->job, psp2sgx_resource(ctx->dispatch_cmds)->bo, false);
       }
       psp2sgx_flush(ctx, NULL);
    }

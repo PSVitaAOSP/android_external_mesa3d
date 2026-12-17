@@ -183,6 +183,8 @@ struct psp2sgx_job {
    /* invalidate_resource(COLOR) called while draws were already queued on cbuf:
     * keep loading for this job, then mark cbuf color_invalid for the next job */
    bool color_invalidate_after;
+   /* explicit 3D->TA barrier (Vulkan): wait for prior 3D before starting TA */
+   bool ta_wait_3d;
 
    /* the scene and background record slots the render uses, or NULL / -1 */
    struct psp2sgx_scene *scene;
@@ -210,6 +212,8 @@ struct psp2sgx_job *psp2sgx_get_job(struct psp2sgx_context *ctx);
 
 void psp2sgx_job_add_bo(struct psp2sgx_job *job, struct psp2sgx_bo *bo,
                         bool write);
+void psp2sgx_job_add_bo_ta(struct psp2sgx_job *job, struct psp2sgx_bo *bo,
+                           bool write);
 bool psp2sgx_job_uses_bo(struct psp2sgx_job *job, struct psp2sgx_bo *bo,
                          bool write_only);
 /* Space in the job's data (general heap) or PDS arena: CPU pointer, GPU
