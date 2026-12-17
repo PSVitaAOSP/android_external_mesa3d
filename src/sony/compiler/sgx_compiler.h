@@ -191,6 +191,13 @@ enum sgx_sa_kind {
     * minus one word: a size, 3D, array or border word (SGX_SA_TEX_SIZE, _3D, _ARRAY,
     * _BORDER) where the samplers' words left them no room (sgx_vec.cpp, PlaceUniforms) */
    SGX_SA_TEX_MEM,
+   /* a single 32-bit word promoted from a CPU-readable UBO slot:
+    * value = (slot << 12) | (byte_off >> 2) */
+   SGX_SA_UBO_WORD,
+   /* uniform vec4 (value = slot 0..255) packed to ABGR8888 on CPU for SOP2 tint */
+   SGX_SA_UNIFORM_U8888,
+   /* uniform vec4 half (value = (slot << 1) | half) packed to 2x F16 on CPU */
+   SGX_SA_UNIFORM_F16,
 };
 
 /* the pipes whose instances share a program's scratch: 4 a core (sgxfeaturedefs.h SGX543
@@ -330,6 +337,9 @@ struct sgx_key {
    uint32_t gxp_ubo_size[SGX_MAX_UBOS]; /* static byte size per UBO slot (0 = unclamped) */
    uint16_t gxp_tex_width[SGX_MAX_SAMPLERS];
    uint16_t gxp_tex_height[SGX_MAX_SAMPLERS];
+   /* bound UBO slots (bit 1..SGX_MAX_UBOS-1) that are CPU-readable and have no
+    * pending/aliased GPU writes: const-offset words may be promoted to SGX_SA_UBO_WORD */
+   uint16_t ubo_cpu_mask;
    /* the sampler units the program reads, either stage */
    struct {
       /* per sampler unit a 3D texture is read from: its sampler's
@@ -366,6 +376,9 @@ struct sgx_key {
       uint8_t tex_kind[SGX_MAX_SAMPLERS];   /* SGX_TEX_* */
       /* units whose sampled format is provably unsigned normalized [0, 1] */
       uint16_t tex_unorm;
+      /* units whose sampled format is non-sRGB R8G8B8A8_UNORM with identity swizzle,
+       * non-shadow, non-MS (eligible for raw PDS_FCONV_NONE U8888 SOP2 fast path) */
+      uint16_t tex_raw_u8888;
       /* the units whose view is a multisampled texture of 2 or 4 samples,
        * each pixel's samples a block of texels (psp2sgx_resource.h
        * samples_kept; sgx_nir.c lower_ms) */
@@ -502,6 +515,8 @@ struct sgx_key {
          uint16_t image_fmt[SGX_MAX_IMAGES];
          /* clip distances written by VS (VARYING_SLOT_CLIP_DIST0 components 0..3) */
          uint8_t clip_dist_mask;
+         /* true when the shader's tint uniform vec4 is in [0, 1] (safe for U8888 SOP2) */
+         bool tint_unorm;
       } fs;
    };
 };
@@ -531,6 +546,16 @@ struct sgx_pds_tex {
    uint8_t pa_base;    /* first PA register holding texel */
    uint8_t pa_words;   /* 1 (raw u32), 2 (f16x4), or 4 (f32x4) */
    uint8_t format;     /* 0=f32x4 (0x30), 1=f16x4 (0x20), 2=raw u32 (0x40) */
+};
+
+#define SGX_MAX_FS_PDS_TEX 4
+
+struct sgx_fs_pds_tex {
+   uint8_t varying;       /* index in sh->varyings[] */
+   uint8_t unit;          /* texture / sampler unit (0..SGX_MAX_SAMPLERS-1) */
+   uint8_t f16;           /* 1 = PDS_FCONV_F16 (2 PA words) */
+   uint8_t raw;           /* 1 = PDS_FCONV_NONE (1 PA word) */
+   uint8_t pa_base;       /* first PA word of the returned texel */
 };
 
 struct sgx_shader {
@@ -598,16 +623,17 @@ struct sgx_shader {
     * compiler's place for it), OUTSELECTS' SIZE */
    bool writes_psiz;
 
-   /* fragment: the texture read the PDS issues before the program starts,
-    * as Sony's (the SGX hardware notes): its sampler unit, or -1.  It
-    * reads S and T of varyings[0], in one DOUTI with that varying's
-    * iterator when the program reads the varying too (pds_tex_coord_read)
-    * and alone otherwise.  The texel, four F32 words or with pds_tex_f16
-    * four F16 lanes in two, follows the iterator's words in pa; the other
-    * varyings follow the texel. */
-   int pds_tex_unit;
+   /* fragment: up to SGX_MAX_FS_PDS_TEX non-dependent texture reads issued by
+    * the PDS before the program starts. Used varyings (bitmask
+    * pds_varying_used_mask) are emitted as USE iterators first, followed by
+    * the texture-only DOUTIs + DOUTTs in pds_tex[] order. */
+   uint8_t num_pds_tex;
+   uint32_t pds_varying_used_mask;
+   struct sgx_fs_pds_tex pds_tex[SGX_MAX_FS_PDS_TEX];
+   int pds_tex_unit;            /* legacy mirror of pds_tex[0].unit, or -1 */
    bool pds_tex_coord_read;
    bool pds_tex_f16;
+   bool pds_tex_raw;            /* 1-word PDS_FCONV_NONE U8888 texel in pa0 */
    unsigned num_pa_issued;      /* fragment: the words the PDS writes to pa */
 
    bool uses_kill;

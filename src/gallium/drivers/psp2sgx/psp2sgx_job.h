@@ -101,8 +101,8 @@ struct psp2sgx_draw {
    /* fragment varying k is the vertex program's varying fs_link[k], or
     * gl_FragCoord (PSP2SGX_LINK_POSITION) */
    uint8_t fs_link[SGX_MAX_VARYINGS];
-   /* the state words of the texture the PDS reads (sgx_shader::pds_tex_unit) */
-   uint32_t pds_tex[4];
+   /* the state words of the textures the PDS reads (sgx_shader::pds_tex[]) */
+   uint32_t pds_tex[SGX_MAX_FS_PDS_TEX][4];
 
    /* raster state */
    bool cull_front, cull_back, front_ccw;
@@ -190,7 +190,7 @@ struct psp2sgx_job {
    /* per-job draw PDS / MTE state packet memoization */
    struct psp2sgx_variant *last_fs_variant;
    uint8_t last_fs_link[SGX_MAX_VARYINGS];
-   uint32_t last_pds_tex[4];
+   uint32_t last_pds_tex[SGX_MAX_FS_PDS_TEX][4];
    uint32_t last_fs_prim, last_fs_prim_units;
    uint32_t last_fs_sa, last_fs_num_sa, last_fs_sec_va, last_fs_sec, last_fs_sec_units;
    uint32_t last_vs_sa, last_vs_num_sa, last_vs_sec_va, last_vs_sec, last_vs_sec_units;

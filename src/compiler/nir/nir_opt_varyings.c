@@ -6097,8 +6097,41 @@ nir_opt_varyings(nir_shader *producer, nir_shader *consumer, bool spirv,
 #endif
    }
 
-   /* Part 4: Do compaction. */
-   compact_varyings(linkage, &progress);
+   /* Part 4: Do compaction (unless the driver prefers unpacked FS varyings
+    * so PDS DOUTT can prefetch every vec2 texcoord in hardware, and all
+    * float generic varyings already fit in VAR0..VAR4 without XFB). */
+   bool skip_compaction = false;
+   if (consumer->info.stage == MESA_SHADER_FRAGMENT &&
+       (consumer->options->io_options & nir_io_prefer_unpacked_fs_varyings) &&
+       !producer->xfb_info &&
+       BITSET_IS_EMPTY(linkage->indirect_mask)) {
+      bool all_fit = true;
+      for (unsigned s = 0; s < NUM_SCALAR_SLOTS; s++) {
+         const struct scalar_slot *sl = &linkage->slot[s];
+         if (list_is_empty(&sl->consumer.loads) && list_is_empty(&sl->producer.stores))
+            continue;
+         const unsigned vslot = vec4_slot(s);
+         if (vslot >= VARYING_SLOT_VAR0 + 5 ||
+             (vslot >= VARYING_SLOT_COL0 && vslot <= VARYING_SLOT_BFC1) ||
+             (vslot >= VARYING_SLOT_TEX0 && vslot <= VARYING_SLOT_TEX7)) {
+            all_fit = false;
+            break;
+         }
+         list_for_each_entry(struct list_node, iter, &sl->consumer.loads, head) {
+            if (!nir_intrinsic_has_dest_type(iter->instr) ||
+                nir_alu_type_get_base_type(nir_intrinsic_dest_type(iter->instr)) !=
+                   nir_type_float) {
+               all_fit = false;
+               break;
+            }
+         }
+         if (!all_fit)
+            break;
+      }
+      skip_compaction = all_fit;
+   }
+   if (!skip_compaction)
+      compact_varyings(linkage, &progress);
 
    nir_progress(progress & nir_progress_producer, linkage->producer_builder.impl,
                 nir_metadata_control_flow);

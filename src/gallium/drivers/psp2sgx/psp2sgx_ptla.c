@@ -134,6 +134,7 @@ blit(struct psp2sgx_context *ctx, unsigned format, uint32_t flags,
       return false;
    }
    /* a flush after it hands out a fence that waits for it too */
+   dst->bo->gpu_written = true;
    psp2sgx_last_fence(ctx, submit.fence_fd);
    return true;
 }

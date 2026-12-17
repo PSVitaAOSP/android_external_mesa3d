@@ -83,6 +83,9 @@ struct psp2sgx_program {
     * (SGX_MAX_UBOS for one indexed at run time); its storage blocks up to the highest
     * (SGX_MAX_SSBOS so) */
    uint8_t ubo_slots, ssbo_slots;
+   /* fragment: cb0 vec4 uniform slot used in single-tex tinted quad (tex * u_color),
+    * or -1 if the shader is not a single-tex tinted quad */
+   int16_t tint_uniform_slot;
    /* a geometry program (sgx_nir_gs.c): its primitives (mesa_prim), max_vertices and
     * invocations, the primitives an invocation completes when known at compile time (-1
     * not: sgx_gs_static_prims), and the merged variants' key id */

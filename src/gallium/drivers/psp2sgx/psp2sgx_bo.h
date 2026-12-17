@@ -34,6 +34,7 @@ struct psp2sgx_bo {
    void *map;
    const char *name;
    bool shared;                 /* exported or imported: never cached */
+   bool gpu_written;            /* written by a GPU job or PTLA blit since last CPU wait */
 
    /* in the screen's cache of idle BOs */
    struct list_head cache_link;

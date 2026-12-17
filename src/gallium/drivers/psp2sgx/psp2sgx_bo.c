@@ -89,8 +89,10 @@ cache_get(struct psp2sgx_screen *screen, uint32_t size, uint32_t flags)
       break;
    }
    simple_mtx_unlock(&screen->bo_lock);
-   if (found)
+   if (found) {
       pipe_reference_init(&found->reference, 1);
+      found->gpu_written = false;
+   }
    return found;
 }
 
