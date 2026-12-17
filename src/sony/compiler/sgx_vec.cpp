@@ -530,6 +530,7 @@ private:
    int GxpPdsIndex(const nir_tex_instr *tex) const;
    int loc_map[64];
    bool loc_f16[64] = {};
+   uint8_t loc_comp_off[64] = {};
    int out_map[64];
    int color_all = -1;          /* gl_FragColor's location: it writes every target */
    uint8_t uniform_comps[256] = {};
@@ -5477,8 +5478,9 @@ Tx::Intrinsic(nir_intrinsic_instr *in)
             Refuse("fragment input without an iterator");
          r.reg = Reg::Pa(static_cast<uint8_t>(loc_map[loc]));
          r.f16 = loc_f16[loc];
+         const unsigned base_comp = comp + loc_comp_off[loc];
          for (unsigned c = 0; c < 4; c++)
-            r.swz[c] = static_cast<Ch>(comp + (c < in->num_components ? c : 0));
+            r.swz[c] = static_cast<Ch>(base_comp + (c < in->num_components ? c : 0));
       }
       Define(&in->def, r);
       return;
@@ -6898,6 +6900,7 @@ Tx::SetupIo()
    for (unsigned i = 0; i < 64; i++) {
       loc_map[i] = out_map[i] = -1;
       loc_f16[i] = false;
+      loc_comp_off[i] = 0;
    }
    for (unsigned i = 0; i < 256; i++)
       uniform_sa[i] = -1;
@@ -6979,6 +6982,7 @@ Tx::SetupIo()
       bool loc_f16_ok[64];
       bool loc_store_out[64] = {};
       uint8_t loc_var_count[64] = {};
+      uint8_t loc_max_comp[64] = {};
       std::fill_n(loc_f16_ok, 64, true);
       const bool u8_color_out = key->fs.color_fmt == SGX_COLOR_U8888 && !DirectTargets();
       nir_foreach_block(block, nir_shader_get_entrypoint(s)) {
@@ -6991,6 +6995,9 @@ Tx::SetupIo()
                                   ConstOffset(&in->src[0]);
                if (l < 64) {
                   read_locs |= 1ull << l;
+                  const unsigned end_c = nir_intrinsic_component(in) + in->num_components;
+                  if (end_c > loc_max_comp[l])
+                     loc_max_comp[l] = static_cast<uint8_t>(end_c);
                   if (in->def.bit_size == 16)
                      continue;
                   if (in->def.bit_size != 32 || list_is_empty(&in->def.uses)) {
@@ -7031,6 +7038,19 @@ Tx::SetupIo()
       sh->pds_varying_used_mask = 0;
       sh->num_pds_tex = 0;
 
+      /* Collect fragment inputs so pairs of eligible 2D mediump/lowp float
+       * varyings can be emitted consecutively as 1 PA word each (2 PA words
+       * total, keeping all PA allocations even-aligned and addressing the
+       * second member via .zw of the shared even PA pair). */
+      struct FsInCand {
+         unsigned loc, slot;
+         uint8_t words;
+         bool use;
+         bool f16_4d;
+         bool f16_2d;
+      };
+      std::vector<FsInCand> cands;
+      unsigned f16_2d_total = 0;
       nir_foreach_shader_in_variable(var, s) {
          const unsigned loc = var->data.driver_location;
          const unsigned slot = var->data.location;
@@ -7041,40 +7061,60 @@ Tx::SetupIo()
           * position (the draw issues it from DOUTI USEISSUE_POSITION) */
          if (slot == VARYING_SLOT_PNTC || slot == VARYING_SLOT_FACE)
             continue;           /* an error where it is read */
-         if (sh->num_varyings >= SGX_MAX_VARYINGS)
-            Refuse("too many varyings");
-         const unsigned vi = sh->num_varyings;
          const uint8_t words = VaryingWords(var);
-
-         sh->varyings[vi].slot = static_cast<uint8_t>(slot);
-         sh->varyings[vi].components = words;
-         sh->varyings[vi].f16 = 0;
-         sh->num_varying_words += words;
-         sh->num_varyings++;
-         var_idx[loc] = static_cast<int>(vi);
-
          bool is_pds_loc = false;
          for (const FsPdsEntry &pe : fs_pds)
             is_pds_loc |= (pe.loc == loc);
          const bool use = !is_pds_loc || ((read_locs & (1ull << loc)) != 0);
-         if (use) {
-            const bool is_float_vec = glsl_type_is_vector_or_scalar(var->type) &&
-                                      glsl_type_is_float(glsl_get_scalar_type(var->type));
-            const bool f16_prec = var->data.precision == GLSL_PRECISION_MEDIUM ||
-                                  var->data.precision == GLSL_PRECISION_LOW;
-            const bool use_f16 = douti_f16_mode > 0 &&
-                                 words == 4 && slot != VARYING_SLOT_POS &&
-                                 var->data.location_frac == 0 && loc_var_count[loc] == 1 &&
-                                 is_float_vec && var->data.interpolation != INTERP_MODE_FLAT &&
-                                 (read_locs & (1ull << loc)) != 0 &&
-                                 (douti_f16_mode == 2 ||
-                                  (loc_f16_ok[loc] && (!loc_store_out[loc] || f16_prec)));
-            sh->varyings[vi].f16 = use_f16 ? 1 : 0;
-            loc_f16[loc] = use_f16;
+         const bool is_float_vec = glsl_type_is_vector_or_scalar(var->type) &&
+                                   glsl_type_is_float(glsl_get_scalar_type(var->type));
+         const bool f16_prec = var->data.precision == GLSL_PRECISION_MEDIUM ||
+                               var->data.precision == GLSL_PRECISION_LOW;
+         const bool f16_base = use && douti_f16_mode > 0 &&
+                               slot != VARYING_SLOT_POS &&
+                               var->data.location_frac == 0 && loc_var_count[loc] == 1 &&
+                               is_float_vec && var->data.interpolation != INTERP_MODE_FLAT &&
+                               (read_locs & (1ull << loc)) != 0 &&
+                               (douti_f16_mode == 2 ||
+                                (loc_f16_ok[loc] && (!loc_store_out[loc] || f16_prec)));
+         const bool f16_4d = f16_base && words == 4;
+         const bool f16_2d = f16_base && words == 2 && loc_max_comp[loc] <= 2;
+         if (f16_2d)
+            f16_2d_total++;
+         cands.push_back({loc, slot, words, use, f16_4d, f16_2d});
+      }
+      const unsigned f16_2d_pair_limit = (f16_2d_total / 2) * 2;
+      std::vector<const FsInCand *> f16_2d_paired;
+      f16_2d_paired.reserve(f16_2d_pair_limit);
+      auto emit_varying = [&](const FsInCand &c, bool use_f16, uint8_t comp_off, int forced_pa) {
+         if (sh->num_varyings >= SGX_MAX_VARYINGS)
+            Refuse("too many varyings");
+         const unsigned vi = sh->num_varyings;
+         sh->varyings[vi].slot = static_cast<uint8_t>(c.slot);
+         sh->varyings[vi].components = c.words;
+         sh->varyings[vi].f16 = use_f16 ? 1 : 0;
+         sh->num_varying_words += c.words;
+         sh->num_varyings++;
+         var_idx[c.loc] = static_cast<int>(vi);
+         if (c.use) {
+            loc_f16[c.loc] = use_f16;
+            loc_comp_off[c.loc] = comp_off;
             sh->pds_varying_used_mask |= 1u << vi;
-            loc_map[loc] = static_cast<int>(sh->num_pa_issued);
-            sh->num_pa_issued += use_f16 ? 2 : words;
+            loc_map[c.loc] = forced_pa >= 0 ? forced_pa : static_cast<int>(sh->num_pa_issued);
+            sh->num_pa_issued += use_f16 ? (c.words + 1) / 2 : c.words;
          }
+      };
+      for (const FsInCand &c : cands) {
+         if (c.f16_2d && f16_2d_paired.size() < f16_2d_pair_limit) {
+            f16_2d_paired.push_back(&c);
+            continue;
+         }
+         emit_varying(c, c.f16_4d, 0, -1);
+      }
+      for (size_t pi = 0; pi + 1 < f16_2d_paired.size(); pi += 2) {
+         const int pair_pa = static_cast<int>(sh->num_pa_issued);
+         emit_varying(*f16_2d_paired[pi], true, 0, pair_pa);
+         emit_varying(*f16_2d_paired[pi + 1], true, 2, pair_pa);
       }
       nir_foreach_shader_out_variable(var, s) {
          const unsigned loc = var->data.driver_location;
