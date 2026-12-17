@@ -21,8 +21,8 @@
 #include "psp2sgx_screen.h"
 
 /* keep idle BOs for this long, and no more than this many bytes of them */
-#define CACHE_SECONDS   2
-#define CACHE_BYTES     (16u << 20)
+#define CACHE_SECONDS   1
+#define CACHE_BYTES     (4u << 20)
 
 static void
 bo_free(struct psp2sgx_bo *bo)
