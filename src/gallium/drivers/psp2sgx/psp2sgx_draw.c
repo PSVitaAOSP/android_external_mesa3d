@@ -138,20 +138,29 @@ tex_key(struct psp2sgx_context *ctx, const struct psp2sgx_program *prog, unsigne
       if (v && v->target == PIPE_TEXTURE_CUBE_ARRAY && psp2sgx_resource(v->texture)->twiddled)
          key->tex.cube_one |= (uint16_t)(1u << unit);
       /* a filtered, wrapped read of a non-power-of-two 2D texture or array,
-       * any wrapped read of a strided view (the hardware's mirror clamp wraps
-       * the others), or a read with a border (sgx_nir.c lower_npot_wrap) */
-      if (v && so && (v->target == PIPE_TEXTURE_2D || v->target == PIPE_TEXTURE_2D_ARRAY) &&
-          (((so->npot & (SGX_NPOT_S_REPEAT | SGX_NPOT_S_MIRROR | SGX_NPOT_T_REPEAT |
-                         SGX_NPOT_T_MIRROR)) &&
-            (psp2sgx_view_strided(v) ||
-             ((!util_is_power_of_two_nonzero(v->texture->width0) ||
-               !util_is_power_of_two_nonzero(v->texture->height0)) &&
-              (so->npot & (SGX_NPOT_MAG_LINEAR | SGX_NPOT_MIN_LINEAR))))) ||
-           ((so->npot & (SGX_NPOT_S_MIRROR_ONCE | SGX_NPOT_T_MIRROR_ONCE)) &&
-            psp2sgx_view_strided(v)) ||
-           (so->npot & (SGX_NPOT_S_BORDER | SGX_NPOT_T_BORDER)))) {
-         key->tex.npot_wrap[unit] = so->npot | (psp2sgx_view_strided(v) ? SGX_NPOT_STRIDED : 0);
-         key->tex.tex3d_lod[unit] = (uint8_t)(so->lod_lo | (15 - so->lod_hi) << 4);
+       * a mipmapped read of a non-power-of-two 2D texture or array (the
+       * hardware derives LOD from the floor power-of-two size), any wrapped
+       * read of a strided view (the hardware's mirror clamp wraps the
+       * others), or a read with a border (sgx_nir.c lower_npot_wrap) */
+      if (v && so && (v->target == PIPE_TEXTURE_2D || v->target == PIPE_TEXTURE_2D_ARRAY)) {
+         const unsigned bw = u_minify(v->texture->width0, v->u.tex.first_level);
+         const unsigned bh = u_minify(v->texture->height0, v->u.tex.first_level);
+         const bool npot_dim = !util_is_power_of_two_nonzero(bw) ||
+                               !util_is_power_of_two_nonzero(bh);
+         const bool npot_mip = npot_dim && so->use_mips &&
+                               v->u.tex.last_level > v->u.tex.first_level;
+
+         if (npot_mip ||
+             ((so->npot & (SGX_NPOT_S_REPEAT | SGX_NPOT_S_MIRROR | SGX_NPOT_T_REPEAT |
+                           SGX_NPOT_T_MIRROR)) &&
+              (psp2sgx_view_strided(v) ||
+               (npot_dim && (so->npot & (SGX_NPOT_MAG_LINEAR | SGX_NPOT_MIN_LINEAR))))) ||
+             ((so->npot & (SGX_NPOT_S_MIRROR_ONCE | SGX_NPOT_T_MIRROR_ONCE)) &&
+              psp2sgx_view_strided(v)) ||
+             (so->npot & (SGX_NPOT_S_BORDER | SGX_NPOT_T_BORDER))) {
+            key->tex.npot_wrap[unit] = so->npot | (psp2sgx_view_strided(v) ? SGX_NPOT_STRIDED : 0);
+            key->tex.tex3d_lod[unit] = (uint8_t)(so->lod_lo | (15 - so->lod_hi) << 4);
+         }
       }
    }
    u_foreach_bit(unit, prog->tex_units) {
@@ -245,7 +254,11 @@ fs_tint_is_unorm(struct psp2sgx_context *ctx)
    if (!ctx->fs || ctx->fs->tint_uniform_slot < 0)
       return false;
    const struct psp2sgx_constbuf *cb = &ctx->constbuf[1][0];
-   const unsigned base = (unsigned)ctx->fs->tint_uniform_slot * 4u;
+   const unsigned enc = (unsigned)ctx->fs->tint_uniform_slot;
+   const bool splat = (enc & 0x1000u) != 0;
+   const unsigned slot = enc & 0xffu;
+   const unsigned comp = (enc >> 8) & 3u;
+   const unsigned base = slot * 4u;
    const float *consts = NULL;
    unsigned num_consts = 0;
 
@@ -261,6 +274,12 @@ fs_tint_is_unorm(struct psp2sgx_context *ctx)
          consts = (const float *)(map + cb->offset);
          num_consts = cb->size / 4u;
       }
+   }
+   if (splat) {
+      if (!consts || base + comp >= num_consts)
+         return false;
+      const float f = consts[base + comp];
+      return f >= 0.0f && f <= 1.0f;
    }
    if (!consts || base + 4u > num_consts)
       return false;
@@ -785,17 +804,29 @@ build_sa(struct psp2sgx_context *ctx, struct psp2sgx_job *job,
          break;
       }
       case SGX_SA_UNIFORM_U8888: {
-         const unsigned base = w->value * 4u;
+         const bool splat = (w->value & 0x1000u) != 0;
+         const unsigned base = (w->value & 0xffu) * 4u;
          uint32_t packed = 0;
 
-         for (unsigned c = 0; c < 4u; c++) {
-            float f = (base + c < num_consts) ? consts[base + c] : 0.0f;
+         if (splat) {
+            const unsigned comp = (w->value >> 8) & 3u;
+            float f = (base + comp < num_consts) ? consts[base + comp] : 0.0f;
 
             if (!(f > 0.0f))
                f = 0.0f;
             else if (f > 1.0f)
                f = 1.0f;
-            packed |= (uint32_t)(f * 255.0f + 0.5f) << (8u * c);
+            packed = (uint32_t)(f * 255.0f + 0.5f) * 0x01010101u;
+         } else {
+            for (unsigned c = 0; c < 4u; c++) {
+               float f = (base + c < num_consts) ? consts[base + c] : 0.0f;
+
+               if (!(f > 0.0f))
+                  f = 0.0f;
+               else if (f > 1.0f)
+                  f = 1.0f;
+               packed |= (uint32_t)(f * 255.0f + 0.5f) << (8u * c);
+            }
          }
          v.u = packed;
          break;
@@ -1896,13 +1927,21 @@ draw_vbo(struct pipe_context *pctx, const struct pipe_draw_info *info,
       gs_draw(ctx, info, indirect, draw);
       return;
    }
-   /* vertex feedback of a strip or fan (ES 3.2): captured as its primitives' list */
+   /* vertex feedback or flat shading of a strip or fan (ES 3.2): converted to a list so
+    * provoking-vertex flat outputs (flat_prim) and transform feedback see whole primitives */
    const bool xfb_list = ctx->num_so_targets && ctx->vs && ctx->vs->xfb_buffers &&
                          info->mode != MESA_PRIM_POINTS && info->mode != MESA_PRIM_LINES &&
                          info->mode != MESA_PRIM_TRIANGLES;
+   const bool flat_list = ctx->fs && ctx->fs->flat_mask && !ctx->dispatching && !indirect &&
+                          (info->mode == MESA_PRIM_TRIANGLE_STRIP ||
+                           info->mode == MESA_PRIM_TRIANGLE_FAN);
+   const bool big_fan = !info->index_size && !ctx->dispatching && !indirect &&
+                        info->mode == MESA_PRIM_TRIANGLE_FAN &&
+                        draw->count > PSP2SGX_SEQ_INDICES;
 
-   if (!prim_supported(info->mode) || xfb_list) {
-      struct primconvert_context *pc = xfb_list ? ctx->primconvert_lists : ctx->primconvert;
+   if (!prim_supported(info->mode) || xfb_list || flat_list || big_fan) {
+      struct primconvert_context *pc = (xfb_list || flat_list || big_fan) ? ctx->primconvert_lists
+                                                                          : ctx->primconvert;
 
       util_primconvert_save_rasterizer_state(pc, &ctx->rasterizer->base);
       util_primconvert_draw_vbo(pc, info, drawid_offset, indirect, draws, num_draws);

@@ -7536,30 +7536,43 @@ Tx::FindPdsTex()
             nir_alu_instr *alu = nir_instr_as_alu(nir_def_instr(out_def));
             if (alu->op == nir_op_fmul && alu->def.num_components == 4 &&
                 alu->def.bit_size == 32) {
-               bool id_swz = true;
-               for (unsigned c = 0; c < 4; c++)
-                  id_swz &= (alu->src[0].swizzle[c] == c && alu->src[1].swizzle[c] == c);
-               for (unsigned side = 0; side < 2 && id_swz; side++) {
+               for (unsigned side = 0; side < 2; side++) {
                   if (alu->src[side].src.ssa != &sole_tex->def)
+                     continue;
+                  bool tex_id = true;
+                  for (unsigned c = 0; c < 4; c++)
+                     tex_id &= (alu->src[side].swizzle[c] == c);
+                  if (!tex_id)
                      continue;
                   nir_instr *ui = nir_def_instr(alu->src[1 - side].src.ssa);
                   if (ui->type != nir_instr_type_intrinsic)
                      continue;
                   nir_intrinsic_instr *uin = nir_instr_as_intrinsic(ui);
-                  if (uin->intrinsic == nir_intrinsic_load_uniform &&
-                      uin->num_components == 4 && uin->def.bit_size == 32 &&
-                      nir_src_is_const(uin->src[0])) {
-                     const unsigned slot =
-                        static_cast<unsigned>(nir_intrinsic_base(uin)) + nir_src_as_uint(uin->src[0]);
-                     if (slot < 256) {
-                        fs_pds[0].raw = true;
-                        fs_pds[0].f16 = false;
-                        sh->pds_tex_raw = true;
-                        sh->pds_tex_f16 = false;
-                        pds_raw_fast = true;
-                        pds_raw_tint_slot = static_cast<int>(slot);
-                        return;
-                     }
+                  if (uin->intrinsic != nir_intrinsic_load_uniform ||
+                      uin->def.bit_size != 32 || !nir_src_is_const(uin->src[0]))
+                     continue;
+                  const unsigned slot =
+                     static_cast<unsigned>(nir_intrinsic_base(uin)) + nir_src_as_uint(uin->src[0]);
+                  if (slot >= 256)
+                     continue;
+                  const uint8_t *uswz = alu->src[1 - side].swizzle;
+                  int enc = -1;
+                  if (uin->num_components == 4 &&
+                      uswz[0] == 0 && uswz[1] == 1 && uswz[2] == 2 && uswz[3] == 3) {
+                     enc = static_cast<int>(slot);
+                  } else if (uswz[0] == uswz[1] && uswz[0] == uswz[2] && uswz[0] == uswz[3]) {
+                     const unsigned comp = nir_intrinsic_component(uin) + uswz[0];
+                     if (comp < 4)
+                        enc = static_cast<int>(0x1000u | (comp << 8) | slot);
+                  }
+                  if (enc >= 0) {
+                     fs_pds[0].raw = true;
+                     fs_pds[0].f16 = false;
+                     sh->pds_tex_raw = true;
+                     sh->pds_tex_f16 = false;
+                     pds_raw_fast = true;
+                     pds_raw_tint_slot = enc;
+                     return;
                   }
                }
             }
@@ -11202,16 +11215,46 @@ sgx_compile(struct nir_shader *s, const struct sgx_key *key,
          if (key->fs.clip_dist_mask)
             sgx_nir_lower_fs_clip_dist(s, key->fs.clip_dist_mask);
       }
-      sgx_nir_lower_query_lod(s, key);
-      sgx_nir_lower_ms(s, key);
-      sgx_nir_lower_gather(s, key);
-      sgx_nir_lower_const_tex_size(s, key);
-      sgx_nir_lower_cube_layers(s, key);
-      sgx_nir_lower_npot_wrap(s, key);
-      sgx_nir_lower_tex3d(s, key);
-      sgx_nir_round_lod(s, key);
-      sgx_nir_lower_tex_state(s, key);
-      sgx_nir_lower_buffer_textures(s, key);
+      bool has_tex = false, has_query_lod = false, has_ms = false, has_gather = false;
+      bool has_cube = false, has_buf_tex = false;
+      nir_foreach_function_impl(impl, s) {
+         nir_foreach_block(block, impl) {
+            nir_foreach_instr(instr, block) {
+               if (instr->type != nir_instr_type_tex)
+                  continue;
+               const nir_tex_instr *tex = nir_instr_as_tex(instr);
+               has_tex = true;
+               if (tex->op == nir_texop_lod)
+                  has_query_lod = true;
+               else if (tex->op == nir_texop_tg4)
+                  has_gather = true;
+               if (tex->sampler_dim == GLSL_SAMPLER_DIM_MS)
+                  has_ms = true;
+               else if (tex->sampler_dim == GLSL_SAMPLER_DIM_CUBE)
+                  has_cube = true;
+               else if (tex->sampler_dim == GLSL_SAMPLER_DIM_BUF)
+                  has_buf_tex = true;
+            }
+         }
+      }
+      if (has_tex) {
+         if (has_query_lod)
+            sgx_nir_lower_query_lod(s, key);
+         if (has_ms)
+            sgx_nir_lower_ms(s, key);
+         if (has_gather)
+            sgx_nir_lower_gather(s, key);
+         if (key->gxp_mode)
+            sgx_nir_lower_const_tex_size(s, key);
+         if (has_cube)
+            sgx_nir_lower_cube_layers(s, key);
+         sgx_nir_lower_npot_wrap(s, key);
+         sgx_nir_lower_tex3d(s, key);
+         sgx_nir_round_lod(s, key);
+         sgx_nir_lower_tex_state(s, key);
+         if (has_buf_tex)
+            sgx_nir_lower_buffer_textures(s, key);
+      }
       sgx_nir_saturate_int_targets(s, key);
       if (key->stage == SGX_STAGE_FRAGMENT && s->info.num_images) {
          sh->num_images = MIN2(s->info.num_images, SGX_MAX_IMAGES);
