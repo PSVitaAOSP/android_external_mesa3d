@@ -571,7 +571,7 @@ dump_variant(const struct psp2sgx_program *prog, const struct nir_shader *nir,
 
 /* A compiled variant's flat form: everything the draws and the upload read,
  * without the debug listing. Bump the version when the layout changes. */
-#define SHADER_CACHE_VERSION 5
+#define SHADER_CACHE_VERSION 6
 
 static void
 shader_serialize(struct blob *b, const struct sgx_shader *sh)

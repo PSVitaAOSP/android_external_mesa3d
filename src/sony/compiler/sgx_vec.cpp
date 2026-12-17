@@ -529,6 +529,7 @@ private:
    std::vector<GxpPdsEntry> gxp_pds;
    int GxpPdsIndex(const nir_tex_instr *tex) const;
    int loc_map[64];
+   bool loc_f16[64] = {};
    int out_map[64];
    int color_all = -1;          /* gl_FragColor's location: it writes every target */
    uint8_t uniform_comps[256] = {};
@@ -5475,6 +5476,7 @@ Tx::Intrinsic(nir_intrinsic_instr *in)
          if (loc >= 64 || loc_map[loc] < 0)
             Refuse("fragment input without an iterator");
          r.reg = Reg::Pa(static_cast<uint8_t>(loc_map[loc]));
+         r.f16 = loc_f16[loc];
          for (unsigned c = 0; c < 4; c++)
             r.swz[c] = static_cast<Ch>(comp + (c < in->num_components ? c : 0));
       }
@@ -6893,8 +6895,10 @@ VaryingWords(const nir_variable *var)
 void
 Tx::SetupIo()
 {
-   for (unsigned i = 0; i < 64; i++)
+   for (unsigned i = 0; i < 64; i++) {
       loc_map[i] = out_map[i] = -1;
+      loc_f16[i] = false;
+   }
    for (unsigned i = 0; i < 256; i++)
       uniform_sa[i] = -1;
 
@@ -6961,7 +6965,22 @@ Tx::SetupIo()
    } else if (key->stage == SGX_STAGE_FRAGMENT) {
       /* Emit all used varyings as USE iterators first, then all PDS-issued
        * texels in fs_pds[] order. */
+      static int douti_f16_mode = -1;
+      if (douti_f16_mode < 0) {
+         const char *env = getenv("SGX_DOUTI_F16");
+         if (!env || env[0] == '\0' || strcmp(env, "1") == 0)
+            douti_f16_mode = 1;
+         else if (strcmp(env, "2") == 0 || strcmp(env, "force") == 0)
+            douti_f16_mode = 2;
+         else
+            douti_f16_mode = 0;
+      }
       uint64_t read_locs = 0;
+      bool loc_f16_ok[64];
+      bool loc_store_out[64] = {};
+      uint8_t loc_var_count[64] = {};
+      std::fill_n(loc_f16_ok, 64, true);
+      const bool u8_color_out = key->fs.color_fmt == SGX_COLOR_U8888 && !DirectTargets();
       nir_foreach_block(block, nir_shader_get_entrypoint(s)) {
          nir_foreach_instr(instr, block) {
             if (instr->type != nir_instr_type_intrinsic)
@@ -6970,10 +6989,42 @@ Tx::SetupIo()
             if (in->intrinsic == nir_intrinsic_load_input) {
                const unsigned l = static_cast<unsigned>(nir_intrinsic_base(in)) +
                                   ConstOffset(&in->src[0]);
-               if (l < 64)
+               if (l < 64) {
                   read_locs |= 1ull << l;
+                  if (in->def.bit_size == 16)
+                     continue;
+                  if (in->def.bit_size != 32 || list_is_empty(&in->def.uses)) {
+                     loc_f16_ok[l] = false;
+                     continue;
+                  }
+                  nir_foreach_use_including_if(src, &in->def) {
+                     if (nir_src_is_if(src)) {
+                        loc_f16_ok[l] = false;
+                        break;
+                     }
+                     nir_instr *ui = nir_src_use_instr(src);
+                     if (ui->type == nir_instr_type_alu) {
+                        const nir_op op = nir_instr_as_alu(ui)->op;
+                        if (op != nir_op_f2f16 && op != nir_op_f2f16_rtne &&
+                            op != nir_op_f2f16_rtz) {
+                           loc_f16_ok[l] = false;
+                           break;
+                        }
+                     } else if (u8_color_out && ui->type == nir_instr_type_intrinsic &&
+                                nir_instr_as_intrinsic(ui)->intrinsic == nir_intrinsic_store_output) {
+                        loc_store_out[l] = true;
+                     } else {
+                        loc_f16_ok[l] = false;
+                        break;
+                     }
+                  }
+               }
             }
          }
+      }
+      nir_foreach_shader_in_variable(var, s) {
+         if (var->data.driver_location < 64)
+            loc_var_count[var->data.driver_location]++;
       }
       int var_idx[64];
       std::fill_n(var_idx, 64, -1);
@@ -6997,6 +7048,7 @@ Tx::SetupIo()
 
          sh->varyings[vi].slot = static_cast<uint8_t>(slot);
          sh->varyings[vi].components = words;
+         sh->varyings[vi].f16 = 0;
          sh->num_varying_words += words;
          sh->num_varyings++;
          var_idx[loc] = static_cast<int>(vi);
@@ -7006,9 +7058,22 @@ Tx::SetupIo()
             is_pds_loc |= (pe.loc == loc);
          const bool use = !is_pds_loc || ((read_locs & (1ull << loc)) != 0);
          if (use) {
+            const bool is_float_vec = glsl_type_is_vector_or_scalar(var->type) &&
+                                      glsl_type_is_float(glsl_get_scalar_type(var->type));
+            const bool f16_prec = var->data.precision == GLSL_PRECISION_MEDIUM ||
+                                  var->data.precision == GLSL_PRECISION_LOW;
+            const bool use_f16 = douti_f16_mode > 0 &&
+                                 words == 4 && slot != VARYING_SLOT_POS &&
+                                 var->data.location_frac == 0 && loc_var_count[loc] == 1 &&
+                                 is_float_vec && var->data.interpolation != INTERP_MODE_FLAT &&
+                                 (read_locs & (1ull << loc)) != 0 &&
+                                 (douti_f16_mode == 2 ||
+                                  (loc_f16_ok[loc] && (!loc_store_out[loc] || f16_prec)));
+            sh->varyings[vi].f16 = use_f16 ? 1 : 0;
+            loc_f16[loc] = use_f16;
             sh->pds_varying_used_mask |= 1u << vi;
             loc_map[loc] = static_cast<int>(sh->num_pa_issued);
-            sh->num_pa_issued += words;
+            sh->num_pa_issued += use_f16 ? 2 : words;
          }
       }
       nir_foreach_shader_out_variable(var, s) {

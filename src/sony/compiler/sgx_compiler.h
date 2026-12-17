@@ -536,6 +536,7 @@ struct sgx_key {
 struct sgx_varying {
    uint8_t slot;
    uint8_t components;
+   uint8_t f16;
 };
 
 #define SGX_MAX_PDS_TEX 8
