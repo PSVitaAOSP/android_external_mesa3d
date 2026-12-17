@@ -1266,32 +1266,34 @@ scene_free(struct psp2sgx_scene *sc)
 void
 psp2sgx_render_context_fini(struct psp2sgx_context *ctx)
 {
-   if (ctx->scene)
-      scene_free(ctx->scene);
-   ctx->scene = NULL;
+   for (unsigned i = 0; i < ARRAY_SIZE(ctx->scenes); i++) {
+      if (ctx->scenes[i])
+         scene_free(ctx->scenes[i]);
+      ctx->scenes[i] = NULL;
+   }
 }
 
 /* The context's scene memory, big enough for the tiling: one BO in the
  * kernel's scene heap, which the requestor base the kernel writes lies
  * below, holding per core the region headers, one more region block for
  * ISP_ZLS_EXTZ_RGN_BASE, per core the tail pointer cache, and the
- * background object records.  The parameter buffer is the kernel's, one
- * for every context, as Sony's (psp2sgx_pb.c).  Sony points every core's
- * EXTZ region base at a region block other than the one rendered (a:
- * shell register trace, every render), never at 0. */
+ * background object records.  Ping-ponged across two scene buffers so the
+ * next render's TA does not collide with the previous render's 3D in flight. */
 static struct psp2sgx_scene *
 get_scene(struct psp2sgx_context *ctx, const struct tiling *t)
 {
    struct psp2sgx_screen *screen = ctx->screen;
-   struct psp2sgx_scene *sc = ctx->scene;
+   const unsigned slot = ctx->scene_idx;
+   struct psp2sgx_scene *sc = ctx->scenes[slot];
    uint32_t size, off, i;
    char *map;
 
+   ctx->scene_idx = (slot + 1) % ARRAY_SIZE(ctx->scenes);
    if (sc && sc->rgn_size >= t->rgn_size && sc->tpc_size >= t->tpc_size)
       return sc;
    if (sc)
       scene_free(sc);           /* jobs that used it hold its BO */
-   ctx->scene = NULL;
+   ctx->scenes[slot] = NULL;
 
    sc = CALLOC_STRUCT(psp2sgx_scene);
    if (!sc)
@@ -1327,7 +1329,7 @@ get_scene(struct psp2sgx_context *ctx, const struct tiling *t)
    /* the tail pointer caches start zeroed (a); the region headers are
     * written by TE_RGNHDR_INIT (c) */
    memset(map + NUM_CORES * t->rgn_size, 0, t->rgn_size + NUM_CORES * t->tpc_size);
-   ctx->scene = sc;
+   ctx->scenes[slot] = sc;
    return sc;
 }
 
@@ -1349,7 +1351,7 @@ get_bg_slot(struct psp2sgx_scene *sc)
 void
 psp2sgx_render_submitted(struct psp2sgx_job *job, int fence_fd)
 {
-   struct psp2sgx_scene *sc = job->ctx->scene;
+   struct psp2sgx_scene *sc = job->scene;
 
    if (!sc || fence_fd < 0)
       return;
@@ -1623,6 +1625,7 @@ psp2sgx_render_emit(struct psp2sgx_job *job, struct util_dynarray *ops)
    sc = get_scene(ctx, &t);
    if (!sc)
       return false;
+   job->scene = sc;
    psp2sgx_job_add_bo(job, sc->bo, true);
    psp2sgx_job_add_bo(job, st->chunk[0], false);
    psp2sgx_job_add_bo(job, st->chunk[1], false);

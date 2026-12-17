@@ -184,7 +184,8 @@ struct psp2sgx_job {
     * keep loading for this job, then mark cbuf color_invalid for the next job */
    bool color_invalidate_after;
 
-   /* the scene's background record slot the render uses, or -1 */
+   /* the scene and background record slots the render uses, or NULL / -1 */
+   struct psp2sgx_scene *scene;
    int bg_slot, bg_slot2;       /* the background records' slots (bg_slot2: the reload) */
 
    /* per-job draw PDS / MTE state packet memoization */

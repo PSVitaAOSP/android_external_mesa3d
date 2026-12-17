@@ -2700,6 +2700,14 @@ batch_independent_tex(nir_shader *s)
       return false;
 
    nir_foreach_block(block, impl) {
+      /* Do not hoist/batch 4 texel fetches inside a cold dont_flatten branch
+       * (e.g. the 1-texel NPOT seam fallback): keeping 4 vec4 results live at
+       * once inflates whole-shader num_temps and cuts occupancy on the hot path. */
+      if (block->cf_node.parent &&
+          block->cf_node.parent->type == nir_cf_node_if &&
+          nir_cf_node_as_if(block->cf_node.parent)->control ==
+             nir_selection_control_dont_flatten)
+         continue;
       unsigned idx = 1;
       nir_foreach_instr(instr, block)
          instr->index = idx++;
@@ -4041,22 +4049,21 @@ border_mix(nir_builder *b, uint16_t k, nir_def *border, nir_def *i, nir_def *j, 
 }
 
 /*
- * One level of a non-power-of-two texture at (s, t): the level's size
- * floor(size0 / 2^level), the nearest texel or the four around (s, t)
- * wrapped and mixed. `linear` picks between them where the filters differ
- * (NULL: as `all_linear`); off is a texel offset or NULL.
+ * Software 4-tap (or 1-tap nearest) read of one level of a non-power-of-two
+ * texture at (s, t): the level's size floor(size0 / 2^level), the nearest
+ * texel or the four around (s, t) wrapped and mixed.
  */
 static nir_def *
-npot_level_read(nir_builder *b, nir_tex_instr *tex, uint16_t k, nir_def *st, nir_def *off,
-                nir_def *layer, nir_def *level, nir_def *size0, nir_def *linear, bool all_linear,
-                nir_def *cmp, nir_def *border)
+npot_level_read_sw(nir_builder *b, nir_tex_instr *tex, uint16_t k, nir_def *st, nir_def *off,
+                   nir_def *layer, nir_def *level, nir_def *size0, nir_def *linear,
+                   bool all_linear, nir_def *cmp, nir_def *border)
 {
    const enum sgx_wrap ws = npot_axis_wrap(k, false), wt = npot_axis_wrap(k, true);
    nir_def *w = level_size(b, nir_channel(b, size0, 0), level);
    nir_def *h = level_size(b, nir_channel(b, size0, 1), level);
    nir_def *u = nir_fmul(b, nir_channel(b, st, 0), w);
    nir_def *v = nir_fmul(b, nir_channel(b, st, 1), h);
-   nir_def *iu, *jv, *in, *jn, *i0, *j0, *i1, *j1, *fu, *fv, *t00, *t10, *t01, *t11;
+   nir_def *iu, *jv, *in, *jn, *i0, *j0, *i1, *j1, *fu, *fv, *t00, *t10, *row0, *t01, *t11, *row1;
    /* a border's indices unwrapped (border_mix): kept only where there is one, so a read
     * without wraps its indices once, before the nearest texel's pick (DevKit vk16: the
     * picks between unwrapped indices took 72 registers where these took 62, and the
@@ -4107,15 +4114,124 @@ npot_level_read(nir_builder *b, nir_tex_instr *tex, uint16_t k, nir_def *st, nir
       fu = nir_bcsel(b, on, fu, nir_imm_float(b, 0.0f));
       fv = nir_bcsel(b, on, fv, nir_imm_float(b, 0.0f));
    }
+   /* Reduce row0 before fetching row1 to keep peak live registers low. */
    t00 = border_mix(b, k, border, bi0, bj0, w, h,
                     texel_read(b, tex, i0, j0, w, h, layer, level, cmp));
    t10 = border_mix(b, k, border, bi1, bj0, w, h,
                     texel_read(b, tex, i1, j0, w, h, layer, level, cmp));
+   row0 = lerp(b, t00, t10, fu);
    t01 = border_mix(b, k, border, bi0, bj1, w, h,
                     texel_read(b, tex, i0, j1, w, h, layer, level, cmp));
    t11 = border_mix(b, k, border, bi1, bj1, w, h,
                     texel_read(b, tex, i1, j1, w, h, layer, level, cmp));
-   return lerp(b, lerp(b, t00, t10, fu), lerp(b, t01, t11, fu), fv);
+   row1 = lerp(b, t01, t11, fu);
+   return lerp(b, row0, row1, fv);
+}
+
+static nir_def *
+npot_hw_txl(nir_builder *b, nir_tex_instr *tex, nir_def *st, nir_def *level)
+{
+   nir_tex_instr *hw = nir_tex_instr_create(b->shader, 2);
+
+   hw->op = nir_texop_txl;
+   hw->sampler_dim = tex->sampler_dim;
+   hw->dest_type = tex->dest_type;
+   hw->texture_index = tex->texture_index;
+   hw->sampler_index = tex->sampler_index;
+   hw->coord_components = 2;
+   hw->src[0] = nir_tex_src_for_ssa(nir_tex_src_coord, st);
+   hw->src[1] = nir_tex_src_for_ssa(nir_tex_src_lod, level);
+   nir_def_init(&hw->instr, &hw->def, 4, 32);
+   nir_builder_instr_insert(b, &hw->instr);
+   return &hw->def;
+}
+
+/*
+ * One level of a non-power-of-two texture at (s, t): uses hardware bilinear
+ * txl(st, level) for CLAMP_TO_EDGE and for interior pixels of REPEAT/MIRROR
+ * (branching on the 1-texel wrap seam at the level's w x h dimensions).
+ */
+static nir_def *
+npot_level_read(nir_builder *b, nir_tex_instr *tex, uint16_t k, nir_def *st, nir_def *off,
+                nir_def *layer, nir_def *level, nir_def *size0, nir_def *linear, bool all_linear,
+                nir_def *cmp, nir_def *border)
+{
+   if (all_linear && !cmp && !off && !layer && !border &&
+       !(k & (SGX_NPOT_STRIDED | SGX_NPOT_S_MIRROR_ONCE | SGX_NPOT_T_MIRROR_ONCE))) {
+      const bool wrap_s = (k & (SGX_NPOT_S_REPEAT | SGX_NPOT_S_MIRROR)) != 0;
+      const bool wrap_t = (k & (SGX_NPOT_T_REPEAT | SGX_NPOT_T_MIRROR)) != 0;
+
+      if (!wrap_s && !wrap_t)
+         return npot_hw_txl(b, tex, st, level);
+
+      nir_def *on_seam = nir_imm_false(b);
+      if (wrap_s) {
+         nir_def *w = level_size(b, nir_channel(b, size0, 0), level);
+         nir_def *fs = nir_ffract(b, nir_channel(b, st, 0));
+         nir_def *hs = nir_fdiv(b, nir_imm_float(b, 0.52f), w);
+         on_seam = nir_ior(b, on_seam,
+                           nir_ior(b, nir_flt(b, fs, hs),
+                                   nir_flt(b, nir_fsub(b, nir_imm_float(b, 1.0f), hs), fs)));
+      }
+      if (wrap_t) {
+         nir_def *h = level_size(b, nir_channel(b, size0, 1), level);
+         nir_def *ft = nir_ffract(b, nir_channel(b, st, 1));
+         nir_def *ht = nir_fdiv(b, nir_imm_float(b, 0.52f), h);
+         on_seam = nir_ior(b, on_seam,
+                           nir_ior(b, nir_flt(b, ft, ht),
+                                   nir_flt(b, nir_fsub(b, nir_imm_float(b, 1.0f), ht), ft)));
+      }
+      nir_if *nif = nir_push_if(b, on_seam);
+      nif->control = nir_selection_control_dont_flatten;
+      nir_def *seam_val = npot_level_read_sw(b, tex, k, st, NULL, NULL, level, size0, NULL, true,
+                                             NULL, NULL);
+      nir_push_else(b, nif);
+      nir_def *hw_val = npot_hw_txl(b, tex, st, level);
+      nir_pop_if(b, nif);
+      return nir_if_phi(b, seam_val, hw_val);
+   }
+   return npot_level_read_sw(b, tex, k, st, off, layer, level, size0, linear, all_linear, cmp,
+                             border);
+}
+
+/* Match sgx_vec.cpp PdsTexInput(): true when a 2D FS nir_texop_tex can be
+ * promoted to a non-dependent hardware PDS DOUTT (F16) read. */
+static bool
+npot_pds_tex_eligible(nir_shader *s, const struct sgx_key *key, nir_tex_instr *tex, nir_def *coord)
+{
+   if (s->info.stage != MESA_SHADER_FRAGMENT || tex->op != nir_texop_tex ||
+       tex->sampler_dim != GLSL_SAMPLER_DIM_2D || tex->is_array || tex->is_shadow ||
+       tex->texture_index >= SGX_MAX_SAMPLERS ||
+       key->tex.tex_kind[tex->texture_index] > SGX_TEX_WIDE)
+      return false;
+   nir_instr *p = nir_def_instr(coord);
+   if (p->type == nir_instr_type_alu) {
+      nir_alu_instr *alu = nir_instr_as_alu(p);
+      nir_def *from = alu->src[0].src.ssa;
+      if (alu->op == nir_op_mov && alu->src[0].swizzle[0] == 0 &&
+          alu->src[0].swizzle[1] == 1) {
+         p = nir_def_instr(from);
+      } else if (alu->op == nir_op_vec2 && alu->src[1].src.ssa == from &&
+                 alu->src[0].swizzle[0] == 0 && alu->src[1].swizzle[0] == 1) {
+         p = nir_def_instr(from);
+      } else {
+         return false;
+      }
+   }
+   if (p->type != nir_instr_type_intrinsic)
+      return false;
+   nir_intrinsic_instr *in = nir_instr_as_intrinsic(p);
+   if (in->intrinsic != nir_intrinsic_load_input || nir_intrinsic_component(in) != 0 ||
+       in->num_components < 2 || !nir_src_is_const(in->src[0]))
+      return false;
+   const unsigned loc = (unsigned)nir_intrinsic_base(in) + nir_src_as_uint(in->src[0]);
+   nir_foreach_shader_in_variable(var, s) {
+      if (var->data.driver_location == loc)
+         return var->data.location != VARYING_SLOT_POS &&
+                var->data.location != VARYING_SLOT_PNTC &&
+                var->data.location != VARYING_SLOT_FACE;
+   }
+   return false;
 }
 
 /*
@@ -4189,10 +4305,12 @@ lower_npot_wrap_instr(nir_builder *b, nir_tex_instr *tex, void *data)
    /* Single-level non-strided non-border LINEAR NPOT texture with REPEAT/MIRROR:
     * hardware bilinear filtering on TEX_TYPE_LINEAR is exact on every interior pixel
     * and only mis-blends along the 1-texel wrap seam (textures.md). Branch on the
-    * seam so ~99% of pixels take 1 hardware bilinear SMP instead of 4 point reads. */
+    * seam so ~99% of pixels take 1 hardware bilinear read (or a zero-latency PDS
+    * non-dependent F16 DOUTT when sampled directly from a varying) instead of 4 point reads. */
    if (all_linear && !cmp && !off && !tex->is_array &&
        !(k & (SGX_NPOT_S_BORDER | SGX_NPOT_T_BORDER | SGX_NPOT_STRIDED |
-              SGX_NPOT_MIP_NEAREST | SGX_NPOT_MIP_LINEAR)) &&
+              SGX_NPOT_MIP_NEAREST | SGX_NPOT_MIP_LINEAR |
+              SGX_NPOT_S_MIRROR_ONCE | SGX_NPOT_T_MIRROR_ONCE)) &&
        (tex->op == nir_texop_tex || tex->op == nir_texop_txl)) {
       nir_def *on_seam = nir_imm_false(b);
 
@@ -4210,24 +4328,31 @@ lower_npot_wrap_instr(nir_builder *b, nir_tex_instr *tex, void *data)
                                     nir_flt(b, nir_fsub(b, nir_imm_float(b, 1.0f), ht), ft));
          on_seam = nir_ior(b, on_seam, st_seam);
       }
+      const bool pds_ok = npot_pds_tex_eligible(b->shader, key, tex, coord);
       nir_if *nif = nir_push_if(b, on_seam);
       nif->control = nir_selection_control_dont_flatten;
-      nir_def *seam_val = npot_level_read(b, tex, k, st, NULL, NULL,
-                                          nir_imm_float(b, 0.0f), size, NULL, true, NULL, NULL);
+      nir_def *seam_val = npot_level_read_sw(b, tex, k, st, NULL, NULL,
+                                             nir_imm_float(b, 0.0f), size, NULL, true, NULL, NULL);
       nir_push_else(b, nif);
-      nir_tex_instr *hw = nir_tex_instr_create(b->shader, 2);
-      hw->op = nir_texop_txl;
-      hw->sampler_dim = tex->sampler_dim;
-      hw->dest_type = tex->dest_type;
-      hw->texture_index = tex->texture_index;
-      hw->sampler_index = tex->sampler_index;
-      hw->coord_components = 2;
-      hw->src[0] = nir_tex_src_for_ssa(nir_tex_src_coord, st);
-      hw->src[1] = nir_tex_src_for_ssa(nir_tex_src_lod, nir_imm_float(b, 0.0f));
-      nir_def_init(&hw->instr, &hw->def, 4, 32);
-      nir_builder_instr_insert(b, &hw->instr);
+      nir_def *hw_val;
+      if (pds_ok) {
+         nir_tex_instr *hw = nir_tex_instr_create(b->shader, 1);
+         hw->op = nir_texop_tex;
+         hw->sampler_dim = tex->sampler_dim;
+         hw->dest_type = tex->dest_type;
+         hw->texture_index = tex->texture_index;
+         hw->sampler_index = tex->sampler_index;
+         hw->coord_components = 2;
+         hw->src[0] = nir_tex_src_for_ssa(nir_tex_src_coord,
+                                          coord->num_components == 2 ? coord : st);
+         nir_def_init(&hw->instr, &hw->def, 4, 32);
+         nir_builder_instr_insert(b, &hw->instr);
+         hw_val = &hw->def;
+      } else {
+         hw_val = npot_hw_txl(b, tex, st, nir_imm_float(b, 0.0f));
+      }
       nir_pop_if(b, nif);
-      res = nir_if_phi(b, seam_val, &hw->def);
+      res = nir_if_phi(b, seam_val, hw_val);
       nir_def_replace(&tex->def, nir_trim_vector(b, res, tex->def.num_components));
       return true;
    }
