@@ -11270,7 +11270,7 @@ sgx_compile(struct nir_shader *s, const struct sgx_key *key,
          if (key->vs.depth_clamp)
             sgx_nir_lower_depth_clamp(s, key->vs.clip_halfz);
          sgx_nir_unpack_attribs(s, key);
-         sgx_nir_split_flat_outputs(s, key->vs.flat_mask);
+         sgx_nir_split_flat_outputs(s, key->vs.flat_mask, key->vs.flat_scalar_mask);
          if (!sgx_nir_provoking_flat_outputs(s, key))
             sgx_nir_listed_vertex(s, key);
       }

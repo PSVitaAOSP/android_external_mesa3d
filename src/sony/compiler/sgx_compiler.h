@@ -408,8 +408,10 @@ struct sgx_key {
           * each placed where nothing is drawn */
          bool compute;
          /* the fragment program's flat varyings (bit n: VAR0 + n), which
-          * go as 16-bit halves (sgx_nir_split_flat_outputs) */
+          * go as 16-bit halves or 11+11+10-bit vec3 chunks for scalars
+          * (sgx_nir_split_flat_outputs) */
          uint32_t flat_mask;
+         uint32_t flat_scalar_mask;
          /* SGX_FLAT_*: the primitives whose last vertex's flat outputs
           * every vertex stores (sgx_nir_provoking_flat_outputs) */
          uint8_t flat_prim;
@@ -746,7 +748,8 @@ bool sgx_nir_lower_cube_layers(struct nir_shader *s, const struct sgx_key *key);
 bool sgx_nir_lower_tex_state(struct nir_shader *s, const struct sgx_key *key);
 bool sgx_nir_saturate_int_targets(struct nir_shader *s, const struct sgx_key *key);
 uint32_t sgx_nir_flat_inputs(struct nir_shader *s);
-bool sgx_nir_split_flat_outputs(struct nir_shader *s, uint32_t mask);
+uint32_t sgx_nir_flat_scalar_inputs(struct nir_shader *s);
+bool sgx_nir_split_flat_outputs(struct nir_shader *s, uint32_t mask, uint32_t scalar_mask);
 bool sgx_nir_provoking_flat_outputs(struct nir_shader *s, const struct sgx_key *key);
 void sgx_nir_listed_vertex(struct nir_shader *s, const struct sgx_key *key);
 /* the flat variants' loads (sgx_nir.c): the index at place p; impl's vertex reads at v */

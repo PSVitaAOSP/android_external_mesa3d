@@ -7,6 +7,8 @@
  * bound (sgxv_pipeline_make); the rasterizer and depth-stencil ones take the dynamic state
  * too, so a draw makes them (sgxv_execute.c).
  */
+#include <stdlib.h>
+
 #include "compiler/nir/nir.h"
 #include "compiler/nir/nir_builder.h"
 #include "util/log.h"
@@ -228,10 +230,21 @@ widen_varying(nir_shader *nir, nir_variable *var, unsigned n)
  * varyings as GL's linker leaves them, an iterator of the last stage's output words each
  * (psp2sgx_draw.c link_varyings). An unwritten input becomes a temporary, and the narrower side
  * of a varying takes the wider side's size */
+static int
+compare_var_location(const void *a, const void *b)
+{
+   const nir_variable *va = *(const nir_variable *const *)a;
+   const nir_variable *vb = *(const nir_variable *const *)b;
+
+   return (int)va->data.location - (int)vb->data.location;
+}
+
 static void
 link_varyings(nir_shader *prev, nir_shader *fs)
 {
    bool unwritten = false;
+   bool dropped = false;
+   uint64_t fs_read_slots = 0;
 
    nir_foreach_shader_in_variable(in, fs) {
       nir_variable *out = NULL;
@@ -239,6 +252,12 @@ link_varyings(nir_shader *prev, nir_shader *fs)
 
       if (in->data.location < VARYING_SLOT_VAR0)
          continue;
+      const unsigned slots = MAX2(glsl_count_attribute_slots(in->type, false), 1u);
+      for (unsigned s = 0; s < slots; s++) {
+         const unsigned loc = in->data.location + s;
+         if (loc < 64)
+            fs_read_slots |= BITFIELD64_BIT(loc);
+      }
       nir_foreach_shader_out_variable(o, prev)
          if (o->data.location == in->data.location &&
              o->data.location_frac == in->data.location_frac)
@@ -263,6 +282,60 @@ link_varyings(nir_shader *prev, nir_shader *fs)
       nir_fixup_deref_modes(fs);
       NIR_PASS(_, fs, nir_lower_global_vars_to_local);
       NIR_PASS(_, fs, nir_lower_vars_to_ssa);
+   }
+
+   /* Cross-stage dead output elimination: drop user varyings in prev that fs
+    * never reads (e.g. unused f_world_position / f_uv_two / f_material_id),
+    * allowing DCE to eliminate their ALU, SSBO loads, and unused VS inputs. */
+   if (!prev->xfb_info) {
+      nir_foreach_shader_out_variable_safe(o, prev) {
+         if (o->data.location < VARYING_SLOT_VAR0)
+            continue;
+         const unsigned slots = MAX2(glsl_count_attribute_slots(o->type, false), 1u);
+         bool used = false;
+         for (unsigned s = 0; s < slots; s++) {
+            const unsigned loc = o->data.location + s;
+            if (loc >= 64 || (fs_read_slots & BITFIELD64_BIT(loc)))
+               used = true;
+         }
+         if (!used) {
+            o->data.mode = nir_var_shader_temp;
+            dropped = true;
+         }
+      }
+   }
+   if (dropped) {
+      const uint16_t num_ubos = prev->info.num_ubos;
+      const uint16_t num_ssbos = prev->info.num_ssbos;
+      const uint16_t num_textures = prev->info.num_textures;
+      const uint16_t num_images = prev->info.num_images;
+
+      nir_fixup_deref_modes(prev);
+      NIR_PASS(_, prev, nir_lower_global_vars_to_local);
+      NIR_PASS(_, prev, nir_lower_vars_to_ssa);
+      NIR_PASS(_, prev, nir_opt_dce);
+      nir_variable_mode dead_modes = nir_var_shader_out | nir_var_function_temp;
+      if (prev->info.stage == MESA_SHADER_VERTEX)
+         dead_modes |= nir_var_shader_in;
+      NIR_PASS(_, prev, nir_remove_dead_variables, dead_modes, NULL);
+      if (prev->info.stage == MESA_SHADER_VERTEX) {
+         nir_variable *vars[SGX_MAX_ATTRIBS];
+         unsigned n = 0;
+
+         nir_foreach_shader_in_variable(var, prev) {
+            assert(n < SGX_MAX_ATTRIBS);
+            vars[n++] = var;
+         }
+         qsort(vars, n, sizeof(vars[0]), compare_var_location);
+         for (unsigned i = 0; i < n; i++)
+            vars[i]->data.driver_location = i;
+      }
+      nir_assign_io_var_locations(prev, nir_var_shader_out);
+      nir_shader_gather_info(prev, nir_shader_get_entrypoint(prev));
+      prev->info.num_ubos = num_ubos;
+      prev->info.num_ssbos = num_ssbos;
+      prev->info.num_textures = num_textures;
+      prev->info.num_images = num_images;
    }
 }
 

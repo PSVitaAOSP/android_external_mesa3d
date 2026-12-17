@@ -1497,15 +1497,21 @@ split_flat_varyings(nir_shader *s)
 {
    const nir_variable_mode mode = nir_var_shader_in;
    bool progress = false;
+   bool any_scalar = false;
+   uint8_t slot_count[SGX_FLAT_HI_SLOTS] = {0};
 
    if (s->info.stage != MESA_SHADER_FRAGMENT)
       return false;
    /* st assigned the driver locations: the high halves take the next ones */
    unsigned next = 0;
 
-   nir_foreach_variable_with_modes(var, s, mode)
+   nir_foreach_variable_with_modes(var, s, mode) {
       next = MAX2(next, var->data.driver_location +
                         glsl_count_attribute_slots(var->type, false));
+      if (var->data.location >= VARYING_SLOT_VAR0 &&
+          var->data.location < VARYING_SLOT_VAR0 + SGX_FLAT_HI_SLOTS)
+         slot_count[var->data.location - VARYING_SLOT_VAR0]++;
+   }
    nir_foreach_variable_with_modes_safe(var, s, mode) {
       if (var->data.interpolation != INTERP_MODE_FLAT ||
           var->data.location < VARYING_SLOT_VAR0 ||
@@ -1513,6 +1519,21 @@ split_flat_varyings(nir_shader *s)
           !glsl_type_is_vector_or_scalar(var->type) ||
           glsl_get_bit_size(var->type) != 32)
          continue;
+      const unsigned n = var->data.location - VARYING_SLOT_VAR0;
+      if (glsl_get_vector_elements(var->type) == 1 &&
+          var->data.location_frac == 0 && slot_count[n] == 1) {
+         /* Scalar 32-bit flat varying: pack as 11+11+10-bit unsigned chunks
+          * in a single vec3 slot. Each chunk is in [0, 2047], so 16-bit
+          * perspective division error stays within +/-0.125 and fround_even
+          * recovers all 32 bits exactly under arbitrary 3D perspective. */
+         var->type = glsl_vec_type(3);
+         var->data.interpolation = INTERP_MODE_SMOOTH;
+         var->data.precision = GLSL_PRECISION_HIGH;
+         var->data.how_declared = nir_var_hidden;
+         any_scalar = true;
+         progress = true;
+         continue;
+      }
       const struct glsl_type *ft =
          glsl_vector_type(GLSL_TYPE_FLOAT, glsl_get_vector_elements(var->type));
       nir_variable *hi = nir_variable_clone(var, s);
@@ -1521,14 +1542,18 @@ split_flat_varyings(nir_shader *s)
       hi->data.location += SGX_FLAT_HI_SLOTS;
       hi->data.driver_location = next++;
       hi->data.interpolation = INTERP_MODE_SMOOTH;
+      hi->data.precision = GLSL_PRECISION_HIGH;
       nir_shader_add_variable(s, hi);
       var->type = ft;
       var->data.interpolation = INTERP_MODE_SMOOTH;
+      var->data.precision = GLSL_PRECISION_HIGH;
       var->data.how_declared = nir_var_hidden;   /* marks the split ones */
       progress = true;
    }
    if (!progress)
       return false;
+   if (any_scalar)
+      nir_fixup_deref_types(s);
 
    nir_foreach_function_impl(impl, s) {
       nir_builder b = nir_builder_create(impl);
@@ -1549,6 +1574,18 @@ split_flat_varyings(nir_shader *s)
             nir_variable *var = d->var, *hi = flat_hi(s, var, mode);
 
             b.cursor = nir_before_instr(instr);
+            if (!hi) {
+               nir_def *c = nir_load_deref(&b, nir_build_deref_var(&b, var));
+               nir_def *b0 = nir_iand_imm(&b, nir_f2i32(&b, nir_fround_even(&b, nir_channel(&b, c, 0))), 0x7ff);
+               nir_def *b1 = nir_iand_imm(&b, nir_f2i32(&b, nir_fround_even(&b, nir_channel(&b, c, 1))), 0x7ff);
+               nir_def *b2 = nir_iand_imm(&b, nir_f2i32(&b, nir_fround_even(&b, nir_channel(&b, c, 2))), 0x3ff);
+               nir_def *v = nir_ior(&b, nir_ior(&b, b0, nir_ishl_imm(&b, b1, 11)),
+                                    nir_ishl_imm(&b, b2, 22));
+
+               nir_def_rewrite_uses(&in->def, v);
+               nir_instr_remove(instr);
+               continue;
+            }
             nir_def *lo = nir_load_deref(&b, nir_build_deref_var(&b, var));
             nir_def *h = nir_load_deref(&b, nir_build_deref_var(&b, hi));
             /* each half comes as a signed 16-bit value, truncated toward 0
@@ -1591,15 +1628,39 @@ sgx_nir_flat_inputs(nir_shader *s)
    return mask;
 }
 
+/* The subset of sgx_nir_flat_inputs() that are sole scalar variables at their
+ * slot (packed into a single vec3 as 11+11+10-bit chunks). */
+uint32_t
+sgx_nir_flat_scalar_inputs(nir_shader *s)
+{
+   uint32_t mask = 0;
+   uint8_t slot_count[SGX_FLAT_HI_SLOTS] = {0};
+
+   if (s->info.stage != MESA_SHADER_FRAGMENT)
+      return 0;
+   nir_foreach_shader_in_variable(var, s)
+      if (var->data.location >= VARYING_SLOT_VAR0 &&
+          var->data.location < VARYING_SLOT_VAR0 + SGX_FLAT_HI_SLOTS)
+         slot_count[var->data.location - VARYING_SLOT_VAR0]++;
+   nir_foreach_shader_in_variable(var, s) {
+      const int n = var->data.location - VARYING_SLOT_VAR0;
+
+      if (var->data.interpolation == INTERP_MODE_FLAT &&
+          n >= 0 && n < SGX_FLAT_HI_SLOTS && slot_count[n] == 1 &&
+          var->data.location_frac == 0 &&
+          glsl_type_is_scalar(var->type) &&
+          glsl_get_bit_size(var->type) == 32)
+         mask |= 1u << n;
+   }
+   return mask;
+}
+
 /* A vertex variant's outputs at the fragment program's flat locations, as
- * split_flat_varyings splits the inputs: the low 16 bits of each word at
- * the output, the high ones at the location + 16, as floats of the signed
- * 16-bit halves. The iterator keeps 16 significant bits and truncates
- * toward 0 (es3test flatwhich: 0xFFFF arrived as 0xFFFE as an unsigned
- * half): signed, a half's error stays under 0.5, which the fragment side
- * corrects */
+ * split_flat_varyings splits the inputs: scalar locations in scalar_mask are
+ * packed as 11+11+10-bit unsigned chunks in one vec3 slot (exact under 3D
+ * perspective); vector locations split into two signed 16-bit half slots. */
 bool
-sgx_nir_split_flat_outputs(nir_shader *s, uint32_t mask)
+sgx_nir_split_flat_outputs(nir_shader *s, uint32_t mask, uint32_t scalar_mask)
 {
    bool progress = false;
    unsigned next = 0;
@@ -1615,6 +1676,11 @@ sgx_nir_split_flat_outputs(nir_shader *s, uint32_t mask)
       if (n < 0 || n >= SGX_FLAT_HI_SLOTS || !(mask & (1u << n)) ||
           !glsl_type_is_vector_or_scalar(var->type))
          continue;
+      if (scalar_mask & (1u << n)) {
+         var->type = glsl_vec_type(3);
+         progress = true;
+         continue;
+      }
       const struct glsl_type *ft =
          glsl_vector_type(GLSL_TYPE_FLOAT, glsl_get_vector_elements(var->type));
       nir_variable *hi = nir_variable_clone(var, s);
@@ -1644,6 +1710,31 @@ sgx_nir_split_flat_outputs(nir_shader *s, uint32_t mask)
 
             if (n < 0 || n >= SGX_FLAT_HI_SLOTS || !(mask & (1u << n)))
                continue;
+            if (scalar_mask & (1u << n)) {
+               const unsigned comp = nir_intrinsic_component(in);
+               const unsigned wmask = nir_intrinsic_write_mask(in);
+
+               if (comp == 0 && (wmask & 1)) {
+                  nir_def *v = nir_channel(&b, in->src[0].ssa, 0);
+
+                  b.cursor = nir_before_instr(instr);
+                  nir_def *c0 = nir_u2f32(&b, nir_iand_imm(&b, v, 0x7ff));
+                  nir_def *c1 = nir_u2f32(&b, nir_iand_imm(&b, nir_ushr_imm(&b, v, 11), 0x7ff));
+                  nir_def *c2 = nir_u2f32(&b, nir_ushr_imm(&b, v, 22));
+                  nir_store_output(&b, nir_vec3(&b, c0, c1, c2), in->src[1].ssa,
+                                   .base = nir_intrinsic_base(in),
+                                   .component = 0,
+                                   .write_mask = 0x7,
+                                   .src_type = nir_type_float32, .io_semantics = sem);
+               }
+               if (s->xfb_info) {
+                  sem.no_varying = 1;
+                  nir_intrinsic_set_io_semantics(in, sem);
+               } else {
+                  nir_instr_remove(instr);
+               }
+               continue;
+            }
             nir_variable *hi = NULL;
 
             nir_foreach_shader_out_variable(v, s)
@@ -4095,6 +4186,51 @@ lower_npot_wrap_instr(nir_builder *b, nir_tex_instr *tex, void *data)
    layer = tex->is_array ? nir_channel(b, coord, 2) : NULL;
    off = oi >= 0 ? tex->src[oi].src.ssa : NULL;
    size = nir_trim_vector(b, tex_query(b, tex, nir_texop_txs, tex->is_array ? 3 : 2), 2);
+   /* Single-level non-strided non-border LINEAR NPOT texture with REPEAT/MIRROR:
+    * hardware bilinear filtering on TEX_TYPE_LINEAR is exact on every interior pixel
+    * and only mis-blends along the 1-texel wrap seam (textures.md). Branch on the
+    * seam so ~99% of pixels take 1 hardware bilinear SMP instead of 4 point reads. */
+   if (all_linear && !cmp && !off && !tex->is_array &&
+       !(k & (SGX_NPOT_S_BORDER | SGX_NPOT_T_BORDER | SGX_NPOT_STRIDED |
+              SGX_NPOT_MIP_NEAREST | SGX_NPOT_MIP_LINEAR)) &&
+       (tex->op == nir_texop_tex || tex->op == nir_texop_txl)) {
+      nir_def *on_seam = nir_imm_false(b);
+
+      if (k & (SGX_NPOT_S_REPEAT | SGX_NPOT_S_MIRROR)) {
+         nir_def *fs = nir_ffract(b, nir_channel(b, st, 0));
+         nir_def *hs = nir_fdiv(b, nir_imm_float(b, 0.52f), nir_channel(b, size, 0));
+         nir_def *ss = nir_ior(b, nir_flt(b, fs, hs),
+                               nir_flt(b, nir_fsub(b, nir_imm_float(b, 1.0f), hs), fs));
+         on_seam = nir_ior(b, on_seam, ss);
+      }
+      if (k & (SGX_NPOT_T_REPEAT | SGX_NPOT_T_MIRROR)) {
+         nir_def *ft = nir_ffract(b, nir_channel(b, st, 1));
+         nir_def *ht = nir_fdiv(b, nir_imm_float(b, 0.52f), nir_channel(b, size, 1));
+         nir_def *st_seam = nir_ior(b, nir_flt(b, ft, ht),
+                                    nir_flt(b, nir_fsub(b, nir_imm_float(b, 1.0f), ht), ft));
+         on_seam = nir_ior(b, on_seam, st_seam);
+      }
+      nir_if *nif = nir_push_if(b, on_seam);
+      nif->control = nir_selection_control_dont_flatten;
+      nir_def *seam_val = npot_level_read(b, tex, k, st, NULL, NULL,
+                                          nir_imm_float(b, 0.0f), size, NULL, true, NULL, NULL);
+      nir_push_else(b, nif);
+      nir_tex_instr *hw = nir_tex_instr_create(b->shader, 2);
+      hw->op = nir_texop_txl;
+      hw->sampler_dim = tex->sampler_dim;
+      hw->dest_type = tex->dest_type;
+      hw->texture_index = tex->texture_index;
+      hw->sampler_index = tex->sampler_index;
+      hw->coord_components = 2;
+      hw->src[0] = nir_tex_src_for_ssa(nir_tex_src_coord, st);
+      hw->src[1] = nir_tex_src_for_ssa(nir_tex_src_lod, nir_imm_float(b, 0.0f));
+      nir_def_init(&hw->instr, &hw->def, 4, 32);
+      nir_builder_instr_insert(b, &hw->instr);
+      nir_pop_if(b, nif);
+      res = nir_if_phi(b, seam_val, &hw->def);
+      nir_def_replace(&tex->def, nir_trim_vector(b, res, tex->def.num_components));
+      return true;
+   }
    q = nir_fadd_imm(b, tex_query(b, tex, nir_texop_query_levels, 1), -1.0f);
    lambda = read_lambda(b, tex, coord, size, 2, key->tex.tex3d_lod[tex->texture_index]);
    border = k & (SGX_NPOT_S_BORDER | SGX_NPOT_T_BORDER) ? border_texel(b, key, tex, cmp) : NULL;
@@ -4105,15 +4241,19 @@ lower_npot_wrap_instr(nir_builder *b, nir_tex_instr *tex, void *data)
       linear = nir_b2f32(b, (k & SGX_NPOT_MAG_LINEAR) ? mag : nir_inot(b, mag));
    if (k & SGX_NPOT_MIP_LINEAR) {
       nir_def *lc = nir_fmin(b, nir_fmax(b, lambda, nir_imm_float(b, 0.0f)), q);
-      nir_def *l1, *fl;
+      nir_def *l1, *fl, *v0;
 
       l0 = nir_bcsel(b, mag, nir_imm_float(b, 0.0f), nir_ffloor(b, lc));
       l1 = nir_fmin(b, nir_fadd_imm(b, l0, 1.0f), q);
       fl = nir_bcsel(b, mag, nir_imm_float(b, 0.0f), nir_fsub(b, lc, l0));
-      res = lerp(b, npot_level_read(b, tex, k, st, off, layer, l0, size, linear, all_linear, cmp,
-                                    border),
-                 npot_level_read(b, tex, k, st, off, layer, l1, size, linear, all_linear, cmp,
-                                 border), fl);
+      v0 = npot_level_read(b, tex, k, st, off, layer, l0, size, linear, all_linear, cmp, border);
+      nir_if *nif = nir_push_if(b, nir_flt(b, nir_imm_float(b, 0.0f), fl));
+      nif->control = nir_selection_control_dont_flatten;
+      nir_def *v1 = npot_level_read(b, tex, k, st, off, layer, l1, size, linear, all_linear, cmp,
+                                    border);
+      nir_def *blended = lerp(b, v0, v1, fl);
+      nir_pop_if(b, nif);
+      res = nir_if_phi(b, blended, v0);
    } else {
       if (k & SGX_NPOT_MIP_NEAREST) {
          /* ceil(lambda + 0.5) - 1 */
@@ -5794,12 +5934,34 @@ sgx_nir_round_lod(nir_shader *s, const struct sgx_key *key)
 bool
 sgx_nir_lower_npot_wrap(nir_shader *s, const struct sgx_key *key)
 {
-   bool any = false;
+   bool any = false, progress = false;
 
    for (unsigned i = 0; i < SGX_MAX_SAMPLERS; i++)
       any |= key->tex.npot_wrap[i] != 0;
-   if (!any || !nir_shader_tex_pass(s, lower_npot_wrap_instr, nir_metadata_control_flow,
-                                    (void *)key))
+   if (!any)
+      return false;
+   nir_foreach_function_impl(impl, s) {
+      nir_builder b = nir_builder_create(impl);
+      struct util_dynarray texs = UTIL_DYNARRAY_INIT;
+
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type == nir_instr_type_tex)
+               util_dynarray_append(&texs, nir_instr_as_tex(instr));
+         }
+      }
+      bool impl_progress = false;
+      util_dynarray_foreach(&texs, nir_tex_instr *, t) {
+         if (lower_npot_wrap_instr(&b, *t, (void *)key))
+            impl_progress = true;
+      }
+      util_dynarray_fini(&texs);
+      if (impl_progress) {
+         nir_progress(true, impl, nir_metadata_none);
+         progress = true;
+      }
+   }
+   if (!progress)
       return false;
    optimize(s, false);
    NIR_PASS(_, s, nir_opt_algebraic_late);

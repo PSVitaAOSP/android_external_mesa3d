@@ -98,6 +98,7 @@ program_create(struct pipe_context *pctx, const struct pipe_shader_state *cso,
       return NULL;
    }
    prog->flat_mask = sgx_nir_flat_inputs(nir);
+   prog->flat_scalar_mask = sgx_nir_flat_scalar_inputs(nir);
    prog->images = MIN2(nir->info.num_images, SGX_MAX_IMAGES);
    if (nir->info.stage != MESA_SHADER_FRAGMENT && prog->images)
       prog->flat_images = sgx_nir_flat_images(nir);
@@ -589,7 +590,7 @@ dump_variant(const struct psp2sgx_program *prog, const struct nir_shader *nir,
 
 /* A compiled variant's flat form: everything the draws and the upload read,
  * without the debug listing. Bump the version when the layout changes. */
-#define SHADER_CACHE_VERSION 8
+#define SHADER_CACHE_VERSION 9
 
 static void
 shader_serialize(struct blob *b, const struct sgx_shader *sh)
