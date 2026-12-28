@@ -230,8 +230,8 @@ sgxv_get_properties(const struct sgxv_physical_device *pdev, struct vk_propertie
       .maxFragmentCombinedOutputResources = SGX_MAX_RTS + SGX_MAX_SSBOS + SGX_MAX_IMAGES,
       .maxComputeSharedMemorySize = 16384,
       .maxComputeWorkGroupCount = { 65535, 65535, 65535 },
-      .maxComputeWorkGroupInvocations = 128,
-      .maxComputeWorkGroupSize = { 128, 128, 64 },
+      .maxComputeWorkGroupInvocations = 256,
+      .maxComputeWorkGroupSize = { 256, 256, 64 },
       .subPixelPrecisionBits = 4,
       .subTexelPrecisionBits = 4,
       .mipmapPrecisionBits = 4,
@@ -470,7 +470,9 @@ sgxv_GetPhysicalDeviceMemoryProperties2(VkPhysicalDevice physicalDevice,
       },
       .memoryHeapCount = 1,
       .memoryHeaps[0] = {
-         .size = pdev->cdram_size,
+         /* Report 3/4 of raw CDRAM so apps/emulators leave headroom for
+          * SurfaceFlinger/PB instead of hitting CDRAM -ENOMEM. */
+         .size = (pdev->cdram_size * 3) / 4,
          .flags = VK_MEMORY_HEAP_DEVICE_LOCAL_BIT,
       },
    };

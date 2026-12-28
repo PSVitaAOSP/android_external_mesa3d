@@ -2185,8 +2185,11 @@ replay(struct exec *x, struct sgxv_cmd_buffer *cmd)
          result = wait_events(x, &e->u.wait_events2);
          break;
       case VK_CMD_PIPELINE_BARRIER2:
-         /* the GL driver orders a job reading what an earlier one wrote after it, as GL's
-          * render-to-texture needs */
+         /* Flush graphics SSBO/storage-image writes (free when ctx->job->stores is false). */
+         x->pctx->memory_barrier(x->pctx, ~0u);
+         break;
+      case VK_CMD_WRITE_TIMESTAMP2:
+         /* timestampValidBits == 0; treat as no-op instead of failing the submit. */
          break;
       default:
          result = not_implemented(e);

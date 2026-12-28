@@ -46,6 +46,32 @@ key_equal(const void *a, const void *b)
    return memcmp(a, b, sizeof(struct sgx_key)) == 0;
 }
 
+struct psp2sgx_prog_meta {
+   uint32_t tex_units;
+   uint32_t shadow_units;
+   uint32_t tex3d_units;
+   uint16_t attribs;
+   uint8_t ubo_slots;
+   uint8_t ssbo_slots;
+   uint8_t reads_sample_pos;
+   uint8_t xfb_buffers;
+   uint16_t xfb_stride[PIPE_MAX_SO_BUFFERS];
+};
+
+static void
+prog_meta_cache_key(struct disk_cache *cache, const void *raw_nir, size_t raw_size,
+                    uint8_t stage, cache_key ckey)
+{
+   struct blob b;
+
+   blob_init(&b);
+   blob_write_bytes(&b, "sgx_meta_v1", 11);
+   blob_write_uint8(&b, stage);
+   blob_write_bytes(&b, raw_nir, raw_size);
+   disk_cache_compute_key(cache, b.data, b.size, ckey);
+   blob_finish(&b);
+}
+
 static struct psp2sgx_program *
 program_create(struct pipe_context *pctx, const struct pipe_shader_state *cso,
                enum sgx_stage stage)
@@ -130,8 +156,54 @@ program_create(struct pipe_context *pctx, const struct pipe_shader_state *cso,
       sgx_nir_prepare_gs(nir);
       prog->gs_static_prims = (int16_t)sgx_gs_static_prims(nir);
    } else {
-      sgx_nir_prepare(nir);
+      /* Standard VS/FS: serialize raw NIR first so warm disk-cache hits can
+       * restore scanned metadata and skip sgx_nir_prepare() completely. */
+      struct disk_cache *cache = ctx->screen->disk_cache;
+      const bool use_cache = cache &&
+                             !(ctx->screen->debug & (PSP2SGX_DEBUG_NOCACHE | PSP2SGX_DEBUG_SHADERS));
+      if (use_cache) {
+         cache_key mkey;
+         size_t msize = 0;
+
+         blob_init(&blob);
+         nir_serialize(&blob, nir, false);
+         if (blob.out_of_memory) {
+            blob_finish(&blob);
+            ralloc_free(nir);
+            FREE(prog);
+            return NULL;
+         }
+         blob_finish_get_buffer(&blob, &prog->nir_blob, &prog->nir_size);
+         prog_meta_cache_key(cache, prog->nir_blob, prog->nir_size, (uint8_t)stage, mkey);
+         struct psp2sgx_prog_meta *m = disk_cache_get(cache, mkey, &msize);
+         if (m && msize == sizeof(*m)) {
+            prog->tex_units = m->tex_units;
+            prog->shadow_units = m->shadow_units;
+            prog->tex3d_units = m->tex3d_units;
+            prog->attribs = m->attribs;
+            prog->ubo_slots = m->ubo_slots;
+            prog->ssbo_slots = m->ssbo_slots;
+            prog->reads_sample_pos = m->reads_sample_pos != 0;
+            prog->xfb_buffers = m->xfb_buffers;
+            memcpy(prog->xfb_stride, m->xfb_stride, sizeof(prog->xfb_stride));
+            free(m);
+            ralloc_free(nir);
+            prog->nir_prepared = false;
+            prog->variants = _mesa_hash_table_create(NULL, key_hash, key_equal);
+            return prog;
+         }
+         free(m);
+         sgx_nir_prepare(nir);
+         prog->nir_prepared = false;
+      } else {
+         sgx_nir_prepare(nir);
+         prog->nir_prepared = true;
+      }
    }
+   if (nir->info.stage == MESA_SHADER_TESS_CTRL ||
+       nir->info.stage == MESA_SHADER_TESS_EVAL ||
+       stage == SGX_STAGE_GEOMETRY)
+      prog->nir_prepared = true;
    prog->ubo_slots = 1;
    nir_foreach_block(block, nir_shader_get_entrypoint(nir)) {
       nir_foreach_instr(instr, block) {
@@ -194,15 +266,35 @@ program_create(struct pipe_context *pctx, const struct pipe_shader_state *cso,
    }
    if (ctx->screen->debug & PSP2SGX_DEBUG_SHADERS)
       nir_print_shader(nir, ctx->screen->debug_out);
-   blob_init(&blob);
-   nir_serialize(&blob, nir, false);
-   ralloc_free(nir);
-   if (blob.out_of_memory) {
-      blob_finish(&blob);
-      FREE(prog);
-      return NULL;
+   if (!prog->nir_blob) {
+      blob_init(&blob);
+      nir_serialize(&blob, nir, false);
+      ralloc_free(nir);
+      if (blob.out_of_memory) {
+         blob_finish(&blob);
+         FREE(prog);
+         return NULL;
+      }
+      blob_finish_get_buffer(&blob, &prog->nir_blob, &prog->nir_size);
+   } else {
+      struct psp2sgx_prog_meta meta = {
+         .tex_units = prog->tex_units,
+         .shadow_units = prog->shadow_units,
+         .tex3d_units = prog->tex3d_units,
+         .attribs = prog->attribs,
+         .ubo_slots = prog->ubo_slots,
+         .ssbo_slots = prog->ssbo_slots,
+         .reads_sample_pos = prog->reads_sample_pos ? 1 : 0,
+         .xfb_buffers = prog->xfb_buffers,
+      };
+      cache_key mkey;
+
+      memcpy(meta.xfb_stride, prog->xfb_stride, sizeof(meta.xfb_stride));
+      prog_meta_cache_key(ctx->screen->disk_cache, prog->nir_blob, prog->nir_size,
+                          (uint8_t)stage, mkey);
+      disk_cache_put(ctx->screen->disk_cache, mkey, &meta, sizeof(meta), NULL);
+      ralloc_free(nir);
    }
-   blob_finish_get_buffer(&blob, &prog->nir_blob, &prog->nir_size);
    prog->variants = _mesa_hash_table_create(NULL, key_hash, key_equal);
    return prog;
 }
@@ -617,6 +709,8 @@ psp2sgx_get_variant(struct psp2sgx_context *ctx, struct psp2sgx_program *prog,
    for (;;) {
       blob_reader_init(&reader, prog->nir_blob, prog->nir_size);
       nir = nir_deserialize(NULL, sgx_nir_options(), &reader);
+      if (!prog->nir_prepared)
+         sgx_nir_prepare(nir);
       if (key->stage == SGX_STAGE_VERTEX && key->vs.gs_id) {
          /* the geometry program this variant runs (sgx_nir_gs.c), bound for the draw */
          assert(ctx->gs && ctx->gs->gs_id == key->vs.gs_id);

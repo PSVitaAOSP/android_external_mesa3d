@@ -134,6 +134,10 @@ init_shader_caps(struct pipe_screen *pscreen)
       caps->max_temps = 256;
       caps->max_texture_samplers =
       caps->max_sampler_views = SGX_MAX_SAMPLERS;
+      /* Native F16 fragment ALU via USSE2 Vec16 (4xF16 per 2-reg pair).
+       * Keep int16 off: integers use 32-bit regs on SGX543 anyway, so int16
+       * only adds sign/zero-extension overhead without saving registers. */
+      caps->fp16 = fs;
       /* st/mesa hands over NIR; TGSI (the host tests) goes through
        * tgsi_to_nir */
       caps->supported_irs = (1 << PIPE_SHADER_IR_NIR) |

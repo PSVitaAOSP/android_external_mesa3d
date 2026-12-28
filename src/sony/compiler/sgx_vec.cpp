@@ -34,6 +34,7 @@
 #include "compiler/nir/nir_builder.h"
 #include "compiler/nir/nir_xfb_info.h"
 #include "util/bitscan.h"
+#include "util/half_float.h"
 #include "pipe/p_defines.h"
 
 #include "sgx_compiler.h"
@@ -72,6 +73,7 @@ struct Operand {
    Swizzle swz = XXXX;
    Mod mod = Mod::None;
    int quad = -1;
+   bool f16 = false;
 };
 
 struct Cmp {
@@ -140,14 +142,49 @@ Pair(Reg quad, unsigned which)
    return {quad.bank, static_cast<uint16_t>(quad.n + which * 2)};
 }
 
+/* Whether a 16-bit load_const is consumed as an integer (raw bits) rather than F16. */
+bool
+LoadConstIsInt16(const nir_load_const_instr *lc)
+{
+   if (lc->def.bit_size != 16)
+      return false;
+   nir_foreach_use(src, &lc->def) {
+      nir_instr *u = nir_src_use_instr(src);
+      if (!u || u->type != nir_instr_type_alu)
+         continue;
+      nir_alu_instr *alu = nir_instr_as_alu(u);
+      const nir_op_info &info = nir_op_infos[alu->op];
+      for (unsigned i = 0; i < info.num_inputs; i++) {
+         if (&alu->src[i].src == src) {
+            nir_alu_type bt = nir_alu_type_get_base_type(info.input_types[i]);
+            if (bt == nir_type_int || bt == nir_type_uint)
+               return true;
+         }
+      }
+   }
+   return false;
+}
+
 /* A load_const's value as LoadConst takes it */
 void
 LoadConstValue(const nir_load_const_instr *lc, float v[4])
 {
    for (unsigned c = 0; c < 4; c++)
       v[c] = 0.0f;
-   for (unsigned c = 0; c < lc->def.num_components; c++)
-      v[c] = lc->def.bit_size == 1 ? (lc->value[c].b ? 1.0f : 0.0f) : lc->value[c].f32;
+   for (unsigned c = 0; c < lc->def.num_components; c++) {
+      if (lc->def.bit_size == 1) {
+         v[c] = lc->value[c].b ? 1.0f : 0.0f;
+      } else if (lc->def.bit_size == 16) {
+         if (LoadConstIsInt16(lc)) {
+            uint32_t u = lc->value[c].u16;
+            memcpy(&v[c], &u, 4);
+         } else {
+            v[c] = _mesa_half_to_float(lc->value[c].u16);
+         }
+      } else {
+         v[c] = lc->value[c].f32;
+      }
+   }
 }
 
 /* Whether the swizzle constants (0, 1, 2, 0.5) make v: all positive or
@@ -418,7 +455,9 @@ private:
    Val &V(nir_def *d) { return vals[d->index]; }
    void Define(nir_def *d, const Operand &o);
    void DefineCmp(nir_def *d, Cond cond, const Operand &a, const Operand &b, uint8_t kind = 0);
+   Operand RawValue(nir_def *d);
    Operand Value(nir_def *d);
+   Operand AluSrcRaw(nir_alu_instr *alu, unsigned i, unsigned comps);
    Operand AluSrc(nir_alu_instr *alu, unsigned i, unsigned comps);
    bool AluCmp(nir_alu_instr *alu, unsigned i, unsigned comps, Cmp &out);
    void Release(nir_def *d);
@@ -427,6 +466,12 @@ private:
    /* ---- emission ---- */
    void FlushWait();
    Src Materialize(Reg internal, const Operand &o);
+   Operand ToF16(const Operand &o, unsigned comps);
+   Operand ToF32(const Operand &o, unsigned comps);
+   Src Direct16(const Operand &o);
+   Src Materialize16(const Operand &o, unsigned comps, std::vector<Operand> &tmps);
+   Operand Binary16(VecOp op, const Operand &a, const Operand &b, unsigned comps);
+   bool TryAlu16(nir_alu_instr *alu);
    Operand Unmodified(const Operand &o, unsigned comps);
    void Store(Reg quad, uint8_t mask, Reg internal);
    void MoveLane(Reg dst_pair, uint8_t bit, const Operand &o, unsigned comp, Pred pred);
@@ -870,7 +915,7 @@ Tx::DefineCmp(nir_def *d, Cond cond, const Operand &a, const Operand &b, uint8_t
  * through the reading instruction only (CfBlock frees it); the comparison
  * stays one, as its tests take no register */
 Operand
-Tx::Value(nir_def *d)
+Tx::RawValue(nir_def *d)
 {
    Val &v = V(d);
 
@@ -881,6 +926,20 @@ Tx::Value(nir_def *d)
       return read_temps.back();
    }
    return v.op;
+}
+
+Operand
+Tx::Value(nir_def *d)
+{
+   Operand o = RawValue(d);
+
+   if (o.f16) {
+      Operand f32 = ToF32(o, d->num_components);
+      if (f32.quad >= 0)
+         read_temps.push_back(f32);
+      return f32;
+   }
+   return o;
 }
 
 /* A pending comparison becomes its value for good */
@@ -895,6 +954,17 @@ Tx::Settle(nir_def *d)
    Unref(v.cmp.a);
    Unref(v.cmp.b);
    v.pending = false;
+}
+
+Operand
+Tx::AluSrcRaw(nir_alu_instr *alu, unsigned i, unsigned comps)
+{
+   Operand v = RawValue(alu->src[i].src.ssa);
+   Operand o = v;
+
+   for (unsigned c = 0; c < 4; c++)
+      o.swz[c] = v.swz[alu->src[i].swizzle[c < comps ? c : 0]];
+   return o;
 }
 
 /* Source i of an ALU instruction over `comps` components; no reference taken */
@@ -979,6 +1049,271 @@ Tx::Materialize(Reg internal, const Operand &o)
 {
    e.Vec(VecOp::Mul, {internal, 0xf}, Direct(o), ConstOne);
    return {internal, XYZW};
+}
+
+static bool
+IsPureSwizzleConst(const Operand &o)
+{
+   if (o.reg.bank != Bank::Const)
+      return false;
+   for (unsigned c = 0; c < 4; c++) {
+      if (!IsConst(o.swz[c]))
+         return false;
+   }
+   return true;
+}
+
+static bool
+IsVec4StdSwizzle(const Swizzle &s)
+{
+   static constexpr Swizzle std_tbl[16] = {
+      {Ch::X, Ch::X, Ch::X, Ch::X}, {Ch::Y, Ch::Y, Ch::Y, Ch::Y},
+      {Ch::Z, Ch::Z, Ch::Z, Ch::Z}, {Ch::W, Ch::W, Ch::W, Ch::W},
+      {Ch::X, Ch::Y, Ch::Z, Ch::W}, {Ch::Y, Ch::Z, Ch::W, Ch::W},
+      {Ch::X, Ch::Y, Ch::Z, Ch::Z}, {Ch::X, Ch::X, Ch::Y, Ch::Z},
+      {Ch::X, Ch::Y, Ch::X, Ch::Y}, {Ch::X, Ch::Y, Ch::W, Ch::Z},
+      {Ch::Z, Ch::X, Ch::Y, Ch::W}, {Ch::Z, Ch::W, Ch::Z, Ch::W},
+      {Ch::Y, Ch::Z, Ch::X, Ch::Z}, {Ch::X, Ch::X, Ch::Y, Ch::Y},
+      {Ch::X, Ch::Z, Ch::W, Ch::W}, {Ch::X, Ch::Y, Ch::Z, Ch::One},
+   };
+   for (const Swizzle &t : std_tbl) {
+      if (t == s)
+         return true;
+   }
+   return false;
+}
+
+/* Convert an operand to packed F16 in a single 2-register pair (returns a fresh owned
+ * quad unless o is a pure swizzle constant, which has quad == -1). */
+Operand
+Tx::ToF16(const Operand &o, unsigned comps)
+{
+   if (IsPureSwizzleConst(o)) {
+      Operand c = o;
+      c.f16 = true;
+      c.quad = -1;
+      return c;
+   }
+   if (o.f16) {
+      Operand r = Fresh(2);
+      const uint8_t m16 = comps > 2 ? 3 : 1;
+      r.f16 = true;
+      r.swz = XYZW;
+      e.Vec16(VecOp::Add, {Pair(r.reg, 0), m16}, Direct16(o), {Reg::C(0), XXXX});
+      return r;
+   }
+   Operand a;
+   bool need_unref = false;
+   if (o.reg.bank == Bank::Const || o.mod != Mod::None || o.swz != XYZW) {
+      Materialize(I0, o);
+      a = Fresh(4);
+      Store(a.reg, 0xf, I0);
+      need_unref = true;
+   } else {
+      a = o;
+   }
+   Operand r = Fresh(2);
+   r.f16 = true;
+   r.swz = XYZW;
+   e.PackF16({Pair(r.reg, 0), 0xf}, Pair(a.reg, 0), Pair(a.reg, 1));
+   if (need_unref)
+      Unref(a);
+   return r;
+}
+
+/* Convert an F16 operand back to a 4x32-bit F32 quad (returns a fresh owned quad
+ * unless o is a pure swizzle constant). */
+Operand
+Tx::ToF32(const Operand &o, unsigned comps)
+{
+   if (IsPureSwizzleConst(o)) {
+      Operand c = o;
+      c.f16 = false;
+      c.quad = -1;
+      return c;
+   }
+   if (!o.f16) {
+      Operand r = Fresh(comps);
+      Materialize(I0, o);
+      Store(r.reg, static_cast<uint8_t>((1u << comps) - 1), I0);
+      return r;
+   }
+   Operand src = o;
+   bool need_unref = false;
+   if (o.mod != Mod::None || o.swz != XYZW) {
+      const uint8_t m16 = comps > 2 ? 3 : 1;
+      src = Fresh(2);
+      src.f16 = true;
+      e.Vec16(VecOp::Add, {Pair(src.reg, 0), m16}, Direct16(o), {Reg::C(0), XXXX});
+      need_unref = true;
+   }
+   e.UnpackF16x4({I0, 0xf}, Pair(src.reg, 0));
+   Operand r = Fresh(comps);
+   Store(r.reg, static_cast<uint8_t>((1u << comps) - 1), I0);
+   if (need_unref)
+      Unref(src);
+   return r;
+}
+
+Src
+Tx::Direct16(const Operand &o)
+{
+   return {o.reg.bank == Bank::Const ? Reg::C(0) : Pair(o.reg, 0), o.swz, o.mod};
+}
+
+Src
+Tx::Materialize16(const Operand &o, unsigned comps, std::vector<Operand> &tmps)
+{
+   if (o.f16 && o.reg.bank != Bank::Const && o.mod == Mod::None && IsVec4StdSwizzle(o.swz))
+      return {Pair(o.reg, 0), o.swz, Mod::None};
+   Operand t = ToF16(o, comps);
+   if (t.quad >= 0) {
+      tmps.push_back(t);
+      return {Pair(t.reg, 0), XYZW, Mod::None};
+   }
+   /* Pure swizzle constant: materialize into an F16 pair so Vec4Std accepts it as src2. */
+   Operand p = Fresh(2);
+   const uint8_t m16 = comps > 2 ? 3 : 1;
+   p.f16 = true;
+   e.Vec16(VecOp::Add, {Pair(p.reg, 0), m16}, Direct16(t), {Reg::C(0), XXXX});
+   tmps.push_back(p);
+   return {Pair(p.reg, 0), XYZW, Mod::None};
+}
+
+Operand
+Tx::Binary16(VecOp op, const Operand &a_in, const Operand &b_in, unsigned comps)
+{
+   std::vector<Operand> tmps;
+   Operand a = a_in;
+   if (!a.f16) {
+      a = ToF16(a, comps);
+      if (a.quad >= 0)
+         tmps.push_back(a);
+   }
+   const Src sb = Materialize16(b_in, comps, tmps);
+   Operand d = Fresh(2);
+   const uint8_t m16 = comps > 2 ? 3 : 1;
+   d.f16 = true;
+   d.swz = XYZW;
+   e.Vec16(op, {Pair(d.reg, 0), m16}, Direct16(a), sb);
+   for (Operand &t : tmps)
+      Unref(t);
+   return d;
+}
+
+bool
+Tx::TryAlu16(nir_alu_instr *alu)
+{
+   nir_def *d = &alu->def;
+   const unsigned n = d->num_components;
+
+   switch (alu->op) {
+   case nir_op_f2f16:
+   case nir_op_f2f16_rtne:
+   case nir_op_f2f16_rtz:
+   case nir_op_b2f16:
+      Define(d, ToF16(AluSrc(alu, 0, n), n));
+      return true;
+   case nir_op_f2f32: {
+      Operand s = AluSrcRaw(alu, 0, n);
+      if (s.f16) {
+         Define(d, ToF32(s, n));
+      } else {
+         Ref(s);
+         Define(d, s);
+      }
+      return true;
+   }
+   default:
+      break;
+   }
+
+   if (d->bit_size != 16)
+      return false;
+
+   switch (alu->op) {
+   case nir_op_mov: {
+      Cmp p;
+      if (AluCmp(alu, 0, n, p)) {
+         DefineCmp(d, p.cond, p.a, p.b, p.kind);
+         return true;
+      }
+      Operand s = AluSrcRaw(alu, 0, n);
+      if (!s.f16)
+         return false;
+      Ref(s);
+      Define(d, s);
+      return true;
+   }
+   case nir_op_fneg: {
+      Operand s = AluSrcRaw(alu, 0, n);
+      if (!s.f16)
+         return false;
+      s.mod = Negated(s.mod);
+      Ref(s);
+      Define(d, s);
+      return true;
+   }
+   case nir_op_fabs: {
+      Operand s = AluSrcRaw(alu, 0, n);
+      if (!s.f16)
+         return false;
+      s.mod = Mod::Abs;
+      Ref(s);
+      Define(d, s);
+      return true;
+   }
+   case nir_op_fadd:
+      Define(d, Binary16(VecOp::Add, AluSrcRaw(alu, 0, n), AluSrcRaw(alu, 1, n), n));
+      return true;
+   case nir_op_fsub: {
+      Operand b = AluSrcRaw(alu, 1, n);
+      b.mod = Negated(b.mod);
+      Define(d, Binary16(VecOp::Add, b, AluSrcRaw(alu, 0, n), n));
+      return true;
+   }
+   case nir_op_fmul:
+      Define(d, Binary16(VecOp::Mul, AluSrcRaw(alu, 0, n), AluSrcRaw(alu, 1, n), n));
+      return true;
+   case nir_op_fmin:
+      Define(d, Binary16(VecOp::Min, AluSrcRaw(alu, 0, n), AluSrcRaw(alu, 1, n), n));
+      return true;
+   case nir_op_fmax:
+      Define(d, Binary16(VecOp::Max, AluSrcRaw(alu, 0, n), AluSrcRaw(alu, 1, n), n));
+      return true;
+   case nir_op_ffract: {
+      Operand a = AluSrcRaw(alu, 0, n);
+      Define(d, Binary16(VecOp::Frc, a, a, n));
+      return true;
+   }
+   case nir_op_ffma: {
+      Operand prod = Binary16(VecOp::Mul, AluSrcRaw(alu, 0, n), AluSrcRaw(alu, 1, n), n);
+      Operand sum = Binary16(VecOp::Add, prod, AluSrcRaw(alu, 2, n), n);
+      Unref(prod);
+      Define(d, sum);
+      return true;
+   }
+   case nir_op_fdot4: {
+      std::vector<Operand> tmps;
+      Operand a = AluSrcRaw(alu, 0, 4);
+      if (!a.f16) {
+         a = ToF16(a, 4);
+         if (a.quad >= 0)
+            tmps.push_back(a);
+      }
+      const Src sb = Materialize16(AluSrcRaw(alu, 1, 4), 4, tmps);
+      Operand r = Fresh(2);
+      r.f16 = true;
+      r.swz = XXXX;
+      e.Vec16(VecOp::Dp, {Pair(r.reg, 0), 0x1}, Direct16(a), sb);
+      for (Operand &t : tmps)
+         Unref(t);
+      Define(d, r);
+      return true;
+   }
+   default:
+      return false;
+   }
 }
 
 /* o as plain words: a float modifier (a negated or absolute value, a negated constant such as
@@ -1390,15 +1725,131 @@ Tx::IntAlu(nir_alu_instr *alu)
    case nir_op_ine:
    case nir_op_ult:
    case nir_op_uge:
-      if (sbits != 32)
+      if (sbits != 32 && sbits != 16)
          return false;   /* ieq and ine of booleans: the float form */
-      DefineCmp(&alu->def,
-                op == nir_op_ilt || op == nir_op_ult ? Cond::Lt :
-                op == nir_op_ige || op == nir_op_uge ? Cond::Ge :
-                op == nir_op_ieq ? Cond::Eq : Cond::Ne,
-                AluSrc(alu, 0, n), AluSrc(alu, 1, n),
-                op == nir_op_ult || op == nir_op_uge ? 2 : 1);
+      {
+         Operand sa = AluSrc(alu, 0, n), sb = AluSrc(alu, 1, n);
+         if (sbits == 16) {
+            const bool is_signed = op == nir_op_ilt || op == nir_op_ige;
+            Operand ea = Fresh(n), eb = Fresh(n);
+            for (unsigned l = 0; l < n; l++) {
+               std::vector<Operand> tmps;
+               const Reg ra = IntBits(sa, l, tmps);
+               const Reg rb = IntBits(sb, l, tmps);
+               const Reg da{ea.reg.bank, static_cast<uint16_t>(ea.reg.n + l)};
+               const Reg db{eb.reg.bank, static_cast<uint16_t>(eb.reg.n + l)};
+               if (is_signed) {
+                  Operand ta = Fresh(1), tb = Fresh(1);
+                  e.Bitwise(BwOp::Shl, ta.reg, IOp::R(ra), IOp::Imm(16));
+                  e.Bitwise(BwOp::Asr, da, IOp::R(ta.reg), IOp::Imm(16));
+                  e.Bitwise(BwOp::Shl, tb.reg, IOp::R(rb), IOp::Imm(16));
+                  e.Bitwise(BwOp::Asr, db, IOp::R(tb.reg), IOp::Imm(16));
+                  tmps.push_back(ta);
+                  tmps.push_back(tb);
+               } else {
+                  e.Bitwise(BwOp::And, da, IOp::R(ra), IOp::R(IntLit(0xffffu)));
+                  e.Bitwise(BwOp::And, db, IOp::R(rb), IOp::R(IntLit(0xffffu)));
+               }
+               for (Operand &t : tmps)
+                  Unref(t);
+            }
+            read_temps.push_back(ea);
+            read_temps.push_back(eb);
+            sa = ea;
+            sb = eb;
+         }
+         DefineCmp(&alu->def,
+                   op == nir_op_ilt || op == nir_op_ult ? Cond::Lt :
+                   op == nir_op_ige || op == nir_op_uge ? Cond::Ge :
+                   op == nir_op_ieq ? Cond::Eq : Cond::Ne,
+                   sa, sb,
+                   op == nir_op_ult || op == nir_op_uge ? 2 : 1);
+      }
       return true;
+   case nir_op_i2i16:
+   case nir_op_u2u16:
+   case nir_op_u2u32: {
+      Operand sa = AluSrc(alu, 0, n);
+      r = Fresh(n);
+      for (unsigned l = 0; l < n; l++) {
+         std::vector<Operand> tmps;
+         const Reg ra = IntBits(sa, l, tmps);
+         const Reg dl{r.reg.bank, static_cast<uint16_t>(r.reg.n + l)};
+         e.Bitwise(BwOp::And, dl, IOp::R(ra), IOp::R(IntLit(0xffffu)));
+         for (Operand &t : tmps)
+            Unref(t);
+      }
+      Define(&alu->def, r);
+      return true;
+   }
+   case nir_op_i2i32: {
+      Operand sa = AluSrc(alu, 0, n);
+      if (sbits == 16) {
+         r = Fresh(n);
+         for (unsigned l = 0; l < n; l++) {
+            std::vector<Operand> tmps;
+            const Reg ra = IntBits(sa, l, tmps);
+            const Reg dl{r.reg.bank, static_cast<uint16_t>(r.reg.n + l)};
+            Operand t = Fresh(1);
+            e.Bitwise(BwOp::Shl, t.reg, IOp::R(ra), IOp::Imm(16));
+            e.Bitwise(BwOp::Asr, dl, IOp::R(t.reg), IOp::Imm(16));
+            tmps.push_back(t);
+            for (Operand &x : tmps)
+               Unref(x);
+         }
+         Define(&alu->def, r);
+         return true;
+      }
+      Ref(sa);
+      Define(&alu->def, sa);
+      return true;
+   }
+   case nir_op_i2f16:
+   case nir_op_u2f16: {
+      Operand sa = AluSrc(alu, 0, n);
+      if (sbits == 16) {
+         Operand ex = Fresh(n);
+         for (unsigned l = 0; l < n; l++) {
+            std::vector<Operand> tmps;
+            const Reg ra = IntBits(sa, l, tmps);
+            const Reg dl{ex.reg.bank, static_cast<uint16_t>(ex.reg.n + l)};
+            if (op == nir_op_i2f16) {
+               Operand t = Fresh(1);
+               e.Bitwise(BwOp::Shl, t.reg, IOp::R(ra), IOp::Imm(16));
+               e.Bitwise(BwOp::Asr, dl, IOp::R(t.reg), IOp::Imm(16));
+               tmps.push_back(t);
+            } else {
+               e.Bitwise(BwOp::And, dl, IOp::R(ra), IOp::R(IntLit(0xffffu)));
+            }
+            for (Operand &x : tmps)
+               Unref(x);
+         }
+         Operand f = IntToFloat(ex, n, op == nir_op_i2f16);
+         Unref(ex);
+         Operand h = ToF16(f, n);
+         Unref(f);
+         Define(&alu->def, h);
+         return true;
+      }
+      Operand f = IntToFloat(sa, n, op == nir_op_i2f16);
+      Operand h = ToF16(f, n);
+      Unref(f);
+      Define(&alu->def, h);
+      return true;
+   }
+   case nir_op_f2i16:
+   case nir_op_f2u16:
+      Define(&alu->def, FloatToInt(AluSrc(alu, 0, n), n, op == nir_op_f2i16));
+      return true;
+   case nir_op_b2i16: {
+      Operand b = AluSrc(alu, 0, n);
+      r = Fresh(n);
+      for (unsigned l = 0; l < n; l++)
+         e.Bitwise(BwOp::Shr, Reg{r.reg.bank, static_cast<uint16_t>(r.reg.n + l)},
+                   IOp::R(IntReg(b, l)), IOp::Imm(29));
+      Define(&alu->def, r);
+      return true;
+   }
    case nir_op_b2b1: {
       /* a boolean from memory: ~0 or 0 */
       Operand z;
@@ -1409,9 +1860,33 @@ Tx::IntAlu(nir_alu_instr *alu)
       return true;
    }
    case nir_op_i2f32:
-   case nir_op_u2f32:
-      Define(&alu->def, IntToFloat(AluSrc(alu, 0, n), n, op == nir_op_i2f32));
+   case nir_op_u2f32: {
+      Operand sa = AluSrc(alu, 0, n);
+      if (sbits == 16) {
+         Operand ex = Fresh(n);
+         for (unsigned l = 0; l < n; l++) {
+            std::vector<Operand> tmps;
+            const Reg ra = IntBits(sa, l, tmps);
+            const Reg dl{ex.reg.bank, static_cast<uint16_t>(ex.reg.n + l)};
+            if (op == nir_op_i2f32) {
+               Operand t = Fresh(1);
+               e.Bitwise(BwOp::Shl, t.reg, IOp::R(ra), IOp::Imm(16));
+               e.Bitwise(BwOp::Asr, dl, IOp::R(t.reg), IOp::Imm(16));
+               tmps.push_back(t);
+            } else {
+               e.Bitwise(BwOp::And, dl, IOp::R(ra), IOp::R(IntLit(0xffffu)));
+            }
+            for (Operand &x : tmps)
+               Unref(x);
+         }
+         Operand f = IntToFloat(ex, n, op == nir_op_i2f32);
+         Unref(ex);
+         Define(&alu->def, f);
+         return true;
+      }
+      Define(&alu->def, IntToFloat(sa, n, op == nir_op_i2f32));
       return true;
+   }
    case nir_op_f2i32:
    case nir_op_f2u32:
       Define(&alu->def, FloatToInt(AluSrc(alu, 0, n), n, op == nir_op_f2i32));
@@ -1449,11 +1924,40 @@ Tx::IntAlu(nir_alu_instr *alu)
    case nir_op_umax: {
       Cmp p;
       Operand a = AluSrc(alu, 0, n), b = AluSrc(alu, 1, n);
+      const bool is_unsigned = op == nir_op_umin || op == nir_op_umax;
 
+      if (alu->def.bit_size == 16) {
+         Operand ea = Fresh(n), eb = Fresh(n);
+         for (unsigned l = 0; l < n; l++) {
+            std::vector<Operand> tmps;
+            const Reg ra = IntBits(a, l, tmps);
+            const Reg rb = IntBits(b, l, tmps);
+            const Reg da{ea.reg.bank, static_cast<uint16_t>(ea.reg.n + l)};
+            const Reg db{eb.reg.bank, static_cast<uint16_t>(eb.reg.n + l)};
+            if (!is_unsigned) {
+               Operand ta = Fresh(1), tb = Fresh(1);
+               e.Bitwise(BwOp::Shl, ta.reg, IOp::R(ra), IOp::Imm(16));
+               e.Bitwise(BwOp::Asr, da, IOp::R(ta.reg), IOp::Imm(16));
+               e.Bitwise(BwOp::Shl, tb.reg, IOp::R(rb), IOp::Imm(16));
+               e.Bitwise(BwOp::Asr, db, IOp::R(tb.reg), IOp::Imm(16));
+               tmps.push_back(ta);
+               tmps.push_back(tb);
+            } else {
+               e.Bitwise(BwOp::And, da, IOp::R(ra), IOp::R(IntLit(0xffffu)));
+               e.Bitwise(BwOp::And, db, IOp::R(rb), IOp::R(IntLit(0xffffu)));
+            }
+            for (Operand &t : tmps)
+               Unref(t);
+         }
+         read_temps.push_back(ea);
+         read_temps.push_back(eb);
+         a = ea;
+         b = eb;
+      }
       p.cond = Cond::Lt;
       p.a = a;
       p.b = b;
-      p.kind = op == nir_op_umin || op == nir_op_umax ? 2 : 1;
+      p.kind = is_unsigned ? 2 : 1;
       r = op == nir_op_imin || op == nir_op_umin ? Select(p, a, b, n) : Select(p, b, a, n);
       Define(&alu->def, r);
       return true;
@@ -1461,7 +1965,7 @@ Tx::IntAlu(nir_alu_instr *alu)
    default:
       break;
    }
-   if (alu->def.bit_size != 32)
+   if (alu->def.bit_size != 32 && alu->def.bit_size != 16)
       return false;
    switch (op) {
    case nir_op_iadd:
@@ -1515,18 +2019,34 @@ Tx::IntAlu(nir_alu_instr *alu)
       case nir_op_ishl:
       case nir_op_ishr:
       case nir_op_ushr: {
-         /* the count modulo 32 (NIR's shifts): the hardware's give 0 from 32 */
+         /* the count modulo bit_size (NIR's shifts): the hardware's give 0 from 32 */
          const BwOp bw = op == nir_op_ishl ? BwOp::Shl : op == nir_op_ishr ? BwOp::Asr : BwOp::Shr;
+         const uint8_t smask = alu->def.bit_size == 16 ? 15 : 31;
+         Reg src_a = a;
+         if (alu->def.bit_size == 16 && op != nir_op_ishl) {
+            Operand ex = Fresh(1);
+            if (op == nir_op_ishr) {
+               Operand sh = Fresh(1);
+               e.Bitwise(BwOp::Shl, sh.reg, IOp::R(a), IOp::Imm(16));
+               e.Bitwise(BwOp::Asr, ex.reg, IOp::R(sh.reg), IOp::Imm(16));
+               tmps.push_back(sh);
+            } else {
+               e.Bitwise(BwOp::And, ex.reg, IOp::R(a), IOp::R(IntLit(0xffffu)));
+            }
+            tmps.push_back(ex);
+            src_a = ex.reg;
+         }
          nir_const_value *cv = nir_src_as_const_value(alu->src[1].src);
 
          if (cv) {
-            e.Bitwise(bw, d, IOp::R(a), IOp::Imm(static_cast<uint8_t>(
-                         nir_const_value_as_uint(cv[alu->src[1].swizzle[l]], 32) & 31)));
+            e.Bitwise(bw, d, IOp::R(src_a), IOp::Imm(static_cast<uint8_t>(
+                         nir_const_value_as_uint(cv[alu->src[1].swizzle[l]],
+                                                 alu->src[1].src.ssa->bit_size) & smask)));
          } else {
             Operand t = Fresh(1);
 
-            e.Bitwise(BwOp::And, t.reg, IOp::R(b), IOp::Imm(31));
-            e.Bitwise(bw, d, IOp::R(a), IOp::R(t.reg));
+            e.Bitwise(BwOp::And, t.reg, IOp::R(b), IOp::Imm(smask));
+            e.Bitwise(bw, d, IOp::R(src_a), IOp::R(t.reg));
             tmps.push_back(t);
          }
          break;
@@ -1645,6 +2165,8 @@ Tx::Alu(nir_alu_instr *alu)
 
    FlushWait();
    if (IntAlu(alu))
+      return;
+   if (TryAlu16(alu))
       return;
    switch (alu->op) {
    case nir_op_mov:
@@ -1933,6 +2455,11 @@ Tx::Alu(nir_alu_instr *alu)
       Refuse(why);
    }
    }
+   if (d->bit_size == 16 && !r.f16) {
+      Operand h = ToF16(r, n);
+      Unref(r);
+      r = h;
+   }
    Define(d, r);
 }
 
@@ -1962,7 +2489,13 @@ Tx::LoadConst(nir_load_const_instr *lc)
          return;
       }
    }
-   Define(&lc->def, ConstVec(v, n));
+   Operand c = ConstVec(v, n);
+   if (lc->def.bit_size == 16 && !LoadConstIsInt16(lc)) {
+      Operand h = ToF16(c, n);
+      Unref(c);
+      c = h;
+   }
+   Define(&lc->def, c);
 }
 
 static unsigned
@@ -2871,8 +3404,9 @@ Tx::Intrinsic(nir_intrinsic_instr *in)
    /* the registers phis became (Run, nir_convert_from_ssa): a quad each
     * for the whole program, since loops read them round after round */
    case nir_intrinsic_decl_reg:
-      if (nir_intrinsic_num_array_elems(in) || nir_intrinsic_bit_size(in) != 32)
-         Refuse("register array or not 32 bits");
+      if (nir_intrinsic_num_array_elems(in) ||
+          (nir_intrinsic_bit_size(in) != 32 && nir_intrinsic_bit_size(in) != 16))
+         Refuse("register array or not 16/32 bits");
       r = Fresh(nir_intrinsic_num_components(in));
       Ref(r);
       Define(&in->def, r);
