@@ -25,6 +25,7 @@
 #define SGX_COMPILER_H
 
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
 
 #ifdef __cplusplus
@@ -348,9 +349,6 @@ struct sgx_key {
    bool gxp_mode;
    bool gxp_frag_f16;           /* true: half4 in pa0..pa1 (TypeF16); false: U8888 in pa0 */
    bool gxp_fast_int;           /* true: 16-bit PackS16/PackU16 fast float->int (like psp2cgc -fastint) */
-   uint32_t gxp_ubo_size[SGX_MAX_UBOS]; /* static byte size per UBO slot (0 = unclamped) */
-   uint16_t gxp_tex_width[SGX_MAX_SAMPLERS];
-   uint16_t gxp_tex_height[SGX_MAX_SAMPLERS];
    /* bound UBO slots (bit 1..SGX_MAX_UBOS-1) that are CPU-readable and have no
     * pending/aliased GPU writes: const-offset words may be promoted to SGX_SA_UBO_WORD */
    uint16_t ubo_cpu_mask;
@@ -545,7 +543,14 @@ struct sgx_key {
          bool alpha_to_coverage;
       } fs;
    };
+   /* GXP-only trailing fields (omitted from non-GXP hashing/comparing/copying). */
+   uint32_t gxp_ubo_size[SGX_MAX_UBOS]; /* static byte size per UBO slot (0 = unclamped) */
+   uint16_t gxp_tex_width[SGX_MAX_SAMPLERS];
+   uint16_t gxp_tex_height[SGX_MAX_SAMPLERS];
 };
+
+#define SGX_KEY_SIZE(k) \
+   ((k)->gxp_mode ? sizeof(struct sgx_key) : offsetof(struct sgx_key, gxp_ubo_size))
 
 /* sgx_key vs.flat_prim: IR0 is the vertex's place in a list of lines or
  * triangles, of the draw's vertices or (vs.flat_index) of its indices */

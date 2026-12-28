@@ -274,10 +274,27 @@ psp2sgx_job_add_bo_ta(struct psp2sgx_job *job, struct psp2sgx_bo *bo, bool write
 }
 bool psp2sgx_job_uses_bo(struct psp2sgx_job *job, struct psp2sgx_bo *bo,
                          bool write_only);
+void *psp2sgx_job_alloc_slow(struct psp2sgx_job *job, bool pds, uint32_t size,
+                             uint32_t align, uint32_t *va);
 /* Space in the job's data (general heap) or PDS arena: CPU pointer, GPU
- * address in *va; NULL when out of memory */
-void *psp2sgx_job_alloc(struct psp2sgx_job *job, bool pds, uint32_t size,
-                        uint32_t align, uint32_t *va);
+ * address in *va; NULL when out of memory. align must be a power of two. */
+static inline void *
+psp2sgx_job_alloc(struct psp2sgx_job *job, bool pds, uint32_t size,
+                  uint32_t align, uint32_t *va)
+{
+   struct psp2sgx_arena *a = pds ? &job->pds : &job->data;
+
+   if (a->bo && a->bo->map) {
+      const uint32_t offset = (a->offset + align - 1) & ~(align - 1);
+
+      if (size <= a->bo->size && offset <= a->bo->size - size) {
+         a->offset = offset + size;
+         *va = a->bo->gpu_va + offset;
+         return (char *)a->bo->map + offset;
+      }
+   }
+   return psp2sgx_job_alloc_slow(job, pds, size, align, va);
+}
 /* The data arena's chunk that holds GPU address va, an allocation of no more than a chunk */
 struct psp2sgx_bo *psp2sgx_job_data_chunk(struct psp2sgx_job *job, uint32_t va);
 

@@ -38,23 +38,29 @@
 static uint32_t
 key_hash(const void *key)
 {
-   return _mesa_hash_data(key, sizeof(struct sgx_key));
+   return _mesa_hash_data(key, SGX_KEY_SIZE((const struct sgx_key *)key));
 }
 
 static bool
 key_equal(const void *a, const void *b)
 {
    STATIC_ASSERT(sizeof(struct sgx_key) % 4 == 0);
+   STATIC_ASSERT(offsetof(struct sgx_key, gxp_ubo_size) % 4 == 0);
+   const struct sgx_key *ka = a;
+   const struct sgx_key *kb = b;
+   if (ka->gxp_mode != kb->gxp_mode)
+      return false;
+   const size_t sz = SGX_KEY_SIZE(ka);
    if (!(((uintptr_t)a | (uintptr_t)b) & 3)) {
       const uint32_t *wa = a;
       const uint32_t *wb = b;
-      for (size_t i = 0; i < sizeof(struct sgx_key) / 4; i++) {
+      for (size_t i = 0; i < sz / 4; i++) {
          if (wa[i] != wb[i])
             return false;
       }
       return true;
    }
-   return memcmp(a, b, sizeof(struct sgx_key)) == 0;
+   return memcmp(a, b, sz) == 0;
 }
 
 struct psp2sgx_prog_meta {
@@ -560,7 +566,15 @@ dump_input(const struct psp2sgx_program *prog, const struct sgx_key *key, unsign
    fwrite("SGXN", 1, 4, f);
    fwrite(&ptr_size, sizeof(ptr_size), 1, f);
    fwrite(&key_size, sizeof(key_size), 1, f);
-   fwrite(key, key_size, 1, f);
+   if (key->gxp_mode) {
+      fwrite(key, key_size, 1, f);
+   } else {
+      struct sgx_key tmp;
+
+      memset(&tmp, 0, sizeof(tmp));
+      memcpy(&tmp, key, SGX_KEY_SIZE(key));
+      fwrite(&tmp, key_size, 1, f);
+   }
    fwrite(&blob_size, sizeof(blob_size), 1, f);
    fwrite(prog->nir_blob, 1, prog->nir_size, f);
    fclose(f);
@@ -607,7 +621,7 @@ dump_variant(const struct psp2sgx_program *prog, const struct nir_shader *nir,
 
 /* A compiled variant's flat form: everything the draws and the upload read,
  * without the debug listing. Bump the version when the layout changes. */
-#define SHADER_CACHE_VERSION 39
+#define SHADER_CACHE_VERSION 40
 
 static void
 shader_serialize(struct blob *b, const struct sgx_shader *sh)
@@ -791,7 +805,7 @@ variant_cache_key(struct psp2sgx_context *ctx, struct psp2sgx_program *prog,
       blob_write_bytes(&b, ctx->gs->nir_blob, ctx->gs->nir_size);
    if (key->stage == SGX_STAGE_VERTEX && key->vs.tcs_id && ctx->tcs)
       blob_write_bytes(&b, ctx->tcs->nir_blob, ctx->tcs->nir_size);
-   blob_write_bytes(&b, key, sizeof(*key));
+   blob_write_bytes(&b, key, SGX_KEY_SIZE(key));
    blob_write_uint8(&b, prog->tes ? 1 : 0);
    disk_cache_compute_key(ctx->screen->disk_cache, b.data, b.size, ckey);
    blob_finish(&b);
@@ -824,7 +838,7 @@ psp2sgx_get_variant(struct psp2sgx_context *ctx, struct psp2sgx_program *prog,
    v = CALLOC_STRUCT(psp2sgx_variant);
    if (!v)
       return NULL;
-   v->key = *key;
+   memcpy(&v->key, key, SGX_KEY_SIZE(key));
 
    /* the disk shader cache (and optional external VkPipelineCache): a variant
     * compiled in an earlier run skips sgx_compile; its code is still uploaded

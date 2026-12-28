@@ -105,8 +105,10 @@ st_upload_constants(struct st_context *st, struct gl_program *prog, mesa_shader_
    /* Make all bindless samplers/images bound texture/image units resident in
     * the context.
     */
-   st_make_bound_samplers_resident(st, prog);
-   st_make_bound_images_resident(st, prog);
+   if (unlikely(st->ctx->Extensions.ARB_bindless_texture)) {
+      st_make_bound_samplers_resident(st, prog);
+      st_make_bound_images_resident(st, prog);
+   }
 
    /* update constants */
    if (params && params->NumParameters) {

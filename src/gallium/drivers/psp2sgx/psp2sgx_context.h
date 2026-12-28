@@ -40,6 +40,8 @@ struct psp2sgx_variant {
    bool vs_dms_valid, vs_dms_one;
    uint32_t vs_dms_pa, vs_dms_sa_regs, vs_dms_out;
    uint32_t vs_dms_w2, vs_dms_w4, vs_dms_w5;
+   bool vs_texsize_valid;
+   uint32_t vs_texsize;
 };
 
 struct psp2sgx_program {
@@ -246,8 +248,10 @@ struct psp2sgx_constbuf {
 #define PSP2SGX_DIRTY_VIEWPORT    (1 << 5)
 #define PSP2SGX_DIRTY_SCISSOR     (1 << 6)
 #define PSP2SGX_DIRTY_VERTEX      (1 << 7)
-#define PSP2SGX_DIRTY_TEXTURES    (1 << 8)
+#define PSP2SGX_DIRTY_VS_TEX      (1 << 8)
 #define PSP2SGX_DIRTY_CONSTANTS   (1 << 9)
+#define PSP2SGX_DIRTY_FS_TEX      (1 << 10)
+#define PSP2SGX_DIRTY_TEXTURES    (PSP2SGX_DIRTY_VS_TEX | PSP2SGX_DIRTY_FS_TEX)
 #define PSP2SGX_DIRTY_ALL         0xffffffff
 
 #define PSP2SGX_SEQ_INDICES       65536
@@ -354,6 +358,7 @@ struct psp2sgx_context {
    unsigned sample_mask;
    uint32_t dirty;
    bool zs_has_stencil;
+   bool zs_target_ok;
    bool clip_dirty, raster_dirty;
    bool cached_clip_scissor;
    uint16_t cached_clip_r[4];

@@ -809,8 +809,8 @@ get_array_format(const struct gl_context *ctx, GLint sizeMax, GLint *size)
     * If sizeMax = BGRA_OR_4 it means that size = GL_BGRA is legal and
     * must be handled specially.
     */
-   if (ctx->Extensions.EXT_vertex_array_bgra && sizeMax == BGRA_OR_4 &&
-       *size == GL_BGRA) {
+   if (unlikely(*size == GL_BGRA) && sizeMax == BGRA_OR_4 &&
+       ctx->Extensions.EXT_vertex_array_bgra) {
       format = GL_BGRA;
       *size = 4;
    }

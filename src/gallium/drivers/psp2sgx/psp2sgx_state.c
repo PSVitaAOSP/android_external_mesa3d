@@ -188,7 +188,7 @@ bind_sampler_states(struct pipe_context *pctx, mesa_shader_stage shader,
    for (i = 0; i < SGX_MAX_SAMPLERS; i++)
       if (ctx->samplers[s][i])
          ctx->num_samplers[s] = i + 1;
-   ctx->dirty |= PSP2SGX_DIRTY_TEXTURES;
+   ctx->dirty |= (s == 1 ? PSP2SGX_DIRTY_FS_TEX : PSP2SGX_DIRTY_VS_TEX);
    if (s < 2)
       ctx->dirty_sa[s] = true;
 }
@@ -247,7 +247,7 @@ set_sampler_views(struct pipe_context *pctx, mesa_shader_stage shader,
    while (hi && !ctx->views[s][hi - 1])
       hi--;
    ctx->num_views[s] = hi;
-   ctx->dirty |= PSP2SGX_DIRTY_TEXTURES;
+   ctx->dirty |= (s == 1 ? PSP2SGX_DIRTY_FS_TEX : PSP2SGX_DIRTY_VS_TEX);
    if (s < 2)
       ctx->dirty_sa[s] = true;
 }
@@ -655,6 +655,7 @@ set_framebuffer_state(struct pipe_context *pctx,
       ctx->fb_layer = 0;
    ctx->zs_has_stencil = fb->zsbuf.texture &&
                          util_format_has_stencil(util_format_description(fb->zsbuf.format));
+   ctx->zs_target_ok = !fb->zsbuf.texture || psp2sgx_zs_target_ok(&ctx->framebuffer.zsbuf);
    ctx->dirty |= PSP2SGX_DIRTY_FRAMEBUFFER | PSP2SGX_DIRTY_PROGRAM;
    ctx->raster_dirty = true;
    ctx->clip_dirty = true;

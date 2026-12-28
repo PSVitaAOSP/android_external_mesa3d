@@ -222,8 +222,8 @@ psp2sgx_job_data_chunk(struct psp2sgx_job *job, uint32_t va)
 }
 
 void *
-psp2sgx_job_alloc(struct psp2sgx_job *job, bool pds, uint32_t size,
-                  uint32_t align, uint32_t *va)
+psp2sgx_job_alloc_slow(struct psp2sgx_job *job, bool pds, uint32_t size,
+                       uint32_t align, uint32_t *va)
 {
    struct psp2sgx_arena *a = pds ? &job->pds : &job->data;
    uint32_t offset;

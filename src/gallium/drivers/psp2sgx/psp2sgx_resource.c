@@ -229,7 +229,7 @@ psp2sgx_zs_target_ok(const struct pipe_surface *zs)
 
    return zs->level == 0 &&
           (zs->first_layer == 0 || rsc->base.target == PIPE_TEXTURE_2D_ARRAY) &&
-          rsc->stride[0] % (32u * rsc->cpp) == 0 &&
+          (rsc->stride[0] & (32u * rsc->cpp - 1u)) == 0 &&
           (rsc->base.last_level == 0 || rsc->base.height0 % 32 == 0);
 }
 

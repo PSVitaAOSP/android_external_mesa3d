@@ -322,7 +322,7 @@ vs_key(struct psp2sgx_context *ctx, struct sgx_key *key)
 {
    unsigned i;
 
-   memset(key, 0, sizeof(*key));
+   memset(key, 0, offsetof(struct sgx_key, gxp_ubo_size));
    key->stage = SGX_STAGE_VERTEX;
    key->robust = ctx->robust;
    key->ubo_cpu_mask = ubo_cpu_mask(ctx, 0, ctx->vs->ubo_slots);
@@ -441,7 +441,7 @@ fs_key(struct psp2sgx_context *ctx, struct sgx_key *key)
       cbuf->texture ? psp2sgx_rt_format(cbuf->format) : NULL;
    bool no_alpha = fmt && fmt->no_alpha;
 
-   memset(key, 0, sizeof(*key));
+   memset(key, 0, offsetof(struct sgx_key, gxp_ubo_size));
    key->stage = SGX_STAGE_FRAGMENT;
    key->robust = ctx->robust;
    key->ubo_cpu_mask = ubo_cpu_mask(ctx, 1, ctx->fs->ubo_slots);
@@ -1556,6 +1556,7 @@ prepare_fetch(struct psp2sgx_context *ctx, struct psp2sgx_job *job,
       f->address = address;
       f->stride = stride;
       f->divisor = e->instance_divisor;
+      f->magic = 0;
       /* an indirect draw's instances are not known: its patch draws no more than the
        * divisor is exact for */
       if (f->divisor > 1 && d->indirect)
@@ -2805,6 +2806,25 @@ draw_single(struct psp2sgx_context *ctx, const struct pipe_draw_info *info,
       trimmed.index_bias = 0;
       trimmed.count = info->index_size == 1 ? info->index.resource->width0 :
                       info->index_size ? 1 : PSP2SGX_SEQ_INDICES;
+   } else if (info->mode == MESA_PRIM_TRIANGLES) {
+      if (trimmed.count < 3)
+         return;
+      trimmed.count -= trimmed.count % 3u;
+   } else if (info->mode == MESA_PRIM_TRIANGLE_STRIP ||
+              info->mode == MESA_PRIM_TRIANGLE_FAN) {
+      if (trimmed.count < 3)
+         return;
+   } else if (info->mode == MESA_PRIM_LINES) {
+      if (trimmed.count < 2)
+         return;
+      trimmed.count &= ~1u;
+   } else if (info->mode == MESA_PRIM_LINE_LOOP ||
+              info->mode == MESA_PRIM_LINE_STRIP) {
+      if (trimmed.count < 2)
+         return;
+   } else if (info->mode == MESA_PRIM_POINTS) {
+      if (!trimmed.count)
+         return;
    } else if (!u_trim_pipe_prim(info->mode, &trimmed.count)) {
       return;
    }
@@ -2816,7 +2836,7 @@ draw_single(struct psp2sgx_context *ctx, const struct pipe_draw_info *info,
          fprintf(ctx->screen->debug_out, "psp2sgx: a dispatch's draw without its state\n");
       return;
    }
-   if (ctx->framebuffer.zsbuf.texture && !psp2sgx_zs_target_ok(&ctx->framebuffer.zsbuf)) {
+   if (ctx->framebuffer.zsbuf.texture && !ctx->zs_target_ok) {
       mesa_loge_once("psp2sgx: depth target level %u of a layout the ISP cannot store: "
                      "draw dropped", ctx->framebuffer.zsbuf.level);
       return;
@@ -2840,18 +2860,17 @@ draw_single(struct psp2sgx_context *ctx, const struct pipe_draw_info *info,
    const unsigned vpp = info->mode == MESA_PRIM_POINTS ? 1 :
                         info->mode == MESA_PRIM_LINES ? 2 :
                         info->mode == MESA_PRIM_TRIANGLES ? 3 : 0;
-   uint64_t prims = indirect ? 0 :
-                    (uint64_t)u_prims_for_vertices(info->mode, draw->count) *
-                    info->instance_count;
-
-   /* a geometry program's, when the primitives it emits are known when compiled */
-   if (gs && gs->gs_static_prims >= 0)
-      prims *= gs->gs_invocations * (uint64_t)gs->gs_static_prims;
-
    /* a dispatch's draws are no primitives a query counts, nor an indirect draw's (ES 3.1
     * has no query that would) */
-   if (!ctx->dispatching && !indirect)
+   if (!ctx->dispatching && !indirect && ctx->prims_query[1]) {
+      uint64_t prims = (uint64_t)u_prims_for_vertices(info->mode, draw->count) *
+                       info->instance_count;
+
+      /* a geometry program's, when the primitives it emits are known when compiled */
+      if (gs && gs->gs_static_prims >= 0)
+         prims *= gs->gs_invocations * (uint64_t)gs->gs_static_prims;
       psp2sgx_query_prims(ctx, prims, false);
+   }
    /* under rasterizer discard, programs that write memory run with their primitives off the
     * viewport (key vs.xfb_discard), as transform feedback's */
    const bool stores = ctx->vs->writes_memory || (gs && gs->writes_memory);
@@ -2875,16 +2894,25 @@ draw_single(struct psp2sgx_context *ctx, const struct pipe_draw_info *info,
       return;
    }
 
-   memset(&d, 0, sizeof(d));
+   d.gs_prims = 0;
+   d.index_address = 0;
+   d.index_size = 0;
+   d.seq_blocks = false;
+   d.indirect = NULL;
+   d.num_fetch = 0;
+   d.mask_update = 0;
+   d.vis = 0;
    const uint32_t vs_key_dirty = PSP2SGX_DIRTY_PROGRAM | PSP2SGX_DIRTY_VERTEX |
-                                 PSP2SGX_DIRTY_RASTERIZER | PSP2SGX_DIRTY_TEXTURES;
+                                 (ctx->vs->tex_units ? PSP2SGX_DIRTY_VS_TEX : 0);
    const uint32_t fs_key_dirty = PSP2SGX_DIRTY_PROGRAM | PSP2SGX_DIRTY_FRAMEBUFFER |
-                                 PSP2SGX_DIRTY_BLEND | PSP2SGX_DIRTY_ZSA |
-                                 PSP2SGX_DIRTY_RASTERIZER | PSP2SGX_DIRTY_TEXTURES;
+                                 PSP2SGX_DIRTY_BLEND |
+                                 (ctx->fs->tex_units ? PSP2SGX_DIRTY_FS_TEX : 0);
    const bool simple_vs = !gs && !ctx->tess_pass && !xfb && !ctx->xfb_stores && !stores &&
                           !ctx->vs->flat_images && !flat_prim(ctx, info);
    if (simple_vs && !(ctx->dirty & vs_key_dirty) &&
        ctx->cached_vs_prog == ctx->vs && ctx->cached_vs_variant &&
+       ctx->cached_vs_variant->key.vs.depth_clamp == ctx->rasterizer->base.depth_clamp &&
+       ctx->cached_vs_variant->key.vs.clip_halfz == ctx->rasterizer->base.clip_halfz &&
        (ctx->vs->ubo_slots <= 1 ||
         ctx->cached_vs_variant->key.ubo_cpu_mask == ubo_cpu_mask(ctx, 0, ctx->vs->ubo_slots))) {
       d.vs = ctx->cached_vs_variant;
@@ -2989,6 +3017,8 @@ draw_single(struct psp2sgx_context *ctx, const struct pipe_draw_info *info,
    }
    if (!(ctx->dirty & fs_key_dirty) && !ctx->fs->flat_images &&
        ctx->cached_fs_prog == ctx->fs && ctx->cached_fs_variant &&
+       ctx->cached_fs_variant->key.fs.face_swap ==
+          (ctx->fs->reads_face && ctx->rasterizer->base.front_ccw) &&
        (ctx->fs->ubo_slots <= 1 ||
         ctx->cached_fs_variant->key.ubo_cpu_mask == ubo_cpu_mask(ctx, 1, ctx->fs->ubo_slots)) &&
        (ctx->fs->tint_uniform_slot < 0 ||
@@ -3005,7 +3035,10 @@ draw_single(struct psp2sgx_context *ctx, const struct pipe_draw_info *info,
          ctx->cached_fs_variant = NULL;
       }
    }
-   ctx->dirty &= ~(vs_key_dirty | fs_key_dirty);
+   ctx->dirty &= ~(PSP2SGX_DIRTY_PROGRAM | PSP2SGX_DIRTY_VERTEX |
+                   PSP2SGX_DIRTY_FRAMEBUFFER | PSP2SGX_DIRTY_BLEND |
+                   PSP2SGX_DIRTY_ZSA | PSP2SGX_DIRTY_RASTERIZER |
+                   PSP2SGX_DIRTY_VS_TEX | PSP2SGX_DIRTY_FS_TEX);
    if (!d.vs || !d.vs->shader || !d.fs || !d.fs->shader)
       return;           /* reported when the variant failed to compile */
    if (!link_varyings(ctx, &d))

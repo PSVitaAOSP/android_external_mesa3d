@@ -766,30 +766,37 @@ psp2sgx_job_draw(struct psp2sgx_job *job, const struct psp2sgx_draw *d)
    const unsigned num_pds_tex = fs->num_pds_tex;
    const uint32_t used_mask = fs->pds_varying_used_mask;
    const unsigned uses = util_bitcount(used_mask);
-   bool fs_link_eq = true;
-   bool pds_tex_eq = true;
+   bool fs_prim_hit = false;
 
-   for (i = 0; i < fs->num_varyings; i++) {
-      if (job->last_fs_link[i] != d->fs_link[i]) {
-         fs_link_eq = false;
-         break;
-      }
-   }
-   if (fs_link_eq && num_pds_tex) {
-      const uint32_t *a = &job->last_pds_tex[0][0];
-      const uint32_t *b = &d->pds_tex[0][0];
-      const unsigned words = num_pds_tex * 4u;
+   if (job->last_fs_variant == d->fs && job->last_fs_prim) {
+      bool fs_link_eq = true;
 
-      for (i = 0; i < words; i++) {
-         if (a[i] != b[i]) {
-            pds_tex_eq = false;
+      for (i = 0; i < fs->num_varyings; i++) {
+         if (job->last_fs_link[i] != d->fs_link[i]) {
+            fs_link_eq = false;
             break;
          }
       }
+      if (fs_link_eq) {
+         bool pds_tex_eq = true;
+
+         if (num_pds_tex) {
+            const uint32_t *a = &job->last_pds_tex[0][0];
+            const uint32_t *b = &d->pds_tex[0][0];
+            const unsigned words = num_pds_tex * 4u;
+
+            for (i = 0; i < words; i++) {
+               if (a[i] != b[i]) {
+                  pds_tex_eq = false;
+                  break;
+               }
+            }
+         }
+         fs_prim_hit = pds_tex_eq;
+      }
    }
 
-   if (job->last_fs_variant == d->fs && job->last_fs_prim &&
-       fs_link_eq && pds_tex_eq) {
+   if (fs_prim_hit) {
       fs_prim = job->last_fs_prim;
       fs_prim_units = job->last_fs_prim_units;
    } else {
@@ -976,9 +983,16 @@ psp2sgx_job_draw(struct psp2sgx_job *job, const struct psp2sgx_draw *d)
    const uint32_t outselects =
       (4 + vs->num_varying_words + (vs->writes_psiz ? 1 : 0)) << 24 |
       OUTSELECTS_WPRESENT | (vs->writes_psiz ? OUTSELECTS_SIZE : 0);
-   uint32_t texsize = 0;
-   for (k = 0; k < vs->num_varyings; k++)            /* UV or UVST */
-      texsize |= (vs->varyings[k].components == 2 ? 1u : 7u) << (3 * k);
+   uint32_t texsize;
+   if (d->vs->vs_texsize_valid) {
+      texsize = d->vs->vs_texsize;
+   } else {
+      texsize = 0;
+      for (k = 0; k < vs->num_varyings; k++)         /* UV or UVST */
+         texsize |= (vs->varyings[k].components == 2 ? 1u : 7u) << (3 * k);
+      d->vs->vs_texsize = texsize;
+      d->vs->vs_texsize_valid = true;
+   }
 
    if (job->has_last_state &&
        job->last_state_fs_sec == fs_sec && job->last_state_fs_prim == fs_prim &&
@@ -1049,7 +1063,8 @@ psp2sgx_job_draw(struct psp2sgx_job *job, const struct psp2sgx_draw *d)
          state = psp2sgx_job_alloc(job, false, STATE_WORDS * 4, 16, &state_va);
          if (!state)
             return false;
-         memcpy(state, state_buf, sizeof(state_buf));
+         for (i = 0; i < STATE_WORDS; i++)
+            state[i] = state_buf[i];
          pds_init(&b);
          k = pds_pair(&b, 0, state_va, pds_doutd1(0, STATE_WORDS));
          i = pds_pair(&b, 0, doutu0(screen, 0, st->copy_state, 0), 0);
@@ -1059,7 +1074,8 @@ psp2sgx_job_draw(struct psp2sgx_job *job, const struct psp2sgx_draw *d)
          pds_emit(&b, PDS_HALT);
          copy_pds = put_pds(job, &b, 16, &copy_units);
          if (copy_pds) {
-            memcpy(job->last_state, state_buf, sizeof(state_buf));
+            for (i = 0; i < STATE_WORDS; i++)
+               job->last_state[i] = state_buf[i];
             job->last_copy_pds = copy_pds;
             job->last_copy_units = copy_units;
             job->has_last_state = true;
@@ -1118,6 +1134,13 @@ psp2sgx_job_draw(struct psp2sgx_job *job, const struct psp2sgx_draw *d)
       bool vs_pds_hit = false;
 
       for (unsigned c = 0; c < PSP2SGX_VS_PDS_CACHE; c++) {
+         if (!job->vs_pds_cache[c].valid ||
+             job->vs_pds_cache[c].code_va != d->vs->code_va ||
+             job->vs_pds_cache[c].num_temps != (uint8_t)vs->num_temps ||
+             job->vs_pds_cache[c].sysval_pa != vs->sysval_pa ||
+             job->vs_pds_cache[c].flags != vs_pds_flags ||
+             job->vs_pds_cache[c].num_fetch != (uint8_t)d->num_fetch)
+            continue;
          bool fetch_eq = true;
          if (d->num_fetch) {
             STATIC_ASSERT(sizeof(d->fetch[0]) % 4 == 0);
@@ -1132,13 +1155,7 @@ psp2sgx_job_draw(struct psp2sgx_job *job, const struct psp2sgx_draw *d)
                }
             }
          }
-         if (job->vs_pds_cache[c].valid &&
-             job->vs_pds_cache[c].code_va == d->vs->code_va &&
-             job->vs_pds_cache[c].num_temps == (uint8_t)vs->num_temps &&
-             job->vs_pds_cache[c].sysval_pa == vs->sysval_pa &&
-             job->vs_pds_cache[c].flags == vs_pds_flags &&
-             job->vs_pds_cache[c].num_fetch == (uint8_t)d->num_fetch &&
-             fetch_eq) {
+         if (fetch_eq) {
             vs_pds = job->vs_pds_cache[c].vs_pds;
             vs_units = job->vs_pds_cache[c].vs_units;
             vs_pa = job->vs_pds_cache[c].vs_pa;

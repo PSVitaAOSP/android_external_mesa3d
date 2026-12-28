@@ -869,23 +869,50 @@ _mesa_propagate_uniforms_to_driver_storage(struct gl_uniform_storage *uni,
 
 	 if (src_vector_byte_stride == store->vector_stride) {
 	    if (extra_stride) {
-	       for (j = 0; j < count; j++) {
-	          memcpy(dst, src, src_vector_byte_stride * vectors);
-	          src += src_vector_byte_stride * vectors;
-	          dst += store->vector_stride * vectors;
+	       const unsigned bytes = src_vector_byte_stride * vectors;
 
-	          dst += extra_stride;
+	       for (j = 0; j < count; j++) {
+	          if (bytes <= 64 && (bytes & 3) == 0 &&
+	              !(((uintptr_t)dst | (uintptr_t)src) & 3)) {
+	             uint32_t *wdst = (uint32_t *)dst;
+	             const uint32_t *wsrc = (const uint32_t *)src;
+	             for (unsigned k = 0; k < (bytes >> 2); k++)
+	                wdst[k] = wsrc[k];
+	          } else {
+	             memcpy(dst, src, bytes);
+	          }
+	          src += bytes;
+	          dst += store->vector_stride * vectors + extra_stride;
 	       }
 	    } else {
 	       /* Unigine Heaven benchmark gets here */
-	       memcpy(dst, src, src_vector_byte_stride * vectors * count);
-	       src += src_vector_byte_stride * vectors * count;
+	       const unsigned bytes = src_vector_byte_stride * vectors * count;
+
+	       if (bytes <= 64 && (bytes & 3) == 0 &&
+	           !(((uintptr_t)dst | (uintptr_t)src) & 3)) {
+	          uint32_t *wdst = (uint32_t *)dst;
+	          const uint32_t *wsrc = (const uint32_t *)src;
+	          for (unsigned k = 0; k < (bytes >> 2); k++)
+	             wdst[k] = wsrc[k];
+	       } else {
+	          memcpy(dst, src, bytes);
+	       }
+	       src += bytes;
 	       dst += store->vector_stride * vectors * count;
 	    }
 	 } else {
 	    for (j = 0; j < count; j++) {
 	       for (v = 0; v < vectors; v++) {
-	          memcpy(dst, src, src_vector_byte_stride);
+	          if (src_vector_byte_stride <= 64 &&
+	              (src_vector_byte_stride & 3) == 0 &&
+	              !(((uintptr_t)dst | (uintptr_t)src) & 3)) {
+	             uint32_t *wdst = (uint32_t *)dst;
+	             const uint32_t *wsrc = (const uint32_t *)src;
+	             for (unsigned k = 0; k < (src_vector_byte_stride >> 2); k++)
+	                wdst[k] = wsrc[k];
+	          } else {
+	             memcpy(dst, src, src_vector_byte_stride);
+	          }
 	          src += src_vector_byte_stride;
 	          dst += store->vector_stride;
 	       }
@@ -1504,6 +1531,57 @@ _mesa_uniform(GLint location, GLsizei count, const GLvoid *values,
        */
       assert(uni->array_elements > 0 || location == (int)uni->remap_location);
       offset = location - uni->remap_location;
+
+      if (!ctx->Const.PackedDriverUniformStorage &&
+          count == 1 &&
+          basicType == GLSL_TYPE_FLOAT &&
+          !uni->array_elements &&
+          uni->type->base_type == GLSL_TYPE_FLOAT &&
+          uni->type->matrix_columns == 1 &&
+          !uni->unknown_src_ctx &&
+          uni->num_driver_storage == 1 &&
+          uni->driver_storage[0].format == uniform_native &&
+          !(((uintptr_t)values | (uintptr_t)uni->driver_storage[0].data) & 3)) {
+         const unsigned components = uni->type->vector_elements;
+         const uint32_t *wsrc = (const uint32_t *)values;
+         uint32_t *wdst = (uint32_t *)uni->storage;
+         bool same = true;
+
+         for (unsigned i = 0; i < components; i++) {
+            if (wdst[i] != wsrc[i]) {
+               same = false;
+               break;
+            }
+         }
+         if (same)
+            return;
+
+         st_state_bitset new_driver_state = {0};
+         unsigned mask = uni->active_shader_mask;
+         while (mask) {
+            unsigned index = u_bit_scan(&mask);
+
+            assert(index < MESA_SHADER_MESH_STAGES);
+            ST_SET_STATES(new_driver_state, ctx->DriverFlags.NewShaderConstants[index]);
+         }
+         FLUSH_VERTICES(ctx, BITSET_IS_EMPTY(new_driver_state) ? _NEW_PROGRAM_CONSTANTS : 0, 0);
+         ST_SET_STATES(ctx->NewDriverState, new_driver_state);
+         if (uni->first_set_by) {
+            if (uni->first_set_by != ctx)
+               uni->unknown_src_ctx = true;
+         } else {
+            uni->first_set_by = ctx;
+         }
+
+         uint32_t *ddst = (uint32_t *)uni->driver_storage[0].data;
+         for (unsigned i = 0; i < components; i++) {
+            const uint32_t v = wsrc[i];
+
+            wdst[i] = v;
+            ddst[i] = v;
+         }
+         return;
+      }
    } else {
       uni = validate_uniform(location, count, values, &offset, ctx, shProg,
                              basicType, src_components);
