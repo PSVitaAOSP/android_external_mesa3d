@@ -598,9 +598,11 @@ private:
       int sa_base;
       uint8_t start_lane;
       uint8_t words;
+      bool f16_only;
    };
    std::vector<UboVec4> ubo_vec4s;
-   bool FindPromotedUbo(const nir_intrinsic_instr *in, int &sa_base, unsigned &lane_off) const;
+   bool FindPromotedUbo(const nir_intrinsic_instr *in, int &sa_base, unsigned &lane_off,
+                        bool *is_f16 = nullptr) const;
    bool pds_raw_fast = false;
    int pds_raw_tint_slot = -1;
    int const_data_sa = -1;
@@ -1665,7 +1667,116 @@ Tx::TryAlu16(nir_alu_instr *alu)
          Define(d, r);
          return true;
       }
+      /* Multi-source F16 vec2/3/4 (e.g. mediump vec4(rgb, a)): assemble natively
+       * into one F16 register pair using per-lane 4-bit F16 write masks instead
+       * of widening every lane to F32 and repacking. */
+      bool all_f16_or_const = true;
+      for (unsigned i = 0; i < n; i++) {
+         if (!IsConst(lane[i].swz[0]) && !lane[i].f16) {
+            all_f16_or_const = false;
+            break;
+         }
+      }
+      if (all_f16_or_const && have) {
+         Operand dst = Fresh(2);
+         dst.f16 = true;
+         dst.swz = XYZW;
+         const uint8_t full_rm = n > 2 ? 3u : 1u;
+         uint8_t done = 0;
+         for (unsigned i = 0; i < n; i++) {
+            if (done & (1u << i))
+               continue;
+            const bool first_write = (done == 0);
+            const bool ic = IsConst(lane[i].swz[0]);
+            const Mod mod = lane[i].mod;
+            const Reg base_reg = ic ? Reg::C(0) : Pair(lane[i].reg, 0);
+            Swizzle sw = {Ch::Zero, Ch::Zero, Ch::Zero, Ch::Zero};
+            uint8_t lm = 0;
+            for (unsigned j = i; j < n; j++) {
+               if (done & (1u << j))
+                  continue;
+               const bool jc = IsConst(lane[j].swz[0]);
+               const bool match = jc ? (lane[j].mod == mod)
+                                     : (!ic && lane[j].reg.bank == lane[i].reg.bank &&
+                                        lane[j].reg.n == lane[i].reg.n && lane[j].mod == mod);
+               if (match) {
+                  sw[j] = lane[j].swz[0];
+                  lm |= static_cast<uint8_t>(1u << j);
+               }
+            }
+            done |= lm;
+            const uint8_t rm = first_write
+                                  ? full_rm
+                                  : static_cast<uint8_t>(((lm & 0x3u) ? 1u : 0u) |
+                                                         ((lm & 0xcu) ? 2u : 0u));
+            e.Vec16(VecOp::Add, {Pair(dst.reg, 0), rm}, {base_reg, sw, mod}, {Reg::C(0), XXXX},
+                    Pred::None, false, first_write ? uint8_t{0} : lm);
+         }
+         Define(d, dst);
+         return true;
+      }
       return false;
+   }
+   case nir_op_bcsel: {
+      if (in_secondary)
+         return false;
+      Operand a = AluSrcRaw(alu, 1, n);
+      Operand b = AluSrcRaw(alu, 2, n);
+      if (!a.f16 && !b.f16)
+         return false;
+      Cmp p;
+      if (!AluCmp(alu, 0, n, p)) {
+         const float zero[4] = {0, 0, 0, 0};
+         p.cond = Cond::Ne;
+         p.a = AluSrc(alu, 0, n);
+         p.b = ConstVec(zero, n);
+      }
+      if (p.chain == 2 && CanInvertCmp(p, key->gxp_mode)) {
+         p = InvertCmp(p);
+         std::swap(a, b);
+      }
+      std::vector<Operand> tmps;
+      if (!a.f16) {
+         a = ToF16(a, n);
+         if (a.quad >= 0)
+            tmps.push_back(a);
+      }
+      if (!b.f16) {
+         b = ToF16(b, n);
+         if (b.quad >= 0)
+            tmps.push_back(b);
+      }
+      CmpPrepare(p);
+      bool scalar_cond = true;
+      for (unsigned l = 1; l < n && scalar_cond; l++) {
+         scalar_cond = p.a.swz[l] == p.a.swz[0] && p.b.swz[l] == p.b.swz[0];
+         if (p.chain) {
+            for (unsigned k = 0; k < p.extra_count && scalar_cond; k++)
+               scalar_cond = p.extra[k].a.swz[l] == p.extra[k].a.swz[0] &&
+                             p.extra[k].b.swz[l] == p.extra[k].b.swz[0];
+         }
+      }
+      Operand dst = Fresh(2);
+      const uint8_t m16 = n > 2 ? 3 : 1;
+      dst.f16 = true;
+      dst.swz = XYZW;
+      e.Vec16(VecOp::Add, {Pair(dst.reg, 0), m16}, Direct16(b), {Reg::C(0), XXXX});
+      if (scalar_cond) {
+         CmpTest(p, 2, 0);
+         e.Vec16(VecOp::Add, {Pair(dst.reg, 0), m16}, Direct16(a), {Reg::C(0), XXXX}, Pred::P2);
+      } else {
+         for (unsigned l = 0; l < n; l++) {
+            CmpTest(p, 2, l);
+            const uint8_t lm = static_cast<uint8_t>(1u << l);
+            const uint8_t rm = l < 2 ? 1u : 2u;
+            e.Vec16(VecOp::Add, {Pair(dst.reg, 0), rm}, Direct16(a), {Reg::C(0), XXXX}, Pred::P2,
+                    false, lm);
+         }
+      }
+      for (Operand &t : tmps)
+         Unref(t);
+      Define(d, dst);
+      return true;
    }
    case nir_op_fneg: {
       Operand s = AluSrcRaw(alu, 0, n);
@@ -1747,6 +1858,103 @@ Tx::TryAlu16(nir_alu_instr *alu)
       Define(d, Binary16(VecOp::Frc, a, a, n));
       return true;
    }
+   case nir_op_ffloor: {
+      Operand a = AluSrc16(alu, 0, n);
+      Operand zero;
+      zero.reg = Reg::C(0);
+      zero.swz = {Ch::Zero, Ch::Zero, Ch::Zero, Ch::Zero};
+      zero.f16 = true;
+      Operand neg_flr = Binary16(VecOp::Frc, zero, a, n);
+      Operand pos_flr = neg_flr;
+      pos_flr.mod = Mod::Neg;
+      Operand res = Binary16(VecOp::Add, pos_flr, zero, n);
+      Unref(neg_flr);
+      Define(d, res);
+      return true;
+   }
+   case nir_op_fceil: {
+      Operand a = AluSrc16(alu, 0, n);
+      Operand na = a;
+      na.mod = Negated(na.mod);
+      Operand zero;
+      zero.reg = Reg::C(0);
+      zero.swz = {Ch::Zero, Ch::Zero, Ch::Zero, Ch::Zero};
+      zero.f16 = true;
+      Define(d, Binary16(VecOp::Frc, zero, na, n));
+      return true;
+   }
+   case nir_op_fsat: {
+      Operand a = AluSrc16(alu, 0, n);
+      Operand zero;
+      zero.reg = Reg::C(0);
+      zero.swz = {Ch::Zero, Ch::Zero, Ch::Zero, Ch::Zero};
+      zero.f16 = true;
+      Operand one;
+      one.reg = Reg::C(0);
+      one.swz = {Ch::One, Ch::One, Ch::One, Ch::One};
+      one.f16 = true;
+      Operand lo = Binary16(VecOp::Max, a, zero, n, true);
+      Operand hi = Binary16(VecOp::Min, lo, one, n, true);
+      Unref(lo);
+      Define(d, hi);
+      return true;
+   }
+   case nir_op_ftrunc: {
+      /* 3-op branchless F16 trunc: -floor(|x|) clamped against x via max/min. */
+      Operand a = AluSrc16(alu, 0, n);
+      Operand abs_a = a;
+      abs_a.mod = Mod::Abs;
+      Operand zero;
+      zero.reg = Reg::C(0);
+      zero.swz = {Ch::Zero, Ch::Zero, Ch::Zero, Ch::Zero};
+      zero.f16 = true;
+      Operand neg_flr = Binary16(VecOp::Frc, zero, abs_a, n);
+      Operand hi = Binary16(VecOp::Max, neg_flr, a, n, true);
+      Operand pos_flr = neg_flr;
+      pos_flr.mod = Mod::Neg;
+      Operand res = Binary16(VecOp::Min, pos_flr, hi, n, true);
+      Unref(neg_flr);
+      Unref(hi);
+      Define(d, res);
+      return true;
+   }
+   case nir_op_fsign: {
+      if (in_secondary)
+         return false;
+      Operand a = AluSrc16(alu, 0, n);
+      Operand a32 = ToF32(a, n);
+      const float zero[4] = {0, 0, 0, 0};
+      Operand z = ConstVec(zero, n);
+      Operand dst = Fresh(2);
+      const uint8_t m16 = n > 2 ? 3 : 1;
+      dst.f16 = true;
+      dst.swz = XYZW;
+      e.Vec16(VecOp::Add, {Pair(dst.reg, 0), m16}, {Reg::C(0), {Ch::Zero, Ch::Zero, Ch::Zero, Ch::Zero}},
+              {Reg::C(0), XXXX});
+      Cmp gt{}, lt{};
+      gt.cond = Cond::Gt;
+      gt.a = a32;
+      gt.b = z;
+      lt.cond = Cond::Lt;
+      lt.a = a32;
+      lt.b = z;
+      CmpPrepare(gt);
+      CmpPrepare(lt);
+      for (unsigned l = 0; l < n; l++) {
+         const uint8_t lm = static_cast<uint8_t>(1u << l);
+         const uint8_t rm = l < 2 ? 1u : 2u;
+         CmpTest(gt, 2, l);
+         e.Vec16(VecOp::Add, {Pair(dst.reg, 0), rm}, {Reg::C(0), {Ch::One, Ch::One, Ch::One, Ch::One}},
+                 {Reg::C(0), XXXX}, Pred::P2, false, lm);
+         CmpTest(lt, 2, l);
+         e.Vec16(VecOp::Add, {Pair(dst.reg, 0), rm},
+                 {Reg::C(0), {Ch::One, Ch::One, Ch::One, Ch::One}, Mod::Neg},
+                 {Reg::C(0), XXXX}, Pred::P2, false, lm);
+      }
+      Unref(a32);
+      Define(d, dst);
+      return true;
+   }
    case nir_op_ffma: {
       Operand a = AluSrc16(alu, 0, n);
       Operand b = AluSrc16(alu, 1, n);
@@ -1801,6 +2009,27 @@ Tx::TryAlu16(nir_alu_instr *alu)
    case nir_op_fdot4: {
       const unsigned dn = alu->op == nir_op_fdot2 ? 2u :
                           alu->op == nir_op_fdot3 ? 3u : 4u;
+      if (dn == 4) {
+         std::vector<Operand> tmps;
+         Operand a = AluSrc16(alu, 0, 4);
+         Operand b = AluSrc16(alu, 1, 4);
+         if (!CanVec16Src2(b, 4) && CanVec16Src2(a, 4))
+            std::swap(a, b);
+         if (!a.f16) {
+            a = ToF16(a, 4);
+            if (a.quad >= 0)
+               tmps.push_back(a);
+         }
+         const Src sb = Materialize16(b, 4, tmps);
+         Operand r = Fresh(2);
+         r.f16 = true;
+         r.swz = XXXX;
+         e.Vec16(VecOp::Dp, {Pair(r.reg, 0), 0x1}, Direct16(a), sb);
+         for (Operand &t : tmps)
+            Unref(t);
+         Define(d, r);
+         return true;
+      }
       Operand a = AluSrc16(alu, 0, dn);
       Operand b = AluSrc16(alu, 1, dn);
       Operand prod = Binary16(VecOp::Mul, a, b, dn);
@@ -1810,21 +2039,13 @@ Tx::TryAlu16(nir_alu_instr *alu)
       if (dn == 2) {
          e.Vec16(VecOp::Add, {Pair(r.reg, 0), 1}, {Pair(prod.reg, 0), XXXX, Mod::None},
                  {Pair(prod.reg, 0), YYYY, Mod::None});
-      } else if (dn == 3) {
+      } else {
          Operand t = Fresh(2);
          t.f16 = true;
          e.Vec16(VecOp::Add, {Pair(t.reg, 0), 1}, {Pair(prod.reg, 0), XXXX, Mod::None},
                  {Pair(prod.reg, 0), YYYY, Mod::None});
          e.Vec16(VecOp::Add, {Pair(r.reg, 0), 1}, {Pair(t.reg, 0), XXXX, Mod::None},
                  {Pair(prod.reg, 0), ZZZZ, Mod::None});
-         Unref(t);
-      } else {
-         Operand t = Fresh(2);
-         t.f16 = true;
-         e.Vec16(VecOp::Add, {Pair(t.reg, 0), 1}, {Pair(prod.reg, 0), XYZW, Mod::None},
-                 {Pair(prod.reg, 0), ZWZW, Mod::None});
-         e.Vec16(VecOp::Add, {Pair(r.reg, 0), 1}, {Pair(t.reg, 0), XXXX, Mod::None},
-                 {Pair(t.reg, 0), YYYY, Mod::None});
          Unref(t);
       }
       Unref(prod);
@@ -4380,22 +4601,22 @@ Tx::Alu(nir_alu_instr *alu)
          Store(r.reg, mask, I2);
          r.mod = Mod::Neg;
       } else {
-         /* Keep +0.0 sign bit for x in [0, 1) (dEQP floor.*_lowp_*). */
-         e.Vec(VecOp::Frc, {I1, 0xf}, sa, sa);
-         e.Vec(VecOp::Add, {I2, 0xf}, {I1, XYZW, Mod::Neg}, sa);
+         /* Frc(0, sa) = -floor(sa) preserves ±inf (unlike Frc(sa, sa) = NaN);
+          * Add(-I1, +0.0) negates and normalizes -0.0 -> +0.0 for x in [0, 1). */
+         e.Vec(VecOp::Frc, {I1, 0xf}, ConstZero, sa);
+         e.Vec(VecOp::Add, {I2, 0xf}, {I1, XYZW, Mod::Neg}, ConstZero);
          Store(r.reg, mask, I2);
       }
       break;
    }
    case nir_op_fceil: {
-      /* ceil(a) = a + fract(-a) */
+      /* ceil(a) = -floor(-a) = Frc(0, -a) (1 op, preserves ±inf and +0.0) */
       a = AluSrc(alu, 0, n);
       a.mod = Negated(a.mod);
       const Src sn = Materialize(I0, a);
 
       r = Fresh(n);
-      e.Vec(VecOp::Frc, {I1, 0xf}, sn, sn);
-      e.Vec(VecOp::Add, {I2, 0xf}, {I0, XYZW, Mod::Neg}, {I1, XYZW});
+      e.Vec(VecOp::Frc, {I2, 0xf}, ConstZero, sn);
       Store(r.reg, mask, I2);
       break;
    }
@@ -4575,6 +4796,39 @@ Tx::Alu(nir_alu_instr *alu)
                e.Ima32(r.reg, r.reg, IOp::Imm(1), k_iop, 0, neg2, false, Pred::P2);
                for (Operand &t : tmps)
                   Unref(t);
+            } else if (op_alu->op == nir_op_ffma) {
+               /* 1-instruction predicated VMAD2 (SVPRED p0): r = a * b + r when cond holds. */
+               Operand ma = AluSrc(op_alu, 0, 1);
+               Operand mb = AluSrc(op_alu, 1, 1);
+               auto can_mad2_s0 = [](const Operand &o) {
+                  return !o.f16 && (o.mod == Mod::None || o.mod == Mod::Abs) &&
+                         (o.reg.bank == Bank::Temp || o.reg.bank == Bank::PrimAttr ||
+                          o.reg.bank == Bank::Virtual) &&
+                         !IsConst(o.swz[0]);
+               };
+               auto can_mad2_s1 = [](const Operand &o) {
+                  return !o.f16 && o.mod == Mod::None && o.reg.bank != Bank::Internal &&
+                         o.reg.bank != Bank::Const && !IsConst(o.swz[0]);
+               };
+               if (!can_mad2_s0(ma) && can_mad2_s0(mb))
+                  std::swap(ma, mb);
+               if (can_mad2_s0(ma) && can_mad2_s1(mb)) {
+                  CmpTest(p, 0, 0);
+                  const Ch ch0 = ma.swz[0], ch1 = mb.swz[0];
+                  const Swizzle sw0 = (static_cast<unsigned>(ch0) & 1u) ? YYYY : XXXX;
+                  const Swizzle sw1 = (static_cast<unsigned>(ch1) & 1u) ? YYYY : XXXX;
+                  e.Mad2({r.reg, 0x1}, {PairOf(ma.reg, ch0), sw0, ma.mod},
+                         {PairOf(mb.reg, ch1), sw1, Mod::None}, {r.reg, XXXX, Mod::None},
+                         Pred::P0);
+               } else {
+                  Operand prod = Binary(VecOp::Mul, ma, mb, 1);
+                  e.Vec(VecOp::Add, {r.reg, 0x1}, {r.reg, XXXX, Mod::None},
+                        {prod.reg, XXXX, Mod::None}, Pred::P2);
+                  Unref(prod);
+               }
+               Release(op_alu->src[0].src.ssa);
+               Release(op_alu->src[1].src.ssa);
+               break;
             } else {
                const VecOp vop = (op_alu->op == nir_op_fmul) ? VecOp::Mul : VecOp::Add;
                Operand k = AluSrc(op_alu, op_k_idx, 1);
@@ -4799,7 +5053,8 @@ Tx::UniformLoad(nir_intrinsic_instr *in)
  * mad.i32 and lda32 as a default uniform's, by 1 onto the block's base word.
  */
 bool
-Tx::FindPromotedUbo(const nir_intrinsic_instr *in, int &sa_base, unsigned &lane_off) const
+Tx::FindPromotedUbo(const nir_intrinsic_instr *in, int &sa_base, unsigned &lane_off,
+                    bool *is_f16) const
 {
    if (key->gxp_mode || ubo_vec4s.empty() || in->def.bit_size != 32)
       return false;
@@ -4822,6 +5077,9 @@ Tx::FindPromotedUbo(const nir_intrinsic_instr *in, int &sa_base, unsigned &lane_
          if (u.sa_base >= 0 && (u.lane_mask & mask) == mask && l0 >= u.start_lane) {
             sa_base = u.sa_base;
             lane_off = l0 - u.start_lane;
+            if (is_f16)
+               *is_f16 = u.f16_only && u.words == 2 &&
+                         sh->sa[u.sa_base].kind == SGX_SA_UBO_F16;
             return true;
          }
          return false;
@@ -4835,9 +5093,11 @@ Tx::UboLoad(nir_intrinsic_instr *in)
 {
    int promo_sa = -1;
    unsigned promo_lane = 0;
-   if (FindPromotedUbo(in, promo_sa, promo_lane)) {
+   bool promo_f16 = false;
+   if (FindPromotedUbo(in, promo_sa, promo_lane, &promo_f16)) {
       Operand r;
       r.reg = Reg::Sa(static_cast<uint8_t>(promo_sa));
+      r.f16 = promo_f16;
       for (unsigned c = 0; c < 4; c++)
          r.swz[c] = static_cast<Ch>(c < in->num_components ? (promo_lane + c) : promo_lane);
       return r;
@@ -7447,11 +7707,19 @@ Tx::FindPdsTex()
          if (existing >= 0) {
             fs_pds[static_cast<size_t>(existing)].texes.push_back(tex);
          } else if (fs_pds.size() < SGX_MAX_FS_PDS_TEX) {
+            const bool f16 = (key->tex.tex_kind[tex->texture_index] == SGX_TEX_NARROW);
+            unsigned pa_used = 0;
+            for (const FsPdsEntry &e0 : fs_pds)
+               pa_used += e0.f16 ? 2u : 4u;
+            /* Keep PA pressure bounded for high unified-store occupancy when
+             * expanding beyond 4 PDS DOUTT textures. */
+            if (fs_pds.size() >= 4 && pa_used + (f16 ? 2u : 4u) > 20u)
+               continue;
             FsPdsEntry pe{};
             pe.loc = static_cast<unsigned>(loc);
             pe.unit = static_cast<uint8_t>(tex->texture_index);
             pe.sampler = static_cast<uint8_t>(tex->sampler_index);
-            pe.f16 = (key->tex.tex_kind[tex->texture_index] == SGX_TEX_NARROW);
+            pe.f16 = f16;
             pe.raw = false;
             pe.pa_base = 0;
             pe.texes.push_back(tex);
@@ -7600,9 +7868,20 @@ Tx::MatchPredAlu(const nir_alu_instr *sel, nir_alu_instr *&op_alu, unsigned &y_s
          continue;
       nir_alu_instr *oa = nir_instr_as_alu(oi);
       if (oa->op != nir_op_fadd && oa->op != nir_op_fsub && oa->op != nir_op_fmul &&
-          oa->op != nir_op_iadd && oa->op != nir_op_isub)
+          oa->op != nir_op_iadd && oa->op != nir_op_isub && oa->op != nir_op_ffma)
          continue;
       const nir_alu_src &ysrc = sel->src[y_side];
+      if (oa->op == nir_op_ffma) {
+         if (same_src(oa->src[2], ysrc)) {
+            op_alu = oa;
+            y_sel_idx = y_side;
+            op_k_idx = 0;
+            y_neg = false;
+            k_neg = false;
+            return true;
+         }
+         continue;
+      }
       if (oa->op == nir_op_fadd || oa->op == nir_op_fmul || oa->op == nir_op_iadd) {
          for (unsigned s = 0; s < 2; s++) {
             if (same_src(oa->src[s], ysrc)) {
@@ -7736,7 +8015,12 @@ Tx::CountUses()
             if (!key->gxp_mode && y_sel_idx == 1 && (cop == nir_op_flt || cop == nir_op_fge))
                continue;
             pred_alu_skip.insert(&op_alu->instr);
-            vals[op_alu->src[op_k_idx].src.ssa->index].uses++;
+            if (op_alu->op == nir_op_ffma) {
+               vals[op_alu->src[0].src.ssa->index].uses++;
+               vals[op_alu->src[1].src.ssa->index].uses++;
+            } else {
+               vals[op_alu->src[op_k_idx].src.ssa->index].uses++;
+            }
          }
       }
    }
@@ -7878,10 +8162,32 @@ Tx::Scan()
                      break;
                   }
                }
+               bool f16_use = (key->stage == SGX_STAGE_FRAGMENT &&
+                               !list_is_empty(&in->def.uses));
+               if (f16_use) {
+                  nir_foreach_use_including_if(src, &in->def) {
+                     if (nir_src_is_if(src)) {
+                        f16_use = false;
+                        break;
+                     }
+                     nir_instr *ui = nir_src_use_instr(src);
+                     if (ui->type != nir_instr_type_alu) {
+                        f16_use = false;
+                        break;
+                     }
+                     const nir_op op = nir_instr_as_alu(ui)->op;
+                     if (op != nir_op_f2f16 && op != nir_op_f2f16_rtne) {
+                        f16_use = false;
+                        break;
+                     }
+                  }
+               }
                if (!entry) {
-                  ubo_vec4s.push_back({static_cast<uint8_t>(slot), v4, mask, 1, -1, 0, 0});
+                  ubo_vec4s.push_back(
+                     {static_cast<uint8_t>(slot), v4, mask, 1, -1, 0, 0, f16_use});
                } else {
                   entry->lane_mask |= mask;
+                  entry->f16_only &= f16_use;
                   if (entry->reads < UINT16_MAX)
                      entry->reads++;
                }
@@ -8095,8 +8401,9 @@ Tx::PlaceUniforms()
       for (UboVec4 &u : ubo_vec4s) {
          const bool lo = (u.lane_mask & 0x3u) != 0;
          const bool hi = (u.lane_mask & 0xcu) != 0;
-         const uint8_t start_lane = (!lo && hi) ? 2u : 0u;
-         const uint8_t words = (lo && hi) ? 4u : 2u;
+         const bool pack_f16 = u.f16_only && key->stage == SGX_STAGE_FRAGMENT;
+         const uint8_t start_lane = pack_f16 ? 0u : ((!lo && hi) ? 2u : 0u);
+         const uint8_t words = pack_f16 ? 2u : ((lo && hi) ? 4u : 2u);
 
          if (ubo_sa_used + words > sa_cap)
             continue;
@@ -8106,10 +8413,18 @@ Tx::PlaceUniforms()
          u.sa_base = base;
          u.start_lane = start_lane;
          u.words = words;
-         for (unsigned c = 0; c < words; c++) {
-            const unsigned word_idx = static_cast<unsigned>(u.vec4_idx) * 4u + start_lane + c;
-            sh->sa[base + c].kind = SGX_SA_UBO_WORD;
-            sh->sa[base + c].value = (static_cast<uint32_t>(u.slot) << 12) | (word_idx & 0xfffu);
+         if (pack_f16) {
+            const unsigned w0 = static_cast<unsigned>(u.vec4_idx) * 4u;
+            sh->sa[base + 0].kind = SGX_SA_UBO_F16;
+            sh->sa[base + 0].value = (static_cast<uint32_t>(u.slot) << 12) | (w0 & 0xfffu);
+            sh->sa[base + 1].kind = SGX_SA_UBO_F16;
+            sh->sa[base + 1].value = (static_cast<uint32_t>(u.slot) << 12) | ((w0 + 2u) & 0xfffu);
+         } else {
+            for (unsigned c = 0; c < words; c++) {
+               const unsigned word_idx = static_cast<unsigned>(u.vec4_idx) * 4u + start_lane + c;
+               sh->sa[base + c].kind = SGX_SA_UBO_WORD;
+               sh->sa[base + c].value = (static_cast<uint32_t>(u.slot) << 12) | (word_idx & 0xfffu);
+            }
          }
          ubo_sa_used += words;
       }
@@ -9998,7 +10313,8 @@ Tx::FindSecHoist()
             } else if (in->intrinsic == nir_intrinsic_load_ubo) {
                int psa = -1;
                unsigned plane = 0;
-               if (FindPromotedUbo(in, psa, plane))
+               bool pf16 = false;
+               if (FindPromotedUbo(in, psa, plane, &pf16) && !pf16)
                   is_uniform[d->index] = true;
             }
          } else if (instr->type == nir_instr_type_alu) {
@@ -11335,8 +11651,8 @@ sgx_compile(struct nir_shader *s, const struct sgx_key *key,
                                             "texarray", "texsize", "tex3d", "xfb", "texplane",
                                             "rt", "litbase", "attrib", "index", "ssbo",
                                             "scratch", "texborder", "gsprims", "texmem",
-                                            "uboword", "uniu8888", "unif16"};
-         static_assert(ARRAY_SIZE(kinds) == SGX_SA_UNIFORM_F16 + 1, "a name for each kind");
+                                            "uboword", "uniu8888", "unif16", "ubof16"};
+         static_assert(ARRAY_SIZE(kinds) == SGX_SA_UBO_F16 + 1, "a name for each kind");
          size_t len = 0;
          FILE *f = open_memstream(&sh->disasm, &len);
 

@@ -239,6 +239,230 @@ compare_var_location(const void *a, const void *b)
    return (int)va->data.location - (int)vb->data.location;
 }
 
+/* Split packed vec4 float varyings whose .zw components feed 2D nir_texop_tex
+ * into two vec2 varyings when TC slots remain (<= 8 total), allowing SGX543 PDS
+ * DOUTT (which only iterates .xy of a TC slot) to issue both textures directly. */
+static void
+split_packed_uv_varyings(nir_shader *prev, nir_shader *fs)
+{
+   if (prev->xfb_info)
+      return;
+   uint32_t used_var_mask = 0;
+   unsigned num_user_vars = 0;
+   nir_foreach_shader_in_variable(in, fs) {
+      if (in->data.location < VARYING_SLOT_VAR0)
+         continue;
+      const unsigned slots = MAX2(glsl_count_attribute_slots(in->type, false), 1u);
+      for (unsigned s = 0; s < slots; s++) {
+         const unsigned idx = in->data.location - VARYING_SLOT_VAR0 + s;
+         if (idx < 32)
+            used_var_mask |= 1u << idx;
+      }
+      num_user_vars += slots;
+   }
+   if (num_user_vars >= 8)
+      return;
+
+   /* Collect fs input variables whose .zw lanes directly feed a 2D texop_tex coord. */
+   nir_variable *cands[8];
+   unsigned ncands = 0;
+   nir_function_impl *fs_impl = nir_shader_get_entrypoint(fs);
+   nir_foreach_block(block, fs_impl) {
+      nir_foreach_instr(instr, block) {
+         if (instr->type != nir_instr_type_tex)
+            continue;
+         nir_tex_instr *tex = nir_instr_as_tex(instr);
+         if (tex->op != nir_texop_tex ||
+             (tex->sampler_dim != GLSL_SAMPLER_DIM_2D &&
+              tex->sampler_dim != GLSL_SAMPLER_DIM_EXTERNAL) ||
+             tex->is_array || tex->is_shadow)
+            continue;
+         int ci = nir_tex_instr_src_index(tex, nir_tex_src_coord);
+         if (ci < 0)
+            continue;
+         nir_instr *p = nir_def_instr(tex->src[ci].src.ssa);
+         if (p->type != nir_instr_type_alu)
+            continue;
+         nir_alu_instr *alu = nir_instr_as_alu(p);
+         nir_def *from = NULL;
+         if (alu->op == nir_op_mov &&
+             alu->src[0].swizzle[0] == 2 && alu->src[0].swizzle[1] == 3) {
+            from = alu->src[0].src.ssa;
+         } else if (alu->op == nir_op_vec2 &&
+                    alu->src[0].src.ssa == alu->src[1].src.ssa &&
+                    alu->src[0].swizzle[0] == 2 && alu->src[1].swizzle[0] == 3) {
+            from = alu->src[0].src.ssa;
+         }
+         if (!from)
+            continue;
+         nir_instr *li = nir_def_instr(from);
+         if (li->type != nir_instr_type_intrinsic)
+            continue;
+         nir_intrinsic_instr *in = nir_instr_as_intrinsic(li);
+         if (in->intrinsic != nir_intrinsic_load_deref)
+            continue;
+         nir_variable *var = nir_intrinsic_get_var(in, 0);
+         if (!var || var->data.mode != nir_var_shader_in ||
+             var->data.location < VARYING_SLOT_VAR0 ||
+             var->data.location_frac != 0 ||
+             var->data.interpolation == INTERP_MODE_FLAT ||
+             !glsl_type_is_vector(var->type) ||
+             glsl_get_vector_elements(var->type) != 4 ||
+             glsl_get_base_type(var->type) != GLSL_TYPE_FLOAT)
+            continue;
+         bool seen = false;
+         for (unsigned k = 0; k < ncands; k++)
+            if (cands[k] == var)
+               seen = true;
+         if (!seen && ncands < 8)
+            cands[ncands++] = var;
+      }
+   }
+   if (!ncands)
+      return;
+
+   bool changed = false;
+   for (unsigned k = 0; k < ncands && num_user_vars < 8; k++) {
+      nir_variable *in = cands[k];
+      nir_variable *out = NULL;
+      nir_foreach_shader_out_variable(o, prev) {
+         if (o->data.location == in->data.location && o->data.location_frac == 0) {
+            out = o;
+            break;
+         }
+      }
+      if (!out || !glsl_type_is_vector(out->type) ||
+          glsl_get_vector_elements(out->type) != 4 ||
+          glsl_get_base_type(out->type) != GLSL_TYPE_FLOAT)
+         continue;
+
+      /* Find an unused VARYING_SLOT_VARn in both prev and fs. */
+      uint32_t both_mask = used_var_mask;
+      nir_foreach_shader_out_variable(o, prev) {
+         if (o->data.location < VARYING_SLOT_VAR0)
+            continue;
+         const unsigned slots = MAX2(glsl_count_attribute_slots(o->type, false), 1u);
+         for (unsigned s = 0; s < slots; s++) {
+            const unsigned idx = o->data.location - VARYING_SLOT_VAR0 + s;
+            if (idx < 32)
+               both_mask |= 1u << idx;
+         }
+      }
+      int free_idx = -1;
+      for (int idx = 0; idx < 16; idx++) {
+         if (!(both_mask & (1u << idx))) {
+            free_idx = idx;
+            break;
+         }
+      }
+      if (free_idx < 0)
+         break;
+
+      const unsigned new_loc = VARYING_SLOT_VAR0 + (unsigned)free_idx;
+      const struct glsl_type *vec2_type = glsl_vec_type(2);
+
+      /* Split in FS: original var becomes vec2 (.xy), new var holds .zw */
+      nir_variable *in_zw = nir_variable_clone(in, fs);
+      in_zw->type = vec2_type;
+      in_zw->data.location = new_loc;
+      in_zw->data.location_frac = 0;
+      nir_shader_add_variable(fs, in_zw);
+      in->type = vec2_type;
+
+      nir_builder fb = nir_builder_create(fs_impl);
+      nir_foreach_block(block, fs_impl) {
+         nir_foreach_instr_safe(instr, block) {
+            if (instr->type == nir_instr_type_deref) {
+               nir_deref_instr *d = nir_instr_as_deref(instr);
+               if (d->deref_type == nir_deref_type_var && d->var == in)
+                  d->type = vec2_type;
+               continue;
+            }
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_instr *li = nir_instr_as_intrinsic(instr);
+            if (li->intrinsic != nir_intrinsic_load_deref || nir_intrinsic_get_var(li, 0) != in)
+               continue;
+            fb.cursor = nir_before_instr(instr);
+            nir_def *xy = nir_load_var(&fb, in);
+            nir_def *zw = nir_load_var(&fb, in_zw);
+            nir_def *comb = nir_vec4(&fb, nir_channel(&fb, xy, 0), nir_channel(&fb, xy, 1),
+                                     nir_channel(&fb, zw, 0), nir_channel(&fb, zw, 1));
+            nir_def_rewrite_uses(&li->def, comb);
+            nir_instr_remove(instr);
+         }
+      }
+
+      /* Split in prev (VS/GS/TES): original out becomes vec2 (.xy), new out holds .zw */
+      nir_variable *out_zw = nir_variable_clone(out, prev);
+      out_zw->type = vec2_type;
+      out_zw->data.location = new_loc;
+      out_zw->data.location_frac = 0;
+      nir_shader_add_variable(prev, out_zw);
+      out->type = vec2_type;
+
+      nir_function_impl *prev_impl = nir_shader_get_entrypoint(prev);
+      nir_builder pb = nir_builder_create(prev_impl);
+      nir_foreach_block(block, prev_impl) {
+         nir_foreach_instr_safe(instr, block) {
+            if (instr->type == nir_instr_type_deref) {
+               nir_deref_instr *d = nir_instr_as_deref(instr);
+               if (d->deref_type == nir_deref_type_var && d->var == out)
+                  d->type = vec2_type;
+               continue;
+            }
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_instr *si = nir_instr_as_intrinsic(instr);
+            if (si->intrinsic != nir_intrinsic_store_deref || nir_intrinsic_get_var(si, 0) != out)
+               continue;
+            const unsigned wmask = nir_intrinsic_write_mask(si);
+            nir_def *val = si->src[1].ssa;
+            pb.cursor = nir_before_instr(instr);
+            if (wmask & 0x3) {
+               nir_def *xy = nir_channels(&pb, val, 0x3);
+               nir_store_var(&pb, out, xy, wmask & 0x3);
+            }
+            if (wmask & 0xc) {
+               nir_def *zw = nir_channels(&pb, val, 0xc);
+               nir_store_var(&pb, out_zw, zw, (wmask >> 2) & 0x3);
+            }
+            nir_instr_remove(instr);
+         }
+      }
+
+      used_var_mask |= 1u << (unsigned)free_idx;
+      num_user_vars++;
+      changed = true;
+   }
+
+   if (changed) {
+      const uint16_t p_ubos = prev->info.num_ubos, p_ssbos = prev->info.num_ssbos;
+      const uint16_t p_tex = prev->info.num_textures, p_img = prev->info.num_images;
+      const uint16_t f_ubos = fs->info.num_ubos, f_ssbos = fs->info.num_ssbos;
+      const uint16_t f_tex = fs->info.num_textures, f_img = fs->info.num_images;
+
+      NIR_PASS(_, fs, nir_opt_copy_prop);
+      NIR_PASS(_, fs, nir_opt_algebraic);
+      NIR_PASS(_, fs, nir_opt_dce);
+      nir_assign_io_var_locations(fs, nir_var_shader_in);
+      nir_shader_gather_info(fs, nir_shader_get_entrypoint(fs));
+      fs->info.num_ubos = f_ubos;
+      fs->info.num_ssbos = f_ssbos;
+      fs->info.num_textures = f_tex;
+      fs->info.num_images = f_img;
+
+      NIR_PASS(_, prev, nir_opt_copy_prop);
+      NIR_PASS(_, prev, nir_opt_dce);
+      nir_assign_io_var_locations(prev, nir_var_shader_out);
+      nir_shader_gather_info(prev, nir_shader_get_entrypoint(prev));
+      prev->info.num_ubos = p_ubos;
+      prev->info.num_ssbos = p_ssbos;
+      prev->info.num_textures = p_tex;
+      prev->info.num_images = p_img;
+   }
+}
+
 static void
 link_varyings(nir_shader *prev, nir_shader *fs)
 {
@@ -283,6 +507,7 @@ link_varyings(nir_shader *prev, nir_shader *fs)
       NIR_PASS(_, fs, nir_lower_global_vars_to_local);
       NIR_PASS(_, fs, nir_lower_vars_to_ssa);
    }
+   split_packed_uv_varyings(prev, fs);
 
    /* Cross-stage dead output elimination: drop user varyings in prev that fs
     * never reads (e.g. unused f_world_position / f_uv_two / f_material_id),

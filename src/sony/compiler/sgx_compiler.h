@@ -198,6 +198,9 @@ enum sgx_sa_kind {
    SGX_SA_UNIFORM_U8888,
    /* uniform vec4 half (value = (slot << 1) | half) packed to 2x F16 on CPU */
    SGX_SA_UNIFORM_F16,
+   /* 2 adjacent CPU-readable UBO float words packed to 2x F16 on CPU:
+    * value = (slot << 12) | (first_word_idx & 0xfff) */
+   SGX_SA_UBO_F16,
 };
 
 /* the pipes whose instances share a program's scratch: 4 a core (sgxfeaturedefs.h SGX543
@@ -551,7 +554,7 @@ struct sgx_pds_tex {
    uint8_t format;     /* 0=f32x4 (0x30), 1=f16x4 (0x20), 2=raw u32 (0x40) */
 };
 
-#define SGX_MAX_FS_PDS_TEX 4
+#define SGX_MAX_FS_PDS_TEX 6
 
 struct sgx_fs_pds_tex {
    uint8_t varying;       /* index in sh->varyings[] */

@@ -426,6 +426,8 @@ optimize(nir_shader *nir)
       NIR_PASS(progress, nir, nir_opt_copy_prop);
       NIR_PASS(progress, nir, nir_opt_dce);
       NIR_PASS(progress, nir, nir_opt_remove_phis);
+      if (nir->info.stage == MESA_SHADER_FRAGMENT)
+         NIR_PASS(progress, nir, nir_opt_phi_precision);
       NIR_PASS(progress, nir, nir_opt_dead_cf);
       NIR_PASS(progress, nir, nir_opt_cse);
       NIR_PASS(progress, nir, nir_opt_algebraic);
@@ -751,7 +753,7 @@ hash_shader_key(const VkPipelineShaderStageCreateInfo *stage,
 {
    blake3_hash stage_hash;
    struct mesa_blake3 ctx;
-   static const uint32_t magic = 0x53475856u; /* "SGXV" v1 */
+   static const uint32_t magic = 0x53475857u; /* "SGXV" v2 (fragment FP16 RelaxedPrecision) */
 
    vk_pipeline_hash_shader_stage(0, stage, NULL, stage_hash);
    _mesa_blake3_init(&ctx);
@@ -814,6 +816,9 @@ sgxv_shader_to_nir(struct sgxv_device *dev, struct vk_pipeline_cache *cache,
       .shared_addr_format = nir_address_format_32bit_offset,
       .phys_ssbo_addr_format = nir_address_format_32bit_global,
       .constant_addr_format = nir_address_format_32bit_global,
+      .mediump_16bit_alu = stage->stage == VK_SHADER_STAGE_FRAGMENT_BIT,
+      .mediump_16bit_float_only = true,
+      .mediump_16bit_derivatives = false,
    };
    struct lower_state st = { .layout = layout };
    nir_variable *vars[SGX_MAX_ATTRIBS];

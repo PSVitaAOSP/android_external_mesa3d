@@ -253,10 +253,25 @@ struct sgxv_descriptor_set_binding_layout {
    struct sgxv_sampler **immutable_samplers;    /* count of them, or NULL */
 };
 
+/* The GL driver's slot of a binding's first descriptor: a uniform buffer's is its load_ubo
+ * block (its constant buffer is the block + 1: buffer 0 holds the push constants), a storage
+ * buffer's its load_ssbo block, a sampled image's its sampler unit, a storage image's its
+ * image unit. Slots number the pipeline layout's sets in order, so sets of compatible
+ * layouts take the same ones */
+enum sgxv_slot_kind {
+   SGXV_SLOT_UBO,
+   SGXV_SLOT_SSBO,
+   SGXV_SLOT_TEXTURE,
+   SGXV_SLOT_IMAGE,
+   SGXV_SLOT_KINDS,
+};
+
 struct sgxv_descriptor_set_layout {
    struct vk_descriptor_set_layout vk;
    uint32_t descriptor_count;
    uint32_t binding_count;      /* the highest binding + 1 */
+   uint8_t slot_kind_mask;      /* bitmask of (1u << enum sgxv_slot_kind) present */
+   uint32_t slot_counts[SGXV_SLOT_KINDS];
    struct sgxv_descriptor_set_binding_layout bindings[];
 };
 
@@ -287,19 +302,6 @@ struct sgxv_descriptor_pool {
 
 VK_DEFINE_NONDISP_HANDLE_CASTS(sgxv_descriptor_pool, base, VkDescriptorPool,
                                VK_OBJECT_TYPE_DESCRIPTOR_POOL)
-
-/* The GL driver's slot of a binding's first descriptor: a uniform buffer's is its load_ubo
- * block (its constant buffer is the block + 1: buffer 0 holds the push constants), a storage
- * buffer's its load_ssbo block, a sampled image's its sampler unit, a storage image's its
- * image unit. Slots number the pipeline layout's sets in order, so sets of compatible
- * layouts take the same ones */
-enum sgxv_slot_kind {
-   SGXV_SLOT_UBO,
-   SGXV_SLOT_SSBO,
-   SGXV_SLOT_TEXTURE,
-   SGXV_SLOT_IMAGE,
-   SGXV_SLOT_KINDS,
-};
 
 enum sgxv_slot_kind sgxv_slot_kind(VkDescriptorType type);
 unsigned sgxv_binding_slot(const struct vk_pipeline_layout *layout, uint32_t set,

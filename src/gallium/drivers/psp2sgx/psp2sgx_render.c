@@ -836,8 +836,19 @@ psp2sgx_job_draw(struct psp2sgx_job *job, const struct psp2sgx_draw *d)
     * drawn) */
    /* a program writing memory runs for every fragment its depth test passes, in order:
     * translucent too (an opaque one hidden by a later primitive is never shaded) */
-   if (d->fs->key.fs.blend_enable || d->fs->key.fs.colormask != 0xf || fs->stores_memory ||
-       fs->reads_target)
+   bool direct_rt = false;
+   for (unsigned rt = 0; rt < SGX_MAX_RTS; rt++) {
+      if (d->fs->key.fs.rt[rt] != SGX_RT_PBE)
+         direct_rt = true;
+   }
+   const bool depth_only = !direct_rt &&
+                           (!job->cbuf.texture || (d->fs->key.fs.colormask & 0xf) == 0) &&
+                           !fs->uses_kill && !fs->writes_depth && !fs->stores_memory &&
+                           !d->mask_update && !d->vis;
+   if (depth_only)
+      pass = 0;
+   else if (d->fs->key.fs.blend_enable || d->fs->key.fs.colormask != 0xf || fs->stores_memory ||
+            fs->reads_target)
       pass = fs->uses_kill ? 2 : 1;
    else
       pass = fs->uses_kill ? (d->vis ? 2 : 4) : 0;
@@ -848,7 +859,7 @@ psp2sgx_job_draw(struct psp2sgx_job *job, const struct psp2sgx_draw *d)
    job->stores |= fs->stores_memory;
    isp_a = ISPA_PASSTYPE(pass) | ISPA_DCMP(d->depth_test ? d->depth_func : 7) |
            (d->depth_write ? 0 : ISPA_DWRITEDIS) | ISPA_OBJTYPE(obj) |
-           ISPA_BPRES;
+           (depth_only ? ISPA_TAGWRITEDIS : 0) | ISPA_BPRES;
    isp_c = ISPC_STENCIL_OFF;
    isp_a_back = isp_a;
    isp_c_back = isp_c;

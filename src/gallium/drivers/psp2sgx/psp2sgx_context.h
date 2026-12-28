@@ -33,6 +33,7 @@ struct psp2sgx_variant {
    uint32_t sec_va;             /* optional uniform-hoisted secondary program */
    uint32_t sec_size;           /* uploaded secondary byte size (for free_code) */
    struct psp2sgx_bo *sec_bo;   /* the window's chunk holding sec_va */
+   bool sa_per_draw;            /* SA contains per-draw dynamic values (first_vertex/index/xfb/etc.) */
 };
 
 struct psp2sgx_program {
@@ -181,6 +182,7 @@ struct psp2sgx_so_target {
 };
 
 struct psp2sgx_sampler_state {
+   uint32_t id;                 /* monotonic id for view->cached_words validation */
    /* texture word 0's filters, addressing and LOD bias (psp2sgx_state.c) */
    uint32_t word0;
    bool use_mips;
@@ -198,6 +200,10 @@ struct psp2sgx_sampler_state {
 
 struct psp2sgx_sampler_view {
    struct pipe_sampler_view base;
+   uint32_t cached_sampler_id;
+   uint32_t cached_bo_va;
+   bool cached_valid;
+   uint32_t cached_words[4];
 };
 
 struct psp2sgx_vertex_elements {
@@ -355,6 +361,7 @@ struct psp2sgx_context {
     * per-BO dma_resv checks, which false-positive on VMA-suballocated memory. */
    bool is_vulkan;
    bool next_ta_wait_3d;
+   bool dirty_sa[2];            /* per-stage (VS=0, FS=1) SA image dirty flag */
    /* parameter buffer and tiling memory of the renders (psp2sgx_render.c):
     * rotated across 4 slots so up to 3 in-flight TA/3D jobs never collide */
    struct psp2sgx_scene *scenes[4];

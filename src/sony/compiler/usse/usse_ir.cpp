@@ -450,12 +450,13 @@ void Builder::Vec(VecOp op, Dst dst, Src src1, Src src2, Pred pred, bool) {
     i.pred = pred;
 }
 
-void Builder::Vec16(VecOp op, Dst dst, Src src1, Src src2, Pred pred, bool) {
+void Builder::Vec16(VecOp op, Dst dst, Src src1, Src src2, Pred pred, bool, uint8_t lane_mask) {
     if ((dst.mask & ~3u) != 0) {
         Fail("an F16 operation's mask names the pair's two registers");
     }
     Inst& i = Push(Op::Vec16);
     i.u[0] = static_cast<uint8_t>(op);
+    i.u[1] = lane_mask & 0xfu;
     i.dst = dst;
     i.src[0] = src1;
     i.src[1] = src2;
@@ -1397,8 +1398,12 @@ void Lowering::Liveness(bool precise) {
             }
             const uint32_t q = QuadOf(*r.reg);
             const uint8_t lanes = WriteLanes(inst, *r.reg);
+            const bool partial_vec16 =
+                inst.op == Op::Vec16 && inst.u[1] != 0 &&
+                (((inst.u[1] & 0x3u) != 0 && (inst.u[1] & 0x3u) != 0x3u) ||
+                 ((inst.u[1] & 0xcu) != 0 && (inst.u[1] & 0xcu) != 0xcu));
             writes.Add(i, q, lanes);
-            if (inst.pred == Pred::None) {
+            if (inst.pred == Pred::None && !partial_vec16) {
                 defs.Add(i, q, lanes);
             } else {
                 uses.Add(i, q, lanes);
@@ -3498,10 +3503,16 @@ template <typename F>
 void ForEachRead(Inst& inst, RefList& refs, F&& f) {
     switch (inst.op) {
     case Op::Vec:
-    case Op::Vec16:
         f(inst.src[0].reg, LanesRead(inst, inst.src[0], inst.dst.mask));
         f(inst.src[1].reg, LanesRead(inst, inst.src[1], inst.dst.mask));
         break;
+    case Op::Vec16: {
+        const uint8_t lanes =
+            static_cast<VecOp>(inst.u[0]) == VecOp::Dp ? uint8_t{0x3} : inst.dst.mask;
+        f(inst.src[0].reg, SwizzleRegs16(inst.src[0], lanes));
+        f(inst.src[1].reg, SwizzleRegs16(inst.src[1], lanes));
+        break;
+    }
     case Op::Mad: // component-wise: the destination mask selects the lanes read
         for (int k = 0; k < 3; k++) {
             f(inst.src[k].reg,
@@ -6464,7 +6475,11 @@ void Lowering::AllocateGraph() {
                         const uint16_t reg = static_cast<uint16_t>(r.reg->n + k);
                         pm_set(w_arr, reg);
                         pm_set(ew, reg);
-                        if (inst.pred == Pred::None &&
+                        const bool partial_vec16 =
+                            inst.op == Op::Vec16 && inst.u[1] != 0 &&
+                            (((inst.u[1] & 0x3u) != 0 && (inst.u[1] & 0x3u) != 0x3u) ||
+                             ((inst.u[1] & 0xcu) != 0 && (inst.u[1] & 0xcu) != 0xcu));
+                        if (inst.pred == Pred::None && !partial_vec16 &&
                             !(inst.op == Op::PackF16 && inst.dst.mask != 0xf)) {
                             pm_set(d_arr, reg);
                         } else {
@@ -8494,6 +8509,7 @@ std::vector<bool> Lowering::SkipInvalid() const {
         case Op::CondMove:
             return inst.dst.mask;
         case Op::Vec16:
+            return (certain && inst.u[1] != 0) ? 0 : inst.dst.mask;
         case Op::Mad16:
         case Op::Comp16:
             return inst.dst.mask; // the registers (Builder::Vec16)
@@ -8967,7 +8983,8 @@ void Lowering::Encode(Encoder& e, LowerResult& result) {
             e.Vec(static_cast<VecOp>(i.u[0]), D(i.dst), S(i.src[0]), S(i.src[1]), i.pred);
             break;
         case Op::Vec16:
-            e.Vec16(static_cast<VecOp>(i.u[0]), D(i.dst), S(i.src[0]), S(i.src[1]), i.pred);
+            e.Vec16(static_cast<VecOp>(i.u[0]), D(i.dst), S(i.src[0]), S(i.src[1]), i.pred, false,
+                    i.u[1]);
             break;
         case Op::Mad:
             e.Mad(D(i.dst), S(i.src[0]), S(i.src[1]), S(i.src[2]), i.b[0], i.pred);

@@ -118,6 +118,8 @@ vtn_mediump_downconvert(struct vtn_builder *b, enum glsl_base_type base_type, ni
 {
    if (def->bit_size == 16)
       return def;
+   if (b->options->mediump_16bit_float_only && base_type != GLSL_TYPE_FLOAT)
+      return def;
 
    switch (base_type) {
    case GLSL_TYPE_FLOAT:
@@ -754,6 +756,9 @@ vtn_handle_alu(struct vtn_builder *b, SpvOp opcode,
    }
 
    bool mediump_16bit = vtn_alu_op_mediump_16bit(b, opcode, dest_val);
+   if (b->options->mediump_16bit_float_only &&
+       glsl_get_base_type(dest_type) != GLSL_TYPE_FLOAT)
+      mediump_16bit = false;
 
    /* Collect the various SSA sources */
    const unsigned num_inputs = count - 3;

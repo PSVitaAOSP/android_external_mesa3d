@@ -757,6 +757,12 @@ build_sa(struct psp2sgx_context *ctx, struct psp2sgx_job *job,
       }
    }
    const bool can_dedup = stage < 2 && sh->num_sa <= 128 && !sh->num_mem_tex;
+   const bool per_draw = (stage == 0 && d->vs && d->vs->sa_per_draw) ||
+                         (stage == 1 && d->fs && d->fs->sa_per_draw);
+   if (can_dedup && !per_draw && !ctx->dirty_sa[stage] && !sh->num_images &&
+       job->last_sa_va[stage] && job->last_sa_sh[stage] == sh &&
+       job->last_sa_len[stage] == sh->num_sa)
+      return job->last_sa_va[stage];
    uint32_t img_buf[128];
    if (can_dedup) {
       img = img_buf;
@@ -851,6 +857,39 @@ build_sa(struct psp2sgx_context *ctx, struct psp2sgx_job *job,
          const unsigned base = (w->value >> 1) * 4u + (w->value & 1u) * 2u;
          const float f0 = (base < num_consts) ? consts[base] : 0.0f;
          const float f1 = (base + 1u < num_consts) ? consts[base + 1u] : 0.0f;
+         v.u = (uint32_t)_mesa_float_to_half(f0) |
+               ((uint32_t)_mesa_float_to_half(f1) << 16);
+         break;
+      }
+      case SGX_SA_UBO_F16: {
+         const unsigned slot = w->value >> 12;
+         const unsigned byte_off = (w->value & 0xfffu) << 2;
+         const struct psp2sgx_constbuf *ucb =
+            slot < SGX_MAX_UBOS ? &ctx->constbuf[stage][slot] : NULL;
+         float f0 = 0.0f, f1 = 0.0f;
+
+         if (ucb) {
+            const char *base = NULL;
+            unsigned avail = 0;
+
+            if (ucb->user) {
+               base = (const char *)ucb->user + ucb->offset;
+               avail = ucb->size;
+            } else if (ucb->buffer) {
+               char *map = psp2sgx_bo_map(psp2sgx_resource(ucb->buffer)->bo);
+
+               if (map && ucb->offset < ucb->buffer->width0) {
+                  base = map + ucb->offset;
+                  avail = MIN2(ucb->size, ucb->buffer->width0 - ucb->offset);
+               }
+            }
+            if (base) {
+               if (byte_off + 4u <= avail)
+                  memcpy(&f0, base + byte_off, 4);
+               if (byte_off + 8u <= avail)
+                  memcpy(&f1, base + byte_off + 4u, 4);
+            }
+         }
          v.u = (uint32_t)_mesa_float_to_half(f0) |
                ((uint32_t)_mesa_float_to_half(f1) << 16);
          break;
@@ -1167,8 +1206,12 @@ build_sa(struct psp2sgx_context *ctx, struct psp2sgx_job *job,
    }
    if (can_dedup) {
       if (job->last_sa_va[stage] && job->last_sa_len[stage] == sh->num_sa &&
-          memcmp(img_buf, job->last_sa_img[stage], sh->num_sa * 4) == 0)
+          memcmp(img_buf, job->last_sa_img[stage], sh->num_sa * 4) == 0) {
+         job->last_sa_sh[stage] = sh;
+         if (!per_draw && !sh->num_images)
+            ctx->dirty_sa[stage] = false;
          return job->last_sa_va[stage];
+      }
       uint32_t *dst = psp2sgx_job_alloc(job, false, sh->num_sa * 4, 16, &va);
       if (!dst)
          return 0;
@@ -1176,6 +1219,9 @@ build_sa(struct psp2sgx_context *ctx, struct psp2sgx_job *job,
       memcpy(job->last_sa_img[stage], img_buf, sh->num_sa * 4);
       job->last_sa_len[stage] = sh->num_sa;
       job->last_sa_va[stage] = va;
+      job->last_sa_sh[stage] = sh;
+      if (!per_draw && !sh->num_images)
+         ctx->dirty_sa[stage] = false;
    }
    return va;
 }

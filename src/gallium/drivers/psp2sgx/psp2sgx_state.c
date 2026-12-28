@@ -120,6 +120,10 @@ create_sampler_state(struct pipe_context *pctx,
 
    if (!so)
       return NULL;
+   static uint32_t next_sampler_id;
+   so->id = __atomic_add_fetch(&next_sampler_id, 1u, __ATOMIC_RELAXED);
+   if (!so->id)
+      so->id = __atomic_add_fetch(&next_sampler_id, 1u, __ATOMIC_RELAXED);
    so->word0 = gxm_wrap(cso->wrap_t) << 3 | gxm_wrap(cso->wrap_s) << 6 |
                mip << 9 | min << 10 | mag << 12 | (unsigned)bias << 21;
    so->use_mips = cso->min_mip_filter != PIPE_TEX_MIPFILTER_NONE;
@@ -176,6 +180,8 @@ bind_sampler_states(struct pipe_context *pctx, mesa_shader_stage shader,
       if (ctx->samplers[s][i])
          ctx->num_samplers[s] = i + 1;
    ctx->dirty |= PSP2SGX_DIRTY_TEXTURES;
+   if (s < 2)
+      ctx->dirty_sa[s] = true;
 }
 
 static void
@@ -233,6 +239,8 @@ set_sampler_views(struct pipe_context *pctx, mesa_shader_stage shader,
       if (ctx->views[s][i])
          ctx->num_views[s] = i + 1;
    ctx->dirty |= PSP2SGX_DIRTY_TEXTURES;
+   if (s < 2)
+      ctx->dirty_sa[s] = true;
 }
 
 /* The words of `levels` levels of a linear texture at addr, rows of
@@ -340,7 +348,15 @@ psp2sgx_texture_words(struct pipe_sampler_view *pview,
                       const struct psp2sgx_sampler_state *sampler,
                       uint32_t words[4])
 {
+   struct psp2sgx_sampler_view *sv = (struct psp2sgx_sampler_view *)pview;
    struct psp2sgx_resource *rsc = psp2sgx_resource(pview->texture);
+   const uint32_t sid = sampler ? sampler->id : 0u;
+
+   if (sv->cached_valid && sv->cached_sampler_id == sid && rsc->bo &&
+       sv->cached_bo_va == rsc->bo->gpu_va) {
+      memcpy(words, sv->cached_words, sizeof(sv->cached_words));
+      return true;
+   }
    const struct psp2sgx_texture_format *fmt =
       psp2sgx_texture_format(psp2sgx_view_format(rsc, pview->format));
    unsigned first = pview->u.tex.first_level;
@@ -385,6 +401,12 @@ psp2sgx_texture_words(struct pipe_sampler_view *pview,
       /* LODMIN: w2 1:0 its high bits, w3 27:26 its low (docs/sgx/textures.md) */
       words[2] |= (lo >> 2) & 3;
       words[3] |= (lo & 3) << 26;
+   }
+   if (ok && rsc->bo) {
+      sv->cached_sampler_id = sid;
+      sv->cached_bo_va = rsc->bo->gpu_va;
+      memcpy(sv->cached_words, words, sizeof(sv->cached_words));
+      sv->cached_valid = true;
    }
    return ok;
 }
@@ -560,9 +582,11 @@ set_constant_buffer(struct pipe_context *pctx, mesa_shader_stage shader,
    struct psp2sgx_context *ctx = psp2sgx_context(pctx);
    struct psp2sgx_constbuf *c;
 
-   if (index >= SGX_MAX_UBOS || psp2sgx_stage_slot(shader) >= PSP2SGX_STAGES)
+   const unsigned s = psp2sgx_stage_slot(shader);
+
+   if (index >= SGX_MAX_UBOS || s >= PSP2SGX_STAGES)
       return;
-   c = &ctx->constbuf[psp2sgx_stage_slot(shader)][index];
+   c = &ctx->constbuf[s][index];
    if (!cb) {
       if (!c->buffer && !c->user && !c->size)
          return;
@@ -570,6 +594,8 @@ set_constant_buffer(struct pipe_context *pctx, mesa_shader_stage shader,
       c->user = NULL;
       c->size = 0;
       ctx->dirty |= PSP2SGX_DIRTY_CONSTANTS;
+      if (s < 2)
+         ctx->dirty_sa[s] = true;
       return;
    }
    if (c->buffer == cb->buffer && c->user == cb->user_buffer &&
@@ -581,6 +607,8 @@ set_constant_buffer(struct pipe_context *pctx, mesa_shader_stage shader,
    c->offset = cb->buffer_offset;
    c->size = cb->buffer_size;
    ctx->dirty |= PSP2SGX_DIRTY_CONSTANTS;
+   if (s < 2)
+      ctx->dirty_sa[s] = true;
 }
 
 static void
@@ -648,6 +676,7 @@ set_blend_color(struct pipe_context *pctx, const struct pipe_blend_color *c)
 
    ctx->blend_color = *c;
    ctx->dirty |= PSP2SGX_DIRTY_CONSTANTS;
+   ctx->dirty_sa[1] = true;
 }
 
 static void

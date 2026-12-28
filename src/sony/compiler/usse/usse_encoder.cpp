@@ -1171,10 +1171,13 @@ void Encoder::VecWord(VecOp op, Dst dst, Src src1, Src src2, Pred pred, bool nos
     sync_start = false;
 }
 
-void Encoder::Vec16(VecOp op, Dst dst, Src src1, Src src2, Pred pred, bool nosched) {
-    // An F16 pair holds all four lanes: no move to the second pair. The register mask as F16
-    // lanes: a register is two.
-    dst.mask = static_cast<uint8_t>(((dst.mask & 1) ? 0x3 : 0) | ((dst.mask & 2) ? 0xc : 0));
+void Encoder::Vec16(VecOp op, Dst dst, Src src1, Src src2, Pred pred, bool nosched,
+                    uint8_t lane_mask) {
+    // An F16 pair holds all four lanes: no move to the second pair. Default maps the 2-bit
+    // register mask to 4-bit F16 lanes; an explicit 4-bit lane_mask writes individual halves.
+    dst.mask = lane_mask
+                   ? (lane_mask & 0xfu)
+                   : static_cast<uint8_t>(((dst.mask & 1) ? 0x3 : 0) | ((dst.mask & 2) ? 0xc : 0));
     VecWord(op, dst, src1, src2, pred, nosched);
     // Same fields, the opcode selects the f16 unit.
     uint64_t& word = words.back();
@@ -1912,13 +1915,13 @@ bool DualFormOf(const DualOp& op, bool vec4, bool to_us, DualForm& f) {
         return false;
     }
     if (lanewise && mask == 0x3) {
-        // A vector result: the pair's x and y, implied.
+        // A vector result: the pair's x and y in F32, or all four xyzw in F16.
         if ((op.dst.reg.n & 1) != 0 || op.dst.reg.n / 2 >= 124) {
             return false;
         }
         f.code = vector_code();
         f.vector = true;
-        f.lanes = 0x3;
+        f.lanes = op.f16 ? 0xf : 0x3;
         f.usd = static_cast<uint8_t>(op.dst.reg.n / 2);
         return true;
     }
@@ -2079,6 +2082,10 @@ bool Encoder::Dual(const DualOp& first, const DualOp& second) {
             return false;
         }
     }
+    if (ops[0].f16 != ops[1].f16) {
+        return false;
+    }
+    const bool is_f16 = ops[0].f16;
     // The orders an operation's sources may take: a product's two swapped.
     const auto orders = [](const DualOp& op) {
         return (op.kind == K::Mul || op.kind == K::Add || op.kind == K::Dot || op.kind == K::Mad)
@@ -2156,6 +2163,7 @@ bool Encoder::Dual(const DualOp& first, const DualOp& second) {
                                 (vec4 != 0 ? 5ull : 4ull) << 27 | (g1.neg ? 1ull : 0ull) << 26 |
                                 (skip_invalid ? 1ull : 0ull) << 23 |
                                 (vec4 != 0 ? (gf.mask >> 3 & 1ull) : (pf.ext ? 1ull : 0ull)) << 22 |
+                                (is_f16 ? 1ull : 0ull) << 21 |
                                 (g1.ext ? 1ull : 0ull) << 20 | uint64_t{u.swizzle} << 16 |
                                 (u.neg ? 1ull : 0ull) << 15 | uint64_t{pf.code} << 12 |
                                 (sf.ext ? 1ull : 0ull) << 11 | (pri_us != 0 ? 1ull : 0ull) << 10 |

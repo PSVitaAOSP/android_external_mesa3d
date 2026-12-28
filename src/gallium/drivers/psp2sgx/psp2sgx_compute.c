@@ -183,6 +183,8 @@ set_shader_buffers(struct pipe_context *pctx, mesa_shader_stage shader, unsigned
          sb->buffer_offset = sb->buffer_size = 0;
       }
    }
+   if (s < 2)
+      ctx->dirty_sa[s] = true;
 }
 
 static void
@@ -208,6 +210,8 @@ set_shader_images(struct pipe_context *pctx, mesa_shader_stage shader, unsigned 
          memset(v, 0, sizeof(*v));
       }
    }
+   if (s < 2)
+      ctx->dirty_sa[s] = true;
 }
 
 /*

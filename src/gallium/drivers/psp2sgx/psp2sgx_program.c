@@ -590,7 +590,7 @@ dump_variant(const struct psp2sgx_program *prog, const struct nir_shader *nir,
 
 /* A compiled variant's flat form: everything the draws and the upload read,
  * without the debug listing. Bump the version when the layout changes. */
-#define SHADER_CACHE_VERSION 10
+#define SHADER_CACHE_VERSION 11
 
 static void
 shader_serialize(struct blob *b, const struct sgx_shader *sh)
@@ -934,6 +934,22 @@ psp2sgx_get_variant(struct psp2sgx_context *ctx, struct psp2sgx_program *prog,
 
 upload:
    if (v->shader) {
+      v->sa_per_draw = false;
+      for (i = 0; i < v->shader->num_sa; i++) {
+         switch (v->shader->sa[i].kind) {
+         case SGX_SA_FIRST_VERTEX:
+         case SGX_SA_FIRST_INSTANCE:
+         case SGX_SA_XFB:
+         case SGX_SA_ATTRIB:
+         case SGX_SA_INDEX:
+         case SGX_SA_GS_PRIMS:
+         case SGX_SA_RT:
+            v->sa_per_draw = true;
+            break;
+         default:
+            break;
+         }
+      }
       v->code_va = psp2sgx_upload_code(screen, prog->stage,
                                        v->shader->code,
                                        v->shader->num_instrs * 8,

@@ -989,6 +989,8 @@ transfer_unmap(struct pipe_context *pctx, struct pipe_transfer *ptrans)
       /* the copy holds the BO in the kernel; the cache takes it once idle */
       psp2sgx_bo_unreference(&trans->staging);
    }
+   if (ptrans->usage & PIPE_MAP_WRITE)
+      ctx->dirty_sa[0] = ctx->dirty_sa[1] = true;
    pipe_resource_reference(&ptrans->resource, NULL);
    slab_free(&ctx->transfer_pool, ptrans);
 }
@@ -1086,6 +1088,7 @@ resource_copy_region(struct pipe_context *pctx, struct pipe_resource *pdst, unsi
    if (pdst->target == PIPE_BUFFER && psrc->target == PIPE_BUFFER) {
       if (!copy_buffer(ctx, dst, dstx, src, box->x, box->width))
          mesa_loge("psp2sgx: a buffer copy refused by the kernel");
+      ctx->dirty_sa[0] = ctx->dirty_sa[1] = true;
       return;
    }
    if (!ptla_texels(dst) || !ptla_texels(src) || dst->cpp != src->cpp ||

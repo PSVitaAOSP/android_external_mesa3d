@@ -239,6 +239,9 @@ handle_glsl450_alu(struct vtn_builder *b, enum GLSLstd450 entrypoint,
                       vtn_has_decoration(b, dest_val, SpvDecorationRelaxedPrecision);
       break;
    }
+   if (b->options->mediump_16bit_float_only &&
+       glsl_get_base_type(dest_type) != GLSL_TYPE_FLOAT)
+      mediump_16bit = false;
 
    /* Collect the various SSA sources */
    unsigned num_inputs = count - 5;

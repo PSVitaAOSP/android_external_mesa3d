@@ -202,6 +202,7 @@ struct psp2sgx_job {
    uint32_t last_copy_pds, last_copy_units;
    uint32_t last_sa_va[2];
    uint32_t last_sa_len[2];
+   const struct sgx_shader *last_sa_sh[2];
    uint32_t last_sa_img[2][128];
 };
 

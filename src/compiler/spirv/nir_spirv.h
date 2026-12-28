@@ -57,6 +57,11 @@ struct spirv_to_nir_options {
     */
    bool mediump_16bit_alu;
 
+   /* When mediump_16bit_alu is set, restrict 16-bit lowering to float ops
+    * (keep RelaxedPrecision integers 32-bit).
+    */
+   bool mediump_16bit_float_only;
+
    /* When mediump_16bit_alu is set, determines whether ddx/ddy can be
     * performed in 16-bit math.
     */

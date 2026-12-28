@@ -81,6 +81,7 @@ struct exec {
    bool dirty_pipeline, dirty_rast, dirty_dsa, dirty_viewport, dirty_vb,
         dirty_blend_color, dirty_stencil_ref, dirty_push;
    uint8_t dirty_sets[BIND_POINTS];
+   unsigned bound_samplers[MESA_SHADER_STAGES];
 
    struct pipe_framebuffer_state fb;
    bool has_depth, has_stencil;
@@ -541,8 +542,15 @@ bind_textures(struct exec *x, enum bind_point bp, mesa_shader_stage stage,
          samplers[k] = x->dev->fetch_sampler;
       }
    }
-   x->pctx->set_sampler_views(x->pctx, stage, 0, u->count, SGX_MAX_SAMPLERS - u->count, views);
-   x->pctx->bind_sampler_states(x->pctx, stage, 0, SGX_MAX_SAMPLERS, samplers);
+   const unsigned prev = x->bound_samplers[stage];
+   const unsigned unbind = prev > u->count ? prev - u->count : 0;
+   const unsigned nsamplers = MAX2(u->count, prev);
+
+   if (u->count || unbind)
+      x->pctx->set_sampler_views(x->pctx, stage, 0, u->count, unbind, views);
+   if (nsamplers)
+      x->pctx->bind_sampler_states(x->pctx, stage, 0, nsamplers, samplers);
+   x->bound_samplers[stage] = u->count;
    return VK_SUCCESS;
 }
 
@@ -563,10 +571,28 @@ bind_descriptors(struct exec *x, enum bind_point bp)
    };
 
    const uint8_t dirty = x->dirty_sets[bp];
+   const bool full = (bp == BIND_COMPUTE) || x->dirty_pipeline;
+   uint8_t dirty_kinds = full ? 0xffu : 0u;
    bool any_ssbo = false, any_image = false;
 
-   for (unsigned s = 0; s < num_stages; s++)
-      x->pctx->set_constant_buffer(x->pctx, stages[s], 0, &push);
+   if (full || x->dirty_push) {
+      for (unsigned s = 0; s < num_stages; s++)
+         x->pctx->set_constant_buffer(x->pctx, stages[s], 0, &push);
+   }
+
+   if (!full) {
+      for (uint32_t set = 0; set < layout->set_count; set++) {
+         if (!(dirty & (1u << set)) || !layout->set_layouts[set])
+            continue;
+         const struct sgxv_descriptor_set_layout *l =
+            container_of(layout->set_layouts[set], struct sgxv_descriptor_set_layout, vk);
+         dirty_kinds |= l->slot_kind_mask;
+      }
+   }
+
+   const bool need_ssbo = (dirty_kinds & (1u << SGXV_SLOT_SSBO)) != 0;
+   const bool need_image = (dirty_kinds & (1u << SGXV_SLOT_IMAGE)) != 0;
+   const bool need_tex = (dirty_kinds & (1u << SGXV_SLOT_TEXTURE)) != 0;
 
    for (uint32_t set = 0; set < layout->set_count; set++) {
       const struct sgxv_descriptor_set_layout *l = layout->set_layouts[set] ?
@@ -574,11 +600,29 @@ bind_descriptors(struct exec *x, enum bind_point bp)
       const struct bound_set *bs = &x->sets[bp][set];
       const bool set_dirty = (dirty & (1u << set)) != 0;
 
-      for (uint32_t b = 0; l && b < l->binding_count; b++) {
+      if (!l)
+         continue;
+      if (!set_dirty &&
+          !(need_ssbo && (l->slot_kind_mask & (1u << SGXV_SLOT_SSBO))) &&
+          !(need_image && (l->slot_kind_mask & (1u << SGXV_SLOT_IMAGE)))) {
+         for (unsigned k = 0; k < SGXV_SLOT_KINDS; k++)
+            slot[k] += l->slot_counts[k];
+         continue;
+      }
+
+      for (uint32_t b = 0; b < l->binding_count; b++) {
          const struct sgxv_descriptor_set_binding_layout *bl = &l->bindings[b];
          const enum sgxv_slot_kind kind = sgxv_slot_kind(bl->type);
          const bool dynamic = bl->type == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC ||
                               bl->type == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC;
+
+         if (kind == SGXV_SLOT_TEXTURE ||
+             (kind == SGXV_SLOT_UBO && !set_dirty) ||
+             (kind == SGXV_SLOT_SSBO && !need_ssbo) ||
+             (kind == SGXV_SLOT_IMAGE && !need_image)) {
+            slot[kind] += bl->count;
+            continue;
+         }
 
          for (uint32_t i = 0; i < bl->count && bs->set; i++) {
             const struct sgxv_descriptor *d = &bs->set->descriptors[bl->first + i];
@@ -588,7 +632,7 @@ bind_descriptors(struct exec *x, enum bind_point bp)
             case SGXV_SLOT_UBO: {
                struct pipe_constant_buffer cb = {0};
 
-               if (!set_dirty || !d->buffer.buffer)
+               if (!d->buffer.buffer)
                   break;
                cb.buffer = d->buffer.buffer->mem->buffer;
                cb.buffer_offset = (uint32_t)(d->buffer.buffer->offset + d->buffer.offset);
@@ -630,16 +674,16 @@ bind_descriptors(struct exec *x, enum bind_point bp)
       }
    }
    for (unsigned s = 0; s < num_stages; s++) {
-      if (pipeline->units[stages[s]].count) {
+      if (need_tex && (pipeline->units[stages[s]].count || x->bound_samplers[stages[s]])) {
          VkResult result = bind_textures(x, bp, stages[s], &pipeline->units[stages[s]]);
 
          if (result != VK_SUCCESS)
             return result;
       }
-      if (any_ssbo)
+      if (any_ssbo && need_ssbo)
          x->pctx->set_shader_buffers(x->pctx, stages[s], 0, slot[SGXV_SLOT_SSBO], ssbos,
                                      BITFIELD_MASK(slot[SGXV_SLOT_SSBO]));
-      if (any_image)
+      if (any_image && need_image)
          x->pctx->set_shader_images(x->pctx, stages[s], 0, slot[SGXV_SLOT_IMAGE], 0, images);
    }
    return VK_SUCCESS;
@@ -2247,6 +2291,11 @@ replay(struct exec *x, struct sgxv_cmd_buffer *cmd)
             VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT |
             VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT |
             VK_PIPELINE_STAGE_2_TRANSFER_BIT |
+            VK_PIPELINE_STAGE_2_COPY_BIT |
+            VK_PIPELINE_STAGE_2_BLIT_BIT |
+            VK_PIPELINE_STAGE_2_RESOLVE_BIT |
+            VK_PIPELINE_STAGE_2_CLEAR_BIT |
+            VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT |
             VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT |
             VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
          const VkPipelineStageFlags2 dst_ta =
@@ -2259,6 +2308,9 @@ replay(struct exec *x, struct sgxv_cmd_buffer *cmd)
             VK_PIPELINE_STAGE_2_TESSELLATION_EVALUATION_SHADER_BIT |
             VK_PIPELINE_STAGE_2_GEOMETRY_SHADER_BIT |
             VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT |
+            VK_PIPELINE_STAGE_2_COPY_BIT |
+            VK_PIPELINE_STAGE_2_BLIT_BIT |
+            VK_PIPELINE_STAGE_2_CLEAR_BIT |
             VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT |
             VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
          bool flush_writes = false;
@@ -2268,24 +2320,28 @@ replay(struct exec *x, struct sgxv_cmd_buffer *cmd)
             const VkMemoryBarrier2 *b = &dep->pMemoryBarriers[i];
             if (b->srcAccessMask & write_mask)
                flush_writes = true;
-            if ((b->srcAccessMask & gpu_write_mask) &&
-                (b->srcStageMask & src_3d) && (b->dstStageMask & dst_ta))
+            if ((b->srcStageMask & src_3d) && (b->dstStageMask & dst_ta) &&
+                ((b->srcAccessMask & gpu_write_mask) ||
+                 (b->dstAccessMask & gpu_write_mask)))
                wait_3d_for_ta = true;
          }
          for (uint32_t i = 0; i < dep->bufferMemoryBarrierCount; i++) {
             const VkBufferMemoryBarrier2 *b = &dep->pBufferMemoryBarriers[i];
             if (b->srcAccessMask & write_mask)
                flush_writes = true;
-            if ((b->srcAccessMask & gpu_write_mask) &&
-                (b->srcStageMask & src_3d) && (b->dstStageMask & dst_ta))
+            if ((b->srcStageMask & src_3d) && (b->dstStageMask & dst_ta) &&
+                ((b->srcAccessMask & gpu_write_mask) ||
+                 (b->dstAccessMask & gpu_write_mask)))
                wait_3d_for_ta = true;
          }
          for (uint32_t i = 0; i < dep->imageMemoryBarrierCount; i++) {
             const VkImageMemoryBarrier2 *b = &dep->pImageMemoryBarriers[i];
             if (b->srcAccessMask & write_mask)
                flush_writes = true;
-            if ((b->srcAccessMask & gpu_write_mask) &&
-                (b->srcStageMask & src_3d) && (b->dstStageMask & dst_ta))
+            if ((b->srcStageMask & src_3d) && (b->dstStageMask & dst_ta) &&
+                ((b->srcAccessMask & gpu_write_mask) ||
+                 (b->dstAccessMask & gpu_write_mask) ||
+                 b->oldLayout != b->newLayout))
                wait_3d_for_ta = true;
          }
          if (flush_writes)

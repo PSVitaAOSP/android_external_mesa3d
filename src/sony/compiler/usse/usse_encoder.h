@@ -159,6 +159,7 @@ struct DualOp {
     std::array<Src, 3> src{};
     uint8_t count = 0;
     bool vec4 = false;
+    bool f16 = false;
 };
 
 class Encoder {
@@ -282,7 +283,8 @@ public:
     void Vec(VecOp op, Dst dst, Src src1, Src src2, Pred pred = Pred::None, bool nosched = false);
     /// The f16 form of the same: `dst.mask` names the F16 pair's registers (bit 0 lanes x and
     /// y, bit 1 z and w; Ir::Builder::Vec16), the swizzles its F16 lanes.
-    void Vec16(VecOp op, Dst dst, Src src1, Src src2, Pred pred = Pred::None, bool nosched = false);
+    void Vec16(VecOp op, Dst dst, Src src1, Src src2, Pred pred = Pred::None, bool nosched = false,
+               uint8_t lane_mask = 0);
     /// VMAD2 with its F16 bit: src0 * src1 + src2 on the F16 lanes of the registers `dst.mask`
     /// names (as Vec16's); swizzles XYZW, XXXX-WWWW, and ZWXY for source 0.
     void Mad16(Dst dst, Src src0, Src src1, Src src2);

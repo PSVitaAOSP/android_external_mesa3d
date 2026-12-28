@@ -260,7 +260,8 @@ public:
     /// The F16 forms. An F16 vector's four lanes are a register
     /// pair: `dst.mask` names the pair's registers (bit 0 the first, lanes x and y; bit 1 the
     /// second, z and w), each written whole; the swizzles name F16 lanes. Vec16's DP is a dp4.
-    void Vec16(VecOp op, Dst dst, Src src1, Src src2, Pred pred = Pred::None, bool nosched = false);
+    void Vec16(VecOp op, Dst dst, Src src1, Src src2, Pred pred = Pred::None, bool nosched = false,
+               uint8_t lane_mask = 0);
     /// VMAD2 in F16, src0 * src1 + src2 over the lanes `dst.mask`'s registers hold; source 0
     /// is a temporary or a primary attribute, the swizzles XYZW or a broadcast (ZWXY for
     /// source 0 too).
