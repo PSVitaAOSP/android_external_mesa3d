@@ -582,9 +582,9 @@ place_phases(uint64_t *words, unsigned count, uint32_t index, unsigned temps)
  * keeps compiling (dEQP: 1700 cases into ga4's run) otherwise fills.
  */
 uint32_t
-psp2sgx_upload_code(struct psp2sgx_screen *screen, unsigned stage,
-                    const void *code, uint32_t size, unsigned temps,
-                    struct psp2sgx_bo **chunk)
+psp2sgx_upload_code_aligned(struct psp2sgx_screen *screen, unsigned stage,
+                            const void *code, uint32_t size, unsigned temps,
+                            uint32_t align, struct psp2sgx_bo **chunk)
 {
    struct psp2sgx_suballoc *sa = &screen->code[stage];
    const uint32_t base = stage ? screen->code_fragment_base : screen->code_vertex_base;
@@ -593,9 +593,12 @@ psp2sgx_upload_code(struct psp2sgx_screen *screen, unsigned stage,
    struct psp2sgx_code_chunk *ch;
    void *map;
 
+   if (align < 16)
+      align = 16;
    size = (size + 15) & ~15u;
    simple_mtx_lock(&screen->code_lock);
-   if (sa->cur < 0 || sa->offset + size > sa->chunks[sa->cur].bo->size) {
+   uint32_t off = sa->cur >= 0 ? (sa->offset + align - 1) & ~(align - 1) : 0;
+   if (sa->cur < 0 || off + size > sa->chunks[sa->cur].bo->size) {
       const uint32_t bytes = MAX2(sa->chunk_size, size);
       struct psp2sgx_bo *bo;
       int slot = -1;
@@ -627,22 +630,31 @@ psp2sgx_upload_code(struct psp2sgx_screen *screen, unsigned stage,
       sa->chunks[slot].live = 0;
       sa->cur = slot;
       sa->offset = 0;
+      off = 0;
    }
    ch = &sa->chunks[sa->cur];
    map = psp2sgx_bo_map(ch->bo);
    if (!map)
       goto out;
-   va = ch->bo->gpu_va + sa->offset;
-   memcpy((char *)map + sa->offset, code, code_size);
-   place_phases((uint64_t *)((char *)map + sa->offset), code_size / 8, (va - base) >> 3, temps);
-   memset((char *)map + sa->offset + code_size, 0, size - code_size);
-   sa->offset += size;
+   va = ch->bo->gpu_va + off;
+   memcpy((char *)map + off, code, code_size);
+   place_phases((uint64_t *)((char *)map + off), code_size / 8, (va - base) >> 3, temps);
+   memset((char *)map + off + code_size, 0, size - code_size);
+   sa->offset = off + size;
    ch->live += size;
    if (chunk)
       *chunk = ch->bo;
 out:
    simple_mtx_unlock(&screen->code_lock);
    return va;
+}
+
+uint32_t
+psp2sgx_upload_code(struct psp2sgx_screen *screen, unsigned stage,
+                    const void *code, uint32_t size, unsigned temps,
+                    struct psp2sgx_bo **chunk)
+{
+   return psp2sgx_upload_code_aligned(screen, stage, code, size, temps, 16, chunk);
 }
 
 /* A program's code no longer used: its chunk goes once nothing in it lives and

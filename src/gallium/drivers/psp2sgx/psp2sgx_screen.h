@@ -111,6 +111,9 @@ struct pipe_screen *psp2sgx_screen_create_renderonly(int fd, struct renderonly *
 uint32_t psp2sgx_upload_code(struct psp2sgx_screen *screen, unsigned stage,
                              const void *code, uint32_t size, unsigned temps,
                              struct psp2sgx_bo **chunk);
+uint32_t psp2sgx_upload_code_aligned(struct psp2sgx_screen *screen, unsigned stage,
+                                     const void *code, uint32_t size, unsigned temps,
+                                     uint32_t align, struct psp2sgx_bo **chunk);
 void psp2sgx_free_code(struct psp2sgx_screen *screen, unsigned stage, uint32_t va,
                        uint32_t size);
 

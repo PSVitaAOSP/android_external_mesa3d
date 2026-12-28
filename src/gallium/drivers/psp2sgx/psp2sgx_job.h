@@ -142,6 +142,7 @@ struct psp2sgx_job {
    /* the code chunks last added to bos, vertex and fragment: a draw adds its
     * programs' chunks when they differ (psp2sgx_job_draw) */
    struct psp2sgx_bo *code_bo[2];
+   struct psp2sgx_bo *sec_code_bo[2];
    uint32_t width, height;
    /* a framebuffer without attachments: its samples (0 or 1: one) */
    uint8_t samples;
@@ -191,8 +192,8 @@ struct psp2sgx_job {
    uint8_t last_fs_link[SGX_MAX_VARYINGS];
    uint32_t last_pds_tex[4];
    uint32_t last_fs_prim, last_fs_prim_units;
-   uint32_t last_fs_sa, last_fs_num_sa, last_fs_sec, last_fs_sec_units;
-   uint32_t last_vs_sa, last_vs_num_sa, last_vs_sec, last_vs_sec_units;
+   uint32_t last_fs_sa, last_fs_num_sa, last_fs_sec_va, last_fs_sec, last_fs_sec_units;
+   uint32_t last_vs_sa, last_vs_num_sa, last_vs_sec_va, last_vs_sec, last_vs_sec_units;
    bool has_last_state;
    uint32_t last_state[24];
    uint32_t last_copy_pds, last_copy_units;

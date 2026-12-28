@@ -30,6 +30,9 @@ struct psp2sgx_variant {
    struct sgx_shader *shader;
    uint32_t code_va;            /* in the stage's code window */
    struct psp2sgx_bo *code_bo;  /* the window's chunk holding it */
+   uint32_t sec_va;             /* optional uniform-hoisted secondary program */
+   uint32_t sec_size;           /* uploaded secondary byte size (for free_code) */
+   struct psp2sgx_bo *sec_bo;   /* the window's chunk holding sec_va */
 };
 
 struct psp2sgx_program {

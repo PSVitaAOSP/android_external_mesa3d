@@ -575,7 +575,7 @@ put_pds(struct psp2sgx_job *job, const struct pds_builder *b, unsigned align,
  * DDK's pixel SA program with bKickUSEDummyProgram) */
 static uint32_t
 secondary_pds(struct psp2sgx_job *job, uint32_t sa, unsigned count,
-              uint32_t dummy_doutu0, unsigned *units)
+              uint32_t doutu0_val, uint32_t doutu1_val, unsigned *units)
 {
    struct pds_builder b;
    unsigned dma = 0, kick;
@@ -583,7 +583,7 @@ secondary_pds(struct psp2sgx_job *job, uint32_t sa, unsigned count,
    pds_init(&b);
    if (count)
       dma = pds_pair(&b, 0, sa, pds_doutd1(0, count));
-   kick = pds_pair(&b, 0, dummy_doutu0, 0 /* parallel */);
+   kick = pds_pair(&b, 0, doutu0_val, doutu1_val);
    pds_word(&b, 1, 0);                  /* DOUTU word 2 */
    if (count)
       pds_emit(&b, pds_doutd(dma));
@@ -671,21 +671,33 @@ psp2sgx_job_draw(struct psp2sgx_job *job, const struct psp2sgx_draw *d)
       psp2sgx_job_add_bo(job, d->vs->code_bo, false);
       job->code_bo[0] = d->vs->code_bo;
    }
+   if (d->vs->sec_bo && job->sec_code_bo[0] != d->vs->sec_bo) {
+      psp2sgx_job_add_bo(job, d->vs->sec_bo, false);
+      job->sec_code_bo[0] = d->vs->sec_bo;
+   }
    if (job->code_bo[1] != d->fs->code_bo) {
       psp2sgx_job_add_bo(job, d->fs->code_bo, false);
       job->code_bo[1] = d->fs->code_bo;
    }
-   /* 1. fragment secondary program: constants and texture state */
+   if (d->fs->sec_bo && job->sec_code_bo[1] != d->fs->sec_bo) {
+      psp2sgx_job_add_bo(job, d->fs->sec_bo, false);
+      job->sec_code_bo[1] = d->fs->sec_bo;
+   }
+   /* 1. fragment secondary program: constants, texture state, and uniform-hoisted ALU */
+   const uint32_t fs_sec_va = d->fs->sec_va ? d->fs->sec_va : st->dummy_fs;
+   const unsigned fs_sa_regs = MAX2(fs->num_sa, fs->gxp_sec_regs);
    if (job->last_fs_sec && job->last_fs_sa == d->fs_sa_address &&
-       job->last_fs_num_sa == fs->num_sa) {
+       job->last_fs_num_sa == fs->num_sa && job->last_fs_sec_va == fs_sec_va) {
       fs_sec = job->last_fs_sec;
       fs_sec_units = job->last_fs_sec_units;
    } else {
       fs_sec = secondary_pds(job, d->fs_sa_address, fs->num_sa,
-                             doutu0(screen, 1, st->dummy_fs, 0), &fs_sec_units);
+                             doutu0(screen, 1, fs_sec_va, 0),
+                             d->fs->sec_va ? DOUTU1_SDSOFT : 0, &fs_sec_units);
       if (fs_sec) {
          job->last_fs_sa = d->fs_sa_address;
          job->last_fs_num_sa = fs->num_sa;
+         job->last_fs_sec_va = fs_sec_va;
          job->last_fs_sec = fs_sec;
          job->last_fs_sec_units = fs_sec_units;
       }
@@ -868,7 +880,7 @@ psp2sgx_job_draw(struct psp2sgx_job *job, const struct psp2sgx_draw *d)
    state[i++] = isp_b;
    state[i++] = isp_c_back;
    state[i++] = pds_ptr(fs_sec, fs_sec_units);
-   state[i++] = psp2sgx_pixel_dms(fs_pa, fs->pixel_temps, fs->num_sa) |
+   state[i++] = psp2sgx_pixel_dms(fs_pa, fs->pixel_temps, fs_sa_regs) |
                 pds_msbs(fs_sec, fs_prim);
    state[i++] = pds_ptr(fs_prim, fs_prim_units);
    /* region clip: draw only inside the tiles l..r x t..bt (b: OUTSIDE
@@ -924,19 +936,23 @@ psp2sgx_job_draw(struct psp2sgx_job *job, const struct psp2sgx_draw *d)
    }
 
    /* 4. vertex secondaries */
-   if (vs->num_sa) {
+   const uint32_t vs_sec_va = d->vs->sec_va ? d->vs->sec_va : st->dummy_vs;
+   const unsigned vs_sa_regs = MAX2(vs->num_sa, vs->gxp_sec_regs);
+   if (vs->num_sa || d->vs->sec_va) {
       if (job->last_vs_sec && job->last_vs_sa == d->vs_sa_address &&
-          job->last_vs_num_sa == vs->num_sa) {
+          job->last_vs_num_sa == vs->num_sa && job->last_vs_sec_va == vs_sec_va) {
          vs_sec = job->last_vs_sec;
          vs_sec_units = job->last_vs_sec_units;
       } else {
          vs_sec = secondary_pds(job, d->vs_sa_address, vs->num_sa,
-                                doutu0(screen, 0, st->dummy_vs, 0),
+                                doutu0(screen, 0, vs_sec_va, 0),
+                                d->vs->sec_va ? DOUTU1_SDSOFT : 0,
                                 &vs_sec_units);
          if (!vs_sec)
             return false;
          job->last_vs_sa = d->vs_sa_address;
          job->last_vs_num_sa = vs->num_sa;
+         job->last_vs_sec_va = vs_sec_va;
          job->last_vs_sec = vs_sec;
          job->last_vs_sec_units = vs_sec_units;
       }
@@ -1053,10 +1069,10 @@ psp2sgx_job_draw(struct psp2sgx_job *job, const struct psp2sgx_draw *d)
    if (vs_sec) {
       blk[0] = VDM_STATE | (vs_sec >> 4);
       blk[1] = (uint32_t)vs_sec_units << 27 | VDMS_USEPIPE_ALL |
-               VDMS_SECONDARY | DIV_ROUND_UP(vs->num_sa, 4);
+               VDMS_SECONDARY | DIV_ROUND_UP(vs_sa_regs, 4);
       vdm_put(job, blk, 2);
    }
-   psp2sgx_vertex_dms(vs_pa, vs->num_temps, vs->num_sa,
+   psp2sgx_vertex_dms(vs_pa, vs->num_temps, vs_sa_regs,
                       4 + vs->num_varying_words + (vs->writes_psiz ? 1 : 0), vs->atomics,
                       &w2, &w4, &w5);
    /* an instanced draw's list holds one instance: the TA reads index n %
@@ -1399,7 +1415,7 @@ bg_object(struct psp2sgx_job *job, struct psp2sgx_scene *sc, bool load, const ui
        * region headers (a: DevKit TA dump) and most likely not rendered at
        * all (c, see ISP_IPFMISC below): it keeps its memory, which is what
        * the load would store, so the load is right either way. */
-      bg_sec = secondary_pds(job, 0, 0, doutu0(screen, 1, st->dummy_fs, 0),
+      bg_sec = secondary_pds(job, 0, 0, doutu0(screen, 1, st->dummy_fs, 0), 0,
                              &bg_sec_units);
       pds_init(&b);
       kick = pds_pair(&b, 0, doutu0(screen, 1, st->bg_load_fs, 0),
@@ -1436,7 +1452,7 @@ bg_object(struct psp2sgx_job *job, struct psp2sgx_scene *sc, bool load, const ui
          return 0;
       *bg_colour = job->clear_color ? job->clear_value : 0;
       bg_sec = secondary_pds(job, bg_colour_va, 1,
-                             doutu0(screen, 1, st->dummy_fs, 0),
+                             doutu0(screen, 1, st->dummy_fs, 0), 0,
                              &bg_sec_units);
       pds_init(&b);
       i = pds_pair(&b, 0, doutu0(screen, 1, st->bg_fs, 0), DOUTU1_SDSOFT);
@@ -1617,7 +1633,7 @@ psp2sgx_render_emit(struct psp2sgx_job *job, struct util_dynarray *ops)
    }
 
    /* the dummy vertex secondary block (a: Sony's 0x0800e100) */
-   dummy_pds = secondary_pds(job, 0, 0, doutu0(screen, 0, st->dummy_vs, 0),
+   dummy_pds = secondary_pds(job, 0, 0, doutu0(screen, 0, st->dummy_vs, 0), 0,
                              &dummy_units);
    /* the terminate state: PA0 = TERMINATE presence (0x2000), PA1 = the
     * render's tile rectangle, the last DOUTA twice more for BRN31988, then
