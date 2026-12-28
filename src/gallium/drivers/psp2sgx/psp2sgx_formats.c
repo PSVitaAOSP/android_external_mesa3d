@@ -243,9 +243,9 @@ static const struct {
     * and G, from o0 (the SGX hardware notes); read back raw, a byte or
     * a half-word in the word's low bits */
    { PIPE_FORMAT_R8_UNORM,
-     { 1, false, false, PIPE_FORMAT_R8_UNORM, false, SGX_RT_U8, true, false, 0x80800000u } },
+     { 1, false, true, PIPE_FORMAT_R8_UNORM, false, SGX_RT_U8, true, false, 0x80800000u } },
    { PIPE_FORMAT_R8G8_UNORM,
-     { 2, false, false, PIPE_FORMAT_R8G8_UNORM, false, SGX_RT_U88, true, false, 0xb0800000u } },
+     { 2, false, true, PIPE_FORMAT_R8G8_UNORM, false, SGX_RT_U88, true, false, 0xb0800000u } },
    /* 16-bit unorm: the PBE packs o0's bytes, cutting each channel to its
     * top bits; SWIZ 1 puts r above g and b (the SGX hardware notes,
     * azahar's sgxd stores the PICA's 16-bit buffers with these modes) */
@@ -266,13 +266,13 @@ static const struct {
     * texture unit returns halves, which a framebuffer read took for the word
     * (DevKit ga33: RGB10_A2UI's red 511 came back as 0x37fe, its F16) */
    { PIPE_FORMAT_R16_FLOAT,
-     { 2, false, false, PIPE_FORMAT_R16_FLOAT, false, SGX_RT_F16, true, true, 0xf0000000u } },
+     { 2, false, true, PIPE_FORMAT_R16_FLOAT, false, SGX_RT_F16, true, true, 0xf0000000u } },
    { PIPE_FORMAT_R16G16_FLOAT,
-     { 4, false, false, PIPE_FORMAT_R16G16_FLOAT, false, SGX_RT_F16X2, true, true, 0x00800000u } },
+     { 4, false, true, PIPE_FORMAT_R16G16_FLOAT, false, SGX_RT_F16X2, true, true, 0x00800000u } },
    { PIPE_FORMAT_R32_FLOAT,
-     { 4, false, false, PIPE_FORMAT_R32_FLOAT, false, SGX_RT_W32, true, true, 0x10800000u } },
+     { 4, false, true, PIPE_FORMAT_R32_FLOAT, false, SGX_RT_W32, true, true, 0x10800000u } },
    { PIPE_FORMAT_R11G11B10_FLOAT,
-     { 4, false, false, PIPE_FORMAT_R32_UINT, false, SGX_RT_F11F11F10, true, true,
+     { 4, false, true, PIPE_FORMAT_R32_UINT, false, SGX_RT_F11F11F10, true, true,
        0x10800000u } },
    { PIPE_FORMAT_R10G10B10A2_UINT,
      { 4, false, false, PIPE_FORMAT_R32_UINT, false, SGX_RT_U10X3_2, true, true,
@@ -284,7 +284,7 @@ static const struct {
    /* 64- and 128-bit pixels: the program stores them (the PBE's F16 x 4
     * and F32F32 take two-word output registers, DOUBLE_PIXEL_PARTITIONS) */
    { PIPE_FORMAT_R16G16B16A16_FLOAT, { 8, false, false, PIPE_FORMAT_NONE, false, SGX_RT_F16X4 } },
-   { PIPE_FORMAT_R32G32_FLOAT, { 8, false, false, PIPE_FORMAT_NONE, false, SGX_RT_W64 } },
+   { PIPE_FORMAT_R32G32_FLOAT, { 8, false, true, PIPE_FORMAT_NONE, false, SGX_RT_W64 } },
    { PIPE_FORMAT_R32G32B32A32_FLOAT,
      { 16, false, false, PIPE_FORMAT_NONE, false, SGX_RT_W128 } },
    /* integer targets: the program stores each pixel's bytes itself

@@ -115,7 +115,10 @@ build_sin(nir_builder *b, nir_def *x, bool is_cos)
     *   error |x|*2^-12 > 2.0 above |x| > 8192 and Interval(-1,1)|NaN on +/-Inf)
     *   without the 4-op ffract fallback.
     * - Negative -PI1/-PI2/-PI3 with nir_ffma unlocks 1-op Op::Mad2 (no fneg).
-    * - Odd degree-9 minimax polynomial serves both sin and cos (max|v|<=1.0,
+    * - For mediump (was_f16), use 2-term reduction + odd degree-5 minimax
+    *   (max_err=1.64e-4, max|v|=0.99999911 across [-12867, 12867], ~7x inside
+    *   mediump 2^-10 tolerance) to cut 3 ops/call vs highp.
+    * - For highp, odd degree-9 minimax serves both sin and cos (max|v|<=1.0,
     *   max_err=1.84e-7 on [-pi/2, pi/2], max abs err <= 1.66e-7 on [-pi, pi]). */
    const bool was_f16 = x->bit_size == 16;
    if (was_f16)
@@ -129,19 +132,28 @@ build_sin(nir_builder *b, nir_def *x, bool is_cos)
                        : nir_ffloor(b, nir_fadd(b, scaled, nir_imm_float(b, 0.5f)));
    nir_def *m = is_cos ? nir_fadd(b, q, nir_imm_float(b, 0.5f)) : q;
    nir_def *r = nir_ffma(b, m, nir_imm_float(b, -3.140625f), xs);
-   r = nir_ffma(b, m, nir_imm_float(b, -9.675025939941e-4f), r);
-   r = nir_ffma(b, m, nir_imm_float(b, -1.509958025281e-7f), r);
-   nir_def *u = nir_fmul(b, r, r);
+   nir_def *p;
+   if (was_f16) {
+      r = nir_ffma(b, m, nir_imm_float(b, -9.67653589793e-4f), r);
+      nir_def *u = nir_fmul(b, r, r);
+      p = nir_ffma(b, u, nir_imm_float(b, 7.61e-3f),
+                   nir_imm_float(b, -1.6605e-1f));
+      p = nir_fmul(b, nir_ffma(b, p, u, nir_imm_float(b, 1.0f)), r);
+   } else {
+      r = nir_ffma(b, m, nir_imm_float(b, -9.675025939941e-4f), r);
+      r = nir_ffma(b, m, nir_imm_float(b, -1.509958025281e-7f), r);
+      nir_def *u = nir_fmul(b, r, r);
 
-   /* Degree-9 minimax polynomial for sin(r)/r on [-pi/2, pi/2]; c1 is nudged
-    * ~-1.9e-7 below -1/6 (0xbe2aaab7) so max|v| <= 0x3f7ffff4 (12 ULPs below
-    * 1.0) even under SGX543 intermediate rounding (fixes dEQP cos 0x1.000002p0),
-    * keeping max_err <= 9.25e-7 (~527x inside highp tolerance). */
-   nir_def *p = nir_ffma(b, u, nir_imm_float(b, 2.6335e-6f),
-                         nir_imm_float(b, -1.982273970e-4f));
-   p = nir_ffma(b, p, u, nir_imm_float(b, 8.333242498e-3f));
-   p = nir_ffma(b, p, u, nir_imm_float(b, -1.6666685045e-1f));
-   p = nir_fmul(b, nir_ffma(b, p, u, nir_imm_float(b, 1.0f)), r);
+      /* Degree-9 minimax polynomial for sin(r)/r on [-pi/2, pi/2]; c1 is nudged
+       * ~-1.9e-7 below -1/6 (0xbe2aaab7) so max|v| <= 0x3f7ffff4 (12 ULPs below
+       * 1.0) even under SGX543 intermediate rounding (fixes dEQP cos 0x1.000002p0),
+       * keeping max_err <= 9.25e-7 (~527x inside highp tolerance). */
+      p = nir_ffma(b, u, nir_imm_float(b, 2.6335e-6f),
+                   nir_imm_float(b, -1.982273970e-4f));
+      p = nir_ffma(b, p, u, nir_imm_float(b, 8.333242498e-3f));
+      p = nir_ffma(b, p, u, nir_imm_float(b, -1.6666685045e-1f));
+      p = nir_fmul(b, nir_ffma(b, p, u, nir_imm_float(b, 1.0f)), r);
+   }
 
    nir_def *qi = nir_f2i32(b, q);
    if (is_cos)

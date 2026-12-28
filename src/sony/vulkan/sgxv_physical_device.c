@@ -125,7 +125,8 @@ sgxv_get_features(struct vk_features *f)
       .fullDrawIndexUint32 = true,
       .independentBlend = true,
       .depthClamp = true,
-      .shaderClipDistance = true,
+      /* SGX only supports CLIP_DIST0 (4 components), below Vulkan's min 8 */
+      .shaderClipDistance = false,
       /* the GL driver's cube arrays: 2D arrays of faces (sgx_nir.c lower_cube_layers) */
       .imageCubeArray = true,
       /* triangles as their edges or corners: the ISP's triangle-line and triangle-point
