@@ -112,16 +112,27 @@ struct sgxv_device {
    void *zs_copy[3][2];
    /* cached rasterizer & depth-stencil-alpha CSOs (protected by dev->lock) */
 #define SGXV_CSO_CACHE_SIZE 32
+#define SGXV_CSO_HASH_SIZE 64
    struct {
       struct pipe_rasterizer_state state;
       void *cso;
    } rast_cache[SGXV_CSO_CACHE_SIZE];
+   uint8_t rast_hash[SGXV_CSO_HASH_SIZE]; /* slot + 1, 0 = empty */
    unsigned rast_cache_next;
    struct {
       struct pipe_depth_stencil_alpha_state state;
       void *cso;
    } dsa_cache[SGXV_CSO_CACHE_SIZE];
+   uint8_t dsa_hash[SGXV_CSO_HASH_SIZE]; /* slot + 1, 0 = empty */
    unsigned dsa_cache_next;
+   /* persistent staging BO ring for update_buffer/fill_buffer (protected by dev->lock) */
+#define SGXV_STAGING_RING 4
+   struct {
+      struct psp2sgx_bo *bo;
+      struct pipe_resource *res;
+      uint32_t size;
+   } staging_ring[SGXV_STAGING_RING];
+   unsigned staging_ring_next;
 };
 
 VK_DEFINE_HANDLE_CASTS(sgxv_device, vk.base, VkDevice, VK_OBJECT_TYPE_DEVICE)

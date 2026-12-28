@@ -11,6 +11,9 @@
 #include <math.h>
 #include <stdio.h>
 #include <string.h>
+#ifdef __ARM_NEON
+#include <arm_neon.h>
+#endif
 
 #include "compiler/shader_enums.h"
 #include "indices/u_primconvert.h"
@@ -1517,8 +1520,17 @@ prepare_indices(struct psp2sgx_context *ctx, struct psp2sgx_job *job,
    if (!dst)
       return false;
    if (index_size == 1) {
+#ifdef __ARM_NEON
+      const uint8_t *s8 = (const uint8_t *)src;
+      uint16_t *d16 = (uint16_t *)dst;
+      for (i = 0; i + 8 <= draw->count; i += 8)
+         vst1q_u16(d16 + i, vmovl_u8(vld1_u8(s8 + i)));
+      for (; i < draw->count; i++)
+         d16[i] = s8[i];
+#else
       for (i = 0; i < draw->count; i++)
          ((uint16_t *)dst)[i] = ((const uint8_t *)src)[i];
+#endif
    } else {
       memcpy(dst, src, (size_t)draw->count * index_size);
    }

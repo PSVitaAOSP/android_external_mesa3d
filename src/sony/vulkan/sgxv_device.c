@@ -261,6 +261,12 @@ sgxv_DestroyDevice(VkDevice _device, const VkAllocationCallbacks *pAllocator)
       if (dev->dsa_cache[i].cso)
          dev->pctx->delete_depth_stencil_alpha_state(dev->pctx, dev->dsa_cache[i].cso);
    }
+   for (unsigned i = 0; i < SGXV_STAGING_RING; i++) {
+      if (dev->staging_ring[i].res)
+         pipe_resource_reference(&dev->staging_ring[i].res, NULL);
+      if (dev->staging_ring[i].bo)
+         psp2sgx_bo_unreference(&dev->staging_ring[i].bo);
+   }
    dev->pctx->destroy(dev->pctx);
    dev->pscreen->destroy(dev->pscreen);
    cnd_destroy(&dev->event_cnd);

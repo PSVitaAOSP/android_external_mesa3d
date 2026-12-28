@@ -9553,14 +9553,14 @@ void Lowering::Encode(Encoder& e, LowerResult& result) {
     std::vector<uint16_t> internal_live_after;
     compute_internal_live(internal_live_after);
 
-    // Bounded basic-block dual-issue packer (window W = 16):
+    // Bounded basic-block dual-issue packer (window W = 32):
     // 1. Retarget short-lived single-use Temp-writing F32 ops in adjacent pairs
     //    to i0 when immediately consumed by insts[n+2], unlocking DVEC3/DVEC4.
     // 2. Move independent unified-store (non-internal) dual-issue ops next to an
     //    internal-writing op whose immediate consumer kills internal liveness,
     //    using exact register-word overlap and Encoder::CanDual() verification.
     if (dual_issue && insts.size() >= 3) {
-        constexpr std::size_t Window = 16;
+        constexpr std::size_t Window = 32;
         RefList r1, r2;
         auto is_sched_barrier = [](const Inst& ia) {
             return IsBarrier(ia) || ia.sync || ia.pred != Pred::None ||
@@ -10583,7 +10583,7 @@ void Lowering::Encode(Encoder& e, LowerResult& result) {
             // Pass 2 rotations may expose new adjacent Temp-writing pairs; keep paired[] intact.
             run_retarget_pass(&paired);
         }
-        // Pass 2B: Retarget-and-Pair across Window = 16 for unpaired U-writing ops where
+        // Pass 2B: Retarget-and-Pair across Window = 32 for unpaired U-writing ops where
         // combined U-read count <= 1 (pairs the large 0-U -> U and 1-U -> U pools directly).
         auto count_u_reads = [](const DualOp& op) -> unsigned {
             unsigned cnt = 0;

@@ -7,6 +7,9 @@
  * yet fails the submit, the log naming it.
  */
 #include <string.h>
+#ifdef __ARM_NEON
+#include <arm_neon.h>
+#endif
 
 #include "util/u_inlines.h"
 #include "util/u_math.h"
@@ -408,6 +411,26 @@ bind_pipeline(struct exec *x, struct sgxv_pipeline *pipeline)
    x->dirty_sets[BIND_GRAPHICS] = 0xff;
 }
 
+static inline uint32_t
+sgxv_cso_hash(const void *data, size_t size)
+{
+   const uint32_t *w = (const uint32_t *)data;
+   const uint8_t *b;
+   uint32_t h = 2166136261u;
+   size_t n = size / 4;
+
+   for (size_t i = 0; i < n; i++) {
+      h ^= w[i];
+      h *= 16777619u;
+   }
+   b = (const uint8_t *)(w + n);
+   for (size_t i = 0; i < (size & 3); i++) {
+      h ^= b[i];
+      h *= 16777619u;
+   }
+   return h ^ (h >> 16);
+}
+
 static void
 replace_rast(struct exec *x)
 {
@@ -453,26 +476,36 @@ replace_rast(struct exec *x)
        memcmp(&dev->rast_cache[x->last_rast_idx].state, &r, sizeof(r)) == 0) {
       cso = dev->rast_cache[x->last_rast_idx].cso;
    } else {
-      for (unsigned i = 0; i < SGXV_CSO_CACHE_SIZE; i++) {
-         if (dev->rast_cache[i].cso &&
-             memcmp(&dev->rast_cache[i].state, &r, sizeof(r)) == 0) {
-            cso = dev->rast_cache[i].cso;
-            x->last_rast_idx = i;
-            break;
+      const unsigned bucket = sgxv_cso_hash(&r, sizeof(r)) & (SGXV_CSO_HASH_SIZE - 1);
+      const unsigned hslot = dev->rast_hash[bucket];
+      if (hslot && dev->rast_cache[hslot - 1].cso &&
+          memcmp(&dev->rast_cache[hslot - 1].state, &r, sizeof(r)) == 0) {
+         cso = dev->rast_cache[hslot - 1].cso;
+         x->last_rast_idx = hslot - 1;
+      } else {
+         for (unsigned i = 0; i < SGXV_CSO_CACHE_SIZE; i++) {
+            if (dev->rast_cache[i].cso &&
+                memcmp(&dev->rast_cache[i].state, &r, sizeof(r)) == 0) {
+               cso = dev->rast_cache[i].cso;
+               x->last_rast_idx = i;
+               dev->rast_hash[bucket] = (uint8_t)(i + 1);
+               break;
+            }
          }
       }
-   }
-   if (!cso) {
-      unsigned slot = dev->rast_cache_next++ % SGXV_CSO_CACHE_SIZE;
-      if (dev->rast_cache[slot].cso) {
-         if (x->rast == dev->rast_cache[slot].cso)
-            x->pctx->bind_rasterizer_state(x->pctx, NULL);
-         x->pctx->delete_rasterizer_state(x->pctx, dev->rast_cache[slot].cso);
+      if (!cso) {
+         unsigned slot = dev->rast_cache_next++ % SGXV_CSO_CACHE_SIZE;
+         if (dev->rast_cache[slot].cso) {
+            if (x->rast == dev->rast_cache[slot].cso)
+               x->pctx->bind_rasterizer_state(x->pctx, NULL);
+            x->pctx->delete_rasterizer_state(x->pctx, dev->rast_cache[slot].cso);
+         }
+         cso = x->pctx->create_rasterizer_state(x->pctx, &r);
+         dev->rast_cache[slot].state = r;
+         dev->rast_cache[slot].cso = cso;
+         dev->rast_hash[bucket] = (uint8_t)(slot + 1);
+         x->last_rast_idx = slot;
       }
-      cso = x->pctx->create_rasterizer_state(x->pctx, &r);
-      dev->rast_cache[slot].state = r;
-      dev->rast_cache[slot].cso = cso;
-      x->last_rast_idx = slot;
    }
    if (x->rast != cso) {
       x->rast = cso;
@@ -514,26 +547,36 @@ replace_dsa(struct exec *x)
        memcmp(&dev->dsa_cache[x->last_dsa_idx].state, &d, sizeof(d)) == 0) {
       cso = dev->dsa_cache[x->last_dsa_idx].cso;
    } else {
-      for (unsigned i = 0; i < SGXV_CSO_CACHE_SIZE; i++) {
-         if (dev->dsa_cache[i].cso &&
-             memcmp(&dev->dsa_cache[i].state, &d, sizeof(d)) == 0) {
-            cso = dev->dsa_cache[i].cso;
-            x->last_dsa_idx = i;
-            break;
+      const unsigned bucket = sgxv_cso_hash(&d, sizeof(d)) & (SGXV_CSO_HASH_SIZE - 1);
+      const unsigned hslot = dev->dsa_hash[bucket];
+      if (hslot && dev->dsa_cache[hslot - 1].cso &&
+          memcmp(&dev->dsa_cache[hslot - 1].state, &d, sizeof(d)) == 0) {
+         cso = dev->dsa_cache[hslot - 1].cso;
+         x->last_dsa_idx = hslot - 1;
+      } else {
+         for (unsigned i = 0; i < SGXV_CSO_CACHE_SIZE; i++) {
+            if (dev->dsa_cache[i].cso &&
+                memcmp(&dev->dsa_cache[i].state, &d, sizeof(d)) == 0) {
+               cso = dev->dsa_cache[i].cso;
+               x->last_dsa_idx = i;
+               dev->dsa_hash[bucket] = (uint8_t)(i + 1);
+               break;
+            }
          }
       }
-   }
-   if (!cso) {
-      unsigned slot = dev->dsa_cache_next++ % SGXV_CSO_CACHE_SIZE;
-      if (dev->dsa_cache[slot].cso) {
-         if (x->dsa == dev->dsa_cache[slot].cso)
-            x->pctx->bind_depth_stencil_alpha_state(x->pctx, NULL);
-         x->pctx->delete_depth_stencil_alpha_state(x->pctx, dev->dsa_cache[slot].cso);
+      if (!cso) {
+         unsigned slot = dev->dsa_cache_next++ % SGXV_CSO_CACHE_SIZE;
+         if (dev->dsa_cache[slot].cso) {
+            if (x->dsa == dev->dsa_cache[slot].cso)
+               x->pctx->bind_depth_stencil_alpha_state(x->pctx, NULL);
+            x->pctx->delete_depth_stencil_alpha_state(x->pctx, dev->dsa_cache[slot].cso);
+         }
+         cso = x->pctx->create_depth_stencil_alpha_state(x->pctx, &d);
+         dev->dsa_cache[slot].state = d;
+         dev->dsa_cache[slot].cso = cso;
+         dev->dsa_hash[bucket] = (uint8_t)(slot + 1);
+         x->last_dsa_idx = slot;
       }
-      cso = x->pctx->create_depth_stencil_alpha_state(x->pctx, &d);
-      dev->dsa_cache[slot].state = d;
-      dev->dsa_cache[slot].cso = cso;
-      x->last_dsa_idx = slot;
    }
    if (x->dsa != cso) {
       x->dsa = cso;
@@ -1352,20 +1395,105 @@ copy_buffer(struct exec *x, struct pipe_resource *dst, uint64_t dst_offset,
    x->pctx->resource_copy_region(x->pctx, dst, 0, (unsigned)dst_offset, 0, 0, src, 0, &box);
 }
 
+static inline void
+staging_write(uint32_t *map, uint32_t size, const void *data, uint32_t fill)
+{
+   if (data) {
+      memcpy(map, data, size);
+   } else {
+      const uint32_t words = size / 4;
+#ifdef __ARM_NEON
+      const uint32x4_t v = vdupq_n_u32(fill);
+      uint32_t i = 0;
+      for (; i + 4 <= words; i += 4)
+         vst1q_u32(map + i, v);
+      for (; i < words; i++)
+         map[i] = fill;
+#else
+      for (uint32_t i = 0; i < words; i++)
+         map[i] = fill;
+#endif
+   }
+}
+
 /* bytes of data in a staging buffer object, as a buffer resource */
 static struct pipe_resource *
 staging(struct exec *x, uint32_t size, const void *data, uint32_t fill)
 {
+   struct sgxv_device *dev = x->dev;
+   struct psp2sgx_context *sgx = psp2sgx_context(x->pctx);
+   const uint32_t need = size + PSP2SGX_INDEX_FETCH_SLACK;
+   struct pipe_resource *res = NULL;
+   struct psp2sgx_bo *bo;
+   uint32_t *map;
+
+   /* Reuse an idle slot from the persistent staging ring (protected by dev->lock). */
+   for (unsigned off = 0; off < SGXV_STAGING_RING; off++) {
+      const unsigned slot = (dev->staging_ring_next + off) % SGXV_STAGING_RING;
+      if (!dev->staging_ring[slot].bo)
+         continue;
+      if (sgx->job && psp2sgx_job_uses_bo(sgx->job, dev->staging_ring[slot].bo, false))
+         continue;
+      if (!psp2sgx_bo_wait(dev->staging_ring[slot].bo, PSP2SGX_BO_WAIT_WRITE, 0))
+         continue;
+      if (dev->staging_ring[slot].size < size)
+         continue;
+      map = psp2sgx_bo_map(dev->staging_ring[slot].bo);
+      if (!map)
+         continue;
+      staging_write(map, size, data, fill);
+      pipe_resource_reference(&res, dev->staging_ring[slot].res);
+      dev->staging_ring_next = (slot + 1) % SGXV_STAGING_RING;
+      return res;
+   }
+
+   /* Allocate or grow an empty/idle ring slot when available. */
+   for (unsigned off = 0; off < SGXV_STAGING_RING; off++) {
+      const unsigned slot = (dev->staging_ring_next + off) % SGXV_STAGING_RING;
+      if (dev->staging_ring[slot].bo &&
+          ((sgx->job && psp2sgx_job_uses_bo(sgx->job, dev->staging_ring[slot].bo, false)) ||
+           !psp2sgx_bo_wait(dev->staging_ring[slot].bo, PSP2SGX_BO_WAIT_WRITE, 0)))
+         continue;
+      const uint32_t alloc_size = MAX2(size, 8192u);
+      const struct pipe_resource templ = {
+         .target = PIPE_BUFFER, .format = PIPE_FORMAT_R8_UNORM, .width0 = alloc_size,
+         .height0 = 1, .depth0 = 1, .array_size = 1,
+      };
+      bo = psp2sgx_bo_create(psp2sgx_screen(dev->pscreen),
+                             alloc_size + PSP2SGX_INDEX_FETCH_SLACK,
+                             PSP2SGX_BO_HEAP_GENERAL, "vulkan staging");
+      if (!bo)
+         return NULL;
+      map = psp2sgx_bo_map(bo);
+      if (!map) {
+         psp2sgx_bo_unreference(&bo);
+         return NULL;
+      }
+      staging_write(map, size, data, fill);
+      struct pipe_resource *placed = psp2sgx_resource_place(dev->pscreen, &templ, bo, 0);
+      if (!placed) {
+         psp2sgx_bo_unreference(&bo);
+         return NULL;
+      }
+      if (dev->staging_ring[slot].res)
+         pipe_resource_reference(&dev->staging_ring[slot].res, NULL);
+      if (dev->staging_ring[slot].bo)
+         psp2sgx_bo_unreference(&dev->staging_ring[slot].bo);
+      dev->staging_ring[slot].bo = bo;
+      dev->staging_ring[slot].res = placed;
+      dev->staging_ring[slot].size = alloc_size;
+      pipe_resource_reference(&res, placed);
+      dev->staging_ring_next = (slot + 1) % SGXV_STAGING_RING;
+      return res;
+   }
+
+   /* All ring slots are busy in-flight: fall back to a one-shot staging BO. */
    const struct pipe_resource templ = {
       .target = PIPE_BUFFER, .format = PIPE_FORMAT_R8_UNORM, .width0 = size,
       .height0 = 1, .depth0 = 1, .array_size = 1,
    };
-   struct psp2sgx_bo *bo = psp2sgx_bo_create(psp2sgx_screen(x->dev->pscreen),
-                                             size + PSP2SGX_INDEX_FETCH_SLACK,
-                                             PSP2SGX_BO_HEAP_GENERAL, "vulkan staging");
-   struct pipe_resource *res;
-   uint32_t *map;
-
+   bo = psp2sgx_bo_create(psp2sgx_screen(dev->pscreen), need,
+                          PSP2SGX_BO_HEAP_GENERAL, "vulkan staging");
    if (!bo)
       return NULL;
    map = psp2sgx_bo_map(bo);
@@ -1373,12 +1501,8 @@ staging(struct exec *x, uint32_t size, const void *data, uint32_t fill)
       psp2sgx_bo_unreference(&bo);
       return NULL;
    }
-   if (data)
-      memcpy(map, data, size);
-   else
-      for (uint32_t i = 0; i < size / 4; i++)
-         map[i] = fill;
-   res = psp2sgx_resource_place(x->dev->pscreen, &templ, bo, 0);
+   staging_write(map, size, data, fill);
+   res = psp2sgx_resource_place(dev->pscreen, &templ, bo, 0);
    psp2sgx_bo_unreference(&bo);
    return res;
 }

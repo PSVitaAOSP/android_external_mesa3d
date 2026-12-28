@@ -199,6 +199,49 @@ delete_state(struct pipe_context *pctx, void *hwcso)
    FREE(hwcso);
 }
 
+static uint64_t
+sampler_view_key_sig(const struct pipe_sampler_view *v,
+                     const struct psp2sgx_resource *rsc)
+{
+   STATIC_ASSERT(PIPE_FORMAT_COUNT <= 1024);
+   STATIC_ASSERT(PIPE_MAX_TEXTURE_TYPES <= 16);
+   STATIC_ASSERT(PIPE_SWIZZLE_MAX <= 8);
+
+   if (!rsc)
+      return 0;
+
+   const enum pipe_format vf = psp2sgx_view_format(rsc, v->format);
+   const unsigned ns = rsc->base.nr_samples;
+   const unsigned ns_cls = ns <= 1 ? 0u : ns == 2 ? 1u : ns == 4 ? 2u : 3u;
+   bool npot_dim = false;
+   bool has_mips_view = false;
+
+   if (v->target != PIPE_BUFFER && rsc->base.target != PIPE_BUFFER) {
+      const unsigned bw = u_minify(rsc->base.width0, v->u.tex.first_level);
+      const unsigned bh = u_minify(rsc->base.height0, v->u.tex.first_level);
+
+      npot_dim = !util_is_power_of_two_nonzero(bw) ||
+                 !util_is_power_of_two_nonzero(bh);
+      has_mips_view = MIN2(v->u.tex.last_level, rsc->base.last_level) >
+                      v->u.tex.first_level;
+   }
+
+   return ((uint64_t)(v->format & 0x3ffu)) |
+          ((uint64_t)(vf & 0x3ffu) << 10) |
+          ((uint64_t)(v->target & 0xfu) << 20) |
+          ((uint64_t)(rsc->base.target == PIPE_BUFFER ? 1u : 0u) << 24) |
+          ((uint64_t)(v->swizzle_r & 0x7u) << 25) |
+          ((uint64_t)(v->swizzle_g & 0x7u) << 28) |
+          ((uint64_t)(v->swizzle_b & 0x7u) << 31) |
+          ((uint64_t)(v->swizzle_a & 0x7u) << 34) |
+          ((uint64_t)ns_cls << 37) |
+          ((uint64_t)(rsc->twiddled ? 1u : 0u) << 39) |
+          ((uint64_t)(rsc->blocks ? 1u : 0u) << 40) |
+          ((uint64_t)(psp2sgx_view_strided(v) ? 1u : 0u) << 41) |
+          ((uint64_t)(npot_dim ? 1u : 0u) << 42) |
+          ((uint64_t)(has_mips_view ? 1u : 0u) << 43);
+}
+
 static struct pipe_sampler_view *
 create_sampler_view(struct pipe_context *pctx, struct pipe_resource *prsc,
                     const struct pipe_sampler_view *templ)
@@ -212,6 +255,7 @@ create_sampler_view(struct pipe_context *pctx, struct pipe_resource *prsc,
    so->base.texture = NULL;
    pipe_resource_reference(&so->base.texture, prsc);
    so->base.context = pctx;
+   so->key_sig = sampler_view_key_sig(&so->base, psp2sgx_resource(prsc));
    return &so->base;
 }
 
@@ -229,14 +273,19 @@ set_sampler_views(struct pipe_context *pctx, mesa_shader_stage shader,
 {
    struct psp2sgx_context *ctx = psp2sgx_context(pctx);
    const unsigned s = psp2sgx_stage_slot(shader);
-   bool changed = false;
+   bool changed = false, key_dirty = false;
    unsigned i;
 
    if (s >= PSP2SGX_STAGES)
       return;
    for (i = 0; i < nr + unbind_trailing && start + i < SGX_MAX_SAMPLERS; i++) {
+      struct pipe_sampler_view *old = ctx->views[s][start + i];
       struct pipe_sampler_view *nv = (views && i < nr) ? views[i] : NULL;
-      if (ctx->views[s][start + i] != nv) {
+      if (old != nv) {
+         if ((old == NULL) != (nv == NULL) ||
+             (old && ((const struct psp2sgx_sampler_view *)old)->key_sig !=
+                     ((const struct psp2sgx_sampler_view *)nv)->key_sig))
+            key_dirty = true;
          pipe_sampler_view_reference(&ctx->views[s][start + i], nv);
          changed = true;
       }
@@ -247,7 +296,8 @@ set_sampler_views(struct pipe_context *pctx, mesa_shader_stage shader,
    while (hi && !ctx->views[s][hi - 1])
       hi--;
    ctx->num_views[s] = hi;
-   ctx->dirty |= (s == 1 ? PSP2SGX_DIRTY_FS_TEX : PSP2SGX_DIRTY_VS_TEX);
+   if (key_dirty)
+      ctx->dirty |= (s == 1 ? PSP2SGX_DIRTY_FS_TEX : PSP2SGX_DIRTY_VS_TEX);
    if (s < 2)
       ctx->dirty_sa[s] = true;
 }
@@ -622,7 +672,8 @@ set_constant_buffer(struct pipe_context *pctx, mesa_shader_stage shader,
        c->offset == cb->buffer_offset && c->size == cb->buffer_size &&
        !cb->user_buffer)
       return;
-   pipe_resource_reference(&c->buffer, cb->buffer);
+   if (unlikely(c->buffer != cb->buffer))
+      pipe_resource_reference(&c->buffer, cb->buffer);
    c->user = cb->user_buffer;
    c->offset = cb->buffer_offset;
    c->size = cb->buffer_size;

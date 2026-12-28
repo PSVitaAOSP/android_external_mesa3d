@@ -888,6 +888,11 @@ struct gl_uniform_storage {
     */
    bool unknown_src_ctx;
 
+   /* Non-zero (1..4) when this uniform is a non-array, non-matrix float scalar/vec
+    * with a single aligned uniform_native driver storage slot.
+    */
+   uint8_t fast_float_comps;
+
    /**
     * Index within gl_shader_program::AtomicBuffers[] of the atomic
     * counter buffer this uniform is stored in, or -1 if this is not

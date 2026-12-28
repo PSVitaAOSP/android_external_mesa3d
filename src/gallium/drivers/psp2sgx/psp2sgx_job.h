@@ -204,6 +204,7 @@ struct psp2sgx_job {
       uint32_t sa, num_sa, sec_va, pds, units;
    } fs_sec_cache[PSP2SGX_SEC_PDS_CACHE], vs_sec_cache[PSP2SGX_SEC_PDS_CACHE];
    uint8_t fs_sec_next, vs_sec_next;
+   uint8_t last_fs_sec_slot, last_vs_sec_slot;
    bool has_last_state;
    uint32_t last_state[24];
    uint32_t last_state_fs_sec, last_state_fs_prim;
@@ -229,6 +230,7 @@ struct psp2sgx_job {
       unsigned vs_pa;
    } vs_pds_cache[PSP2SGX_VS_PDS_CACHE];
    unsigned vs_pds_next;
+   uint8_t last_vs_pds_slot;
    uint32_t last_sa_va[2];
    uint32_t last_sa_len[2];
    const struct sgx_shader *last_sa_sh[2];

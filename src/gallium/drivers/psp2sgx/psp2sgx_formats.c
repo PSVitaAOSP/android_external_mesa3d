@@ -316,6 +316,7 @@ static const struct {
 static const struct psp2sgx_texture_format *tex_lut[PIPE_FORMAT_COUNT];
 static const struct psp2sgx_rt_format *rt_lut[PIPE_FORMAT_COUNT];
 static once_flag format_lut_once = ONCE_FLAG_INIT;
+static bool format_luts_ready;
 
 static void
 init_format_luts(void)
@@ -333,6 +334,7 @@ init_format_luts(void)
    for (unsigned i = 0; i < sizeof(rts) / sizeof(rts[0]); i++)
       if ((unsigned)rts[i].pf < PIPE_FORMAT_COUNT && !rt_lut[rts[i].pf])
          rt_lut[rts[i].pf] = &rts[i].f;
+   __atomic_store_n(&format_luts_ready, true, __ATOMIC_RELEASE);
 }
 
 const struct psp2sgx_texture_format *
@@ -341,13 +343,15 @@ psp2sgx_texture_format(enum pipe_format format)
    /* ETC2 and EAC are sampled as the format they are stored decoded in;
     * ETC1 and BC are the texture unit's own unless their resource is
     * decoded (psp2sgx_view_format) */
-   call_once(&format_lut_once, init_format_luts);
+   if (unlikely(!__atomic_load_n(&format_luts_ready, __ATOMIC_ACQUIRE)))
+      call_once(&format_lut_once, init_format_luts);
    return (unsigned)format < PIPE_FORMAT_COUNT ? tex_lut[format] : NULL;
 }
 
 const struct psp2sgx_rt_format *
 psp2sgx_rt_format(enum pipe_format format)
 {
-   call_once(&format_lut_once, init_format_luts);
+   if (unlikely(!__atomic_load_n(&format_luts_ready, __ATOMIC_ACQUIRE)))
+      call_once(&format_lut_once, init_format_luts);
    return (unsigned)format < PIPE_FORMAT_COUNT ? rt_lut[format] : NULL;
 }

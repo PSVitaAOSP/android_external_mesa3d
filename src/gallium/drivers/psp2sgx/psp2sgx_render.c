@@ -639,12 +639,19 @@ pds_msbs(uint32_t sec, uint32_t prim)
 static void
 vdm_put(struct psp2sgx_job *job, const uint32_t *w, unsigned n)
 {
-   uint32_t *dst = util_dynarray_grow_bytes(&job->vdm, n, sizeof(uint32_t));
+   const unsigned bytes = n * sizeof(uint32_t);
+   uint32_t *dst;
 
-   if (dst) {
-      for (unsigned i = 0; i < n; i++)
-         dst[i] = w[i];
+   if (likely(job->vdm.size + bytes <= job->vdm.capacity)) {
+      dst = (uint32_t *)((char *)job->vdm.data + job->vdm.size);
+      job->vdm.size += bytes;
+   } else {
+      dst = util_dynarray_grow_bytes(&job->vdm, n, sizeof(uint32_t));
+      if (!dst)
+         return;
    }
+   for (unsigned i = 0; i < n; i++)
+      dst[i] = w[i];
 }
 
 /* Winding the hardware culls, gallium's: CULLMODE 1 culls clockwise and 2
@@ -682,10 +689,7 @@ psp2sgx_job_draw(struct psp2sgx_job *job, const struct psp2sgx_draw *d)
    struct pds_builder b;
    uint32_t fs_sec, fs_prim, state_va, copy_pds, vs_sec = 0, vs_pds;
    unsigned fs_sec_units, fs_prim_units, copy_units, vs_sec_units = 0;
-   unsigned vs_units, i, k, fs_pa, vs_pa, num_strides = 0;
-   uint16_t strides[MAX_STRIDES + 1] = { 0 }, magics[MAX_STRIDES] = { 0 };
-   uint32_t divisors[MAX_STRIDES] = { 0 };
-   unsigned stride_of[SGX_MAX_ATTRIBS];
+   unsigned vs_units, i, k, fs_pa, vs_pa;
    uint32_t *state, w2, w4, w5, blk[6], vdm_type, isp_a, isp_c, obj, pass;
    uint32_t isp_a_back, isp_c_back, isp_b = 0;
    unsigned cull = 0, tx = DIV_ROUND_UP(job->width, 32),
@@ -720,13 +724,16 @@ psp2sgx_job_draw(struct psp2sgx_job *job, const struct psp2sgx_draw *d)
    const unsigned fs_sa_regs = MAX2(fs->num_sa, fs->gxp_sec_regs);
    {
       bool fs_sec_hit = false;
-      for (unsigned c = 0; c < PSP2SGX_SEC_PDS_CACHE; c++) {
+      const unsigned mru = job->last_fs_sec_slot;
+      for (unsigned off = 0; off < PSP2SGX_SEC_PDS_CACHE; off++) {
+         const unsigned c = (mru + off) % PSP2SGX_SEC_PDS_CACHE;
          if (job->fs_sec_cache[c].pds &&
              job->fs_sec_cache[c].sa == d->fs_sa_address &&
              job->fs_sec_cache[c].num_sa == fs->num_sa &&
              job->fs_sec_cache[c].sec_va == fs_sec_va) {
             fs_sec = job->fs_sec_cache[c].pds;
             fs_sec_units = job->fs_sec_cache[c].units;
+            job->last_fs_sec_slot = (uint8_t)c;
             fs_sec_hit = true;
             break;
          }
@@ -742,6 +749,7 @@ psp2sgx_job_draw(struct psp2sgx_job *job, const struct psp2sgx_draw *d)
             job->fs_sec_cache[slot].sec_va = fs_sec_va;
             job->fs_sec_cache[slot].pds = fs_sec;
             job->fs_sec_cache[slot].units = fs_sec_units;
+            job->last_fs_sec_slot = (uint8_t)slot;
          }
       }
    }
@@ -862,8 +870,6 @@ psp2sgx_job_draw(struct psp2sgx_job *job, const struct psp2sgx_draw *d)
 
    /* 3. the MTE state packet, every group but TERMINATE (a: Sony's first
     *    packet of a scene, header 0xdfff) */
-   uint32_t state_buf[STATE_WORDS];
-   state = state_buf;
    switch (d->prim) {
    case MESA_PRIM_POINTS:
       obj = 3;                  /* SPRITEUV (b: GLES2 points) */
@@ -994,6 +1000,13 @@ psp2sgx_job_draw(struct psp2sgx_job *job, const struct psp2sgx_draw *d)
       d->vs->vs_texsize_valid = true;
    }
 
+   const uint32_t vp_t0 = fui_(d->viewport_translate[0]);
+   const uint32_t vp_s0 = fui_(d->viewport_scale[0]);
+   const uint32_t vp_t1 = fui_(d->viewport_translate[1]);
+   const uint32_t vp_s1 = fui_(d->viewport_scale[1]);
+   const uint32_t vp_t2 = fui_(d->viewport_translate[2]);
+   const uint32_t vp_s2 = fui_(d->viewport_scale[2]);
+
    if (job->has_last_state &&
        job->last_state_fs_sec == fs_sec && job->last_state_fs_prim == fs_prim &&
        job->last_state_fs_sec_units == fs_sec_units &&
@@ -1006,15 +1019,16 @@ psp2sgx_job_draw(struct psp2sgx_job *job, const struct psp2sgx_draw *d)
        job->last_state[19] == outselects &&
        job->last_state[21] == mte_ctrl &&
        job->last_state[22] == texsize &&
-       job->last_state[12] == fui_(d->viewport_translate[0]) &&
-       job->last_state[13] == fui_(d->viewport_scale[0]) &&
-       job->last_state[14] == fui_(d->viewport_translate[1]) &&
-       job->last_state[15] == fui_(d->viewport_scale[1]) &&
-       job->last_state[16] == fui_(d->viewport_translate[2]) &&
-       job->last_state[17] == fui_(d->viewport_scale[2])) {
+       job->last_state[12] == vp_t0 && job->last_state[13] == vp_s0 &&
+       job->last_state[14] == vp_t1 && job->last_state[15] == vp_s1 &&
+       job->last_state[16] == vp_t2 && job->last_state[17] == vp_s2) {
       copy_pds = job->last_copy_pds;
       copy_units = job->last_copy_units;
    } else {
+      /* Write directly into write-combined GPU memory; never read state[] back. */
+      state = psp2sgx_job_alloc(job, false, STATE_WORDS * 4, 16, &state_va);
+      if (!state)
+         return false;
       i = 0;
       state[i++] = 0xdfff;
       state[i++] = isp_a;                                  /* ISPA front */
@@ -1030,12 +1044,12 @@ psp2sgx_job_draw(struct psp2sgx_job *job, const struct psp2sgx_draw *d)
        * mode).  Tile-granular: the pixel-exact scissor is not done yet (c) */
       state[i++] = clip0;
       state[i++] = clip1;
-      state[i++] = fui_(d->viewport_translate[0]);         /* (a) order */
-      state[i++] = fui_(d->viewport_scale[0]);
-      state[i++] = fui_(d->viewport_translate[1]);
-      state[i++] = fui_(d->viewport_scale[1]);
-      state[i++] = fui_(d->viewport_translate[2]);
-      state[i++] = fui_(d->viewport_scale[2]);
+      state[i++] = vp_t0;                                  /* (a) order */
+      state[i++] = vp_s0;
+      state[i++] = vp_t1;
+      state[i++] = vp_s1;
+      state[i++] = vp_t2;
+      state[i++] = vp_s2;
       state[i++] = 0;                                      /* WRAP */
       /* position and a texture coordinate set per varying, of its words */
       state[i++] = outselects;
@@ -1047,45 +1061,39 @@ psp2sgx_job_draw(struct psp2sgx_job *job, const struct psp2sgx_draw *d)
 
       /* ... and the program that loads it (b: the runtime state copy
        *    program; 32 bytes of data as Sony's (a)) */
-      bool state_eq = job->has_last_state;
-      if (state_eq) {
-         for (i = 0; i < STATE_WORDS; i++) {
-            if (state_buf[i] != job->last_state[i]) {
-               state_eq = false;
-               break;
-            }
-         }
-      }
-      if (state_eq) {
-         copy_pds = job->last_copy_pds;
-         copy_units = job->last_copy_units;
-      } else {
-         state = psp2sgx_job_alloc(job, false, STATE_WORDS * 4, 16, &state_va);
-         if (!state)
-            return false;
-         for (i = 0; i < STATE_WORDS; i++)
-            state[i] = state_buf[i];
-         pds_init(&b);
-         k = pds_pair(&b, 0, state_va, pds_doutd1(0, STATE_WORDS));
-         i = pds_pair(&b, 0, doutu0(screen, 0, st->copy_state, 0), 0);
-         pds_word(&b, 1, 0);
-         pds_emit(&b, pds_doutd(k));
-         pds_emit(&b, pds_doutu(i, 0));
-         pds_emit(&b, PDS_HALT);
-         copy_pds = put_pds(job, &b, 16, &copy_units);
-         if (copy_pds) {
-            for (i = 0; i < STATE_WORDS; i++)
-               job->last_state[i] = state_buf[i];
-            job->last_copy_pds = copy_pds;
-            job->last_copy_units = copy_units;
-            job->has_last_state = true;
-         }
-      }
-      if (job->has_last_state) {
+      pds_init(&b);
+      k = pds_pair(&b, 0, state_va, pds_doutd1(0, STATE_WORDS));
+      i = pds_pair(&b, 0, doutu0(screen, 0, st->copy_state, 0), 0);
+      pds_word(&b, 1, 0);
+      pds_emit(&b, pds_doutd(k));
+      pds_emit(&b, pds_doutu(i, 0));
+      pds_emit(&b, PDS_HALT);
+      copy_pds = put_pds(job, &b, 16, &copy_units);
+      if (copy_pds) {
+         job->last_state[1] = isp_a;
+         job->last_state[2] = isp_b;
+         job->last_state[3] = isp_c;
+         job->last_state[4] = isp_a_back;
+         job->last_state[6] = isp_c_back;
+         job->last_state[8] = dms_word;
+         job->last_state[10] = clip0;
+         job->last_state[11] = clip1;
+         job->last_state[12] = vp_t0;
+         job->last_state[13] = vp_s0;
+         job->last_state[14] = vp_t1;
+         job->last_state[15] = vp_s1;
+         job->last_state[16] = vp_t2;
+         job->last_state[17] = vp_s2;
+         job->last_state[19] = outselects;
+         job->last_state[21] = mte_ctrl;
+         job->last_state[22] = texsize;
          job->last_state_fs_sec = fs_sec;
          job->last_state_fs_prim = fs_prim;
          job->last_state_fs_sec_units = fs_sec_units;
          job->last_state_fs_prim_units = fs_prim_units;
+         job->last_copy_pds = copy_pds;
+         job->last_copy_units = copy_units;
+         job->has_last_state = true;
       }
    }
 
@@ -1094,13 +1102,16 @@ psp2sgx_job_draw(struct psp2sgx_job *job, const struct psp2sgx_draw *d)
    const unsigned vs_sa_regs = MAX2(vs->num_sa, vs->gxp_sec_regs);
    if (vs->num_sa || d->vs->sec_va) {
       bool vs_sec_hit = false;
-      for (unsigned c = 0; c < PSP2SGX_SEC_PDS_CACHE; c++) {
+      const unsigned mru = job->last_vs_sec_slot;
+      for (unsigned off = 0; off < PSP2SGX_SEC_PDS_CACHE; off++) {
+         const unsigned c = (mru + off) % PSP2SGX_SEC_PDS_CACHE;
          if (job->vs_sec_cache[c].pds &&
              job->vs_sec_cache[c].sa == d->vs_sa_address &&
              job->vs_sec_cache[c].num_sa == vs->num_sa &&
              job->vs_sec_cache[c].sec_va == vs_sec_va) {
             vs_sec = job->vs_sec_cache[c].pds;
             vs_sec_units = job->vs_sec_cache[c].units;
+            job->last_vs_sec_slot = (uint8_t)c;
             vs_sec_hit = true;
             break;
          }
@@ -1118,6 +1129,7 @@ psp2sgx_job_draw(struct psp2sgx_job *job, const struct psp2sgx_draw *d)
          job->vs_sec_cache[slot].sec_va = vs_sec_va;
          job->vs_sec_cache[slot].pds = vs_sec;
          job->vs_sec_cache[slot].units = vs_sec_units;
+         job->last_vs_sec_slot = (uint8_t)slot;
       }
    }
 
@@ -1132,8 +1144,10 @@ psp2sgx_job_draw(struct psp2sgx_job *job, const struct psp2sgx_draw *d)
          (vs->reads_instance_id ? 4u : 0u) |
          ((d->index_size == 4 || d->seq_blocks || d->indirect) ? 8u : 0u);
       bool vs_pds_hit = false;
+      const unsigned mru = job->last_vs_pds_slot;
 
-      for (unsigned c = 0; c < PSP2SGX_VS_PDS_CACHE; c++) {
+      for (unsigned off = 0; off < PSP2SGX_VS_PDS_CACHE; off++) {
+         const unsigned c = (mru + off) % PSP2SGX_VS_PDS_CACHE;
          if (!job->vs_pds_cache[c].valid ||
              job->vs_pds_cache[c].code_va != d->vs->code_va ||
              job->vs_pds_cache[c].num_temps != (uint8_t)vs->num_temps ||
@@ -1143,12 +1157,14 @@ psp2sgx_job_draw(struct psp2sgx_job *job, const struct psp2sgx_draw *d)
             continue;
          bool fetch_eq = true;
          if (d->num_fetch) {
+            if (job->vs_pds_cache[c].fetch[0].address != d->fetch[0].address)
+               continue;
             STATIC_ASSERT(sizeof(d->fetch[0]) % 4 == 0);
             const uint32_t *a = (const uint32_t *)job->vs_pds_cache[c].fetch;
             const uint32_t *b = (const uint32_t *)d->fetch;
             const unsigned words = d->num_fetch * (sizeof(d->fetch[0]) / 4u);
 
-            for (unsigned wi = 0; wi < words; wi++) {
+            for (unsigned wi = 1; wi < words; wi++) {
                if (a[wi] != b[wi]) {
                   fetch_eq = false;
                   break;
@@ -1159,11 +1175,16 @@ psp2sgx_job_draw(struct psp2sgx_job *job, const struct psp2sgx_draw *d)
             vs_pds = job->vs_pds_cache[c].vs_pds;
             vs_units = job->vs_pds_cache[c].vs_units;
             vs_pa = job->vs_pds_cache[c].vs_pa;
+            job->last_vs_pds_slot = (uint8_t)c;
             vs_pds_hit = true;
             break;
          }
       }
       if (!vs_pds_hit) {
+         unsigned num_strides = 0;
+         uint16_t strides[MAX_STRIDES + 1] = { 0 }, magics[MAX_STRIDES] = { 0 };
+         uint32_t divisors[MAX_STRIDES] = { 0 };
+         unsigned stride_of[SGX_MAX_ATTRIBS];
          for (i = 0; i < d->num_fetch; i++) {
             for (k = 0; k < num_strides; k++)
                if (strides[k] == d->fetch[i].stride && divisors[k] == d->fetch[i].divisor)
@@ -1257,6 +1278,7 @@ psp2sgx_job_draw(struct psp2sgx_job *job, const struct psp2sgx_draw *d)
             job->vs_pds_cache[slot].vs_pds = vs_pds;
             job->vs_pds_cache[slot].vs_units = vs_units;
             job->vs_pds_cache[slot].vs_pa = vs_pa;
+            job->last_vs_pds_slot = (uint8_t)slot;
          }
       }
    }

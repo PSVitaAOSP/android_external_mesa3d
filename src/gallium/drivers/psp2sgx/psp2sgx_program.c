@@ -54,7 +54,7 @@ key_equal(const void *a, const void *b)
    if (!(((uintptr_t)a | (uintptr_t)b) & 3)) {
       const uint32_t *wa = a;
       const uint32_t *wb = b;
-      for (size_t i = 0; i < sz / 4; i++) {
+      for (size_t i = sz / 4; i-- > 0;) {
          if (wa[i] != wb[i])
             return false;
       }
@@ -625,7 +625,7 @@ dump_variant(const struct psp2sgx_program *prog, const struct nir_shader *nir,
 
 /* A compiled variant's flat form: everything the draws and the upload read,
  * without the debug listing. Bump the version when the layout changes. */
-#define SHADER_CACHE_VERSION 40
+#define SHADER_CACHE_VERSION 41
 
 static void
 shader_serialize(struct blob *b, const struct sgx_shader *sh)
@@ -1028,7 +1028,9 @@ upload:
    }
    /* a failed compile is cached too, so it is reported once */
    _mesa_hash_table_insert(prog->variants, &v->key, v);
-   prog->last = v;
+   for (unsigned i = PSP2SGX_VARIANT_MRU - 1; i > 0; i--)
+      prog->last[i] = prog->last[i - 1];
+   prog->last[0] = v;
    return v;
 }
 
@@ -1036,15 +1038,30 @@ struct psp2sgx_variant *
 psp2sgx_get_variant(struct psp2sgx_context *ctx, struct psp2sgx_program *prog,
                     const struct sgx_key *key)
 {
-   struct psp2sgx_variant *v = prog->last;
    struct hash_entry *entry;
 
-   if (v && key_equal(&v->key, key))
-      return v;
+   for (unsigned i = 0; i < PSP2SGX_VARIANT_MRU; i++) {
+      struct psp2sgx_variant *v = prog->last[i];
+
+      if (!v)
+         break;
+      if (key_equal(&v->key, key)) {
+         if (i > 0) {
+            for (unsigned j = i; j > 0; j--)
+               prog->last[j] = prog->last[j - 1];
+            prog->last[0] = v;
+         }
+         return v;
+      }
+   }
    entry = _mesa_hash_table_search(prog->variants, key);
    if (entry) {
-      prog->last = entry->data;
-      return entry->data;
+      struct psp2sgx_variant *v = entry->data;
+
+      for (unsigned i = PSP2SGX_VARIANT_MRU - 1; i > 0; i--)
+         prog->last[i] = prog->last[i - 1];
+      prog->last[0] = v;
+      return v;
    }
    return psp2sgx_compile_variant(ctx, prog, key);
 }

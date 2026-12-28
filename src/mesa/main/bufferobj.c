@@ -1399,7 +1399,9 @@ _mesa_lookup_bufferobj(struct gl_context *ctx, GLuint buffer)
    else
       return (struct gl_buffer_object *)
          _mesa_HashLookupMaybeLocked(&ctx->Shared->BufferObjects, buffer,
-                                     ctx->BufferObjectsLocked);
+                                     ctx->BufferObjectsLocked ||
+                                     (ctx->Shared->RefCount == 1 &&
+                                      !ctx->GLThread.enabled));
 }
 
 

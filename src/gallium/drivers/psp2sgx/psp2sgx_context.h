@@ -53,9 +53,10 @@ struct psp2sgx_program {
    void *prepared_blob;         /* prepared NIR cached in-process to avoid repeat sgx_nir_prepare */
    size_t prepared_size;
    struct hash_table *variants; /* sgx_key -> psp2sgx_variant */
-   /* the variant the last lookup found: draws in a row mostly ask for the same, and hashing
-    * the key was 5-6% of a draw's CPU time (DevKit vk20) */
-   struct psp2sgx_variant *last;
+   /* recent variants found: draws mostly ask for a small working set, avoiding
+    * key hashing on alternating state variants */
+#define PSP2SGX_VARIANT_MRU 4
+   struct psp2sgx_variant *last[PSP2SGX_VARIANT_MRU];
    uint16_t tex3d_units;        /* the sampler units it reads 3D textures from */
    uint16_t tex_units;          /* the sampler units it reads */
    uint16_t shadow_units;       /* those it reads with a comparison */
@@ -217,6 +218,7 @@ struct psp2sgx_sampler_state {
 
 struct psp2sgx_sampler_view {
    struct pipe_sampler_view base;
+   uint64_t key_sig;
    uint32_t cached_sampler_id;
    uint32_t cached_bo_handle;
    uint32_t cached_bo_va;
