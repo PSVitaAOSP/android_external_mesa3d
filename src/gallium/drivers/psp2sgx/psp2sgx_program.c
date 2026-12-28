@@ -596,7 +596,7 @@ dump_variant(const struct psp2sgx_program *prog, const struct nir_shader *nir,
 
 /* A compiled variant's flat form: everything the draws and the upload read,
  * without the debug listing. Bump the version when the layout changes. */
-#define SHADER_CACHE_VERSION 35
+#define SHADER_CACHE_VERSION 36
 
 static void
 shader_serialize(struct blob *b, const struct sgx_shader *sh)
@@ -1012,6 +1012,60 @@ upload:
    return v;
 }
 
+static bool
+fs_may_have_uv_split(nir_shader *fs)
+{
+   bool has_vec4_in = false;
+   bool has_2d_tex = false;
+
+   if (fs->info.separate_shader)
+      return false;
+   nir_foreach_shader_in_variable(in, fs) {
+      if (in->data.location >= VARYING_SLOT_VAR0 &&
+          in->data.location_frac == 0 &&
+          in->data.interpolation != INTERP_MODE_FLAT &&
+          glsl_type_is_vector(in->type) &&
+          glsl_get_vector_elements(in->type) == 4 &&
+          glsl_get_base_type(in->type) == GLSL_TYPE_FLOAT) {
+         has_vec4_in = true;
+         break;
+      }
+   }
+   if (!has_vec4_in)
+      return false;
+   nir_function_impl *impl = nir_shader_get_entrypoint(fs);
+   nir_foreach_block(block, impl) {
+      nir_foreach_instr(instr, block) {
+         if (instr->type != nir_instr_type_tex)
+            continue;
+         nir_tex_instr *tex = nir_instr_as_tex(instr);
+         if ((tex->op == nir_texop_tex || tex->op == nir_texop_txl) &&
+             (tex->sampler_dim == GLSL_SAMPLER_DIM_2D ||
+              tex->sampler_dim == GLSL_SAMPLER_DIM_EXTERNAL) &&
+             !tex->is_array && !tex->is_shadow) {
+            has_2d_tex = true;
+            break;
+         }
+      }
+      if (has_2d_tex)
+         break;
+   }
+   return has_2d_tex;
+}
+
+static void
+cache_prepared_nir(struct psp2sgx_program *prog, nir_shader *nir)
+{
+   struct blob pblob;
+
+   blob_init(&pblob);
+   nir_serialize(&pblob, nir, false);
+   if (!pblob.out_of_memory)
+      blob_finish_get_buffer(&pblob, &prog->prepared_blob, &prog->prepared_size);
+   else
+      blob_finish(&pblob);
+}
+
 /* Split smooth vec4 varyings whose .zw lanes directly feed a 2D texture lookup
  * into two vec2 varyings so PdsTexInput() can issue both via PDS DOUTT (GLES3
  * equivalent of sgxv_pipeline.c split_packed_uv_varyings, operating on lowered
@@ -1037,13 +1091,28 @@ psp2sgx_link_shader(struct pipe_context *pctx, void **handles)
       return;
 
    struct blob_reader reader;
-   blob_reader_init(&reader, fs_prog->nir_blob, fs_prog->nir_size);
+   const bool fs_from_prepared = fs_prog->prepared_blob != NULL;
+   if (fs_from_prepared)
+      blob_reader_init(&reader, fs_prog->prepared_blob, fs_prog->prepared_size);
+   else
+      blob_reader_init(&reader, fs_prog->nir_blob, fs_prog->nir_size);
    nir_shader *fs = nir_deserialize(NULL, sgx_nir_options(), &reader);
    if (!fs)
       return;
    if (fs->info.separate_shader) {
       ralloc_free(fs);
       return;
+   }
+   /* On warm metadata-cache hits, nir_blob holds raw unlowered NIR (derefs)
+    * while prepared_blob is NULL; prepare candidates deterministically so
+    * cold and warm runs split identically and compute matching cache keys. */
+   if (!fs_from_prepared && !fs_prog->nir_prepared) {
+      if (!fs_may_have_uv_split(fs)) {
+         ralloc_free(fs);
+         return;
+      }
+      sgx_nir_prepare(fs);
+      cache_prepared_nir(fs_prog, fs);
    }
 
    uint32_t used_var_mask = 0;
@@ -1139,12 +1208,20 @@ psp2sgx_link_shader(struct pipe_context *pctx, void **handles)
       return;
    }
 
-   blob_reader_init(&reader, vs_prog->nir_blob, vs_prog->nir_size);
+   const bool vs_from_prepared = vs_prog->prepared_blob != NULL;
+   if (vs_from_prepared)
+      blob_reader_init(&reader, vs_prog->prepared_blob, vs_prog->prepared_size);
+   else
+      blob_reader_init(&reader, vs_prog->nir_blob, vs_prog->nir_size);
    nir_shader *vs = nir_deserialize(NULL, sgx_nir_options(), &reader);
    if (!vs || vs->xfb_info || vs->info.separate_shader) {
       ralloc_free(vs);
       ralloc_free(fs);
       return;
+   }
+   if (!vs_from_prepared && !vs_prog->nir_prepared) {
+      sgx_nir_prepare(vs);
+      cache_prepared_nir(vs_prog, vs);
    }
 
    nir_function_impl *vs_impl = nir_shader_get_entrypoint(vs);
@@ -1367,31 +1444,28 @@ psp2sgx_link_shader(struct pipe_context *pctx, void **handles)
       nir_opt_dce(fs);
       nir_opt_dce(vs);
 
-      struct blob b;
-      blob_init(&b);
-      nir_serialize(&b, fs, false);
-      if (!b.out_of_memory) {
+      struct blob bf, bv;
+      blob_init(&bf);
+      blob_init(&bv);
+      nir_serialize(&bf, fs, false);
+      nir_serialize(&bv, vs, false);
+      if (!bf.out_of_memory && !bv.out_of_memory) {
          free(fs_prog->nir_blob);
-         blob_finish_get_buffer(&b, &fs_prog->nir_blob, &fs_prog->nir_size);
+         blob_finish_get_buffer(&bf, &fs_prog->nir_blob, &fs_prog->nir_size);
          free(fs_prog->prepared_blob);
          fs_prog->prepared_blob = NULL;
          fs_prog->prepared_size = 0;
-         fs_prog->nir_prepared = false;
-      } else {
-         blob_finish(&b);
-      }
+         fs_prog->nir_prepared = true;
 
-      blob_init(&b);
-      nir_serialize(&b, vs, false);
-      if (!b.out_of_memory) {
          free(vs_prog->nir_blob);
-         blob_finish_get_buffer(&b, &vs_prog->nir_blob, &vs_prog->nir_size);
+         blob_finish_get_buffer(&bv, &vs_prog->nir_blob, &vs_prog->nir_size);
          free(vs_prog->prepared_blob);
          vs_prog->prepared_blob = NULL;
          vs_prog->prepared_size = 0;
-         vs_prog->nir_prepared = false;
+         vs_prog->nir_prepared = true;
       } else {
-         blob_finish(&b);
+         blob_finish(&bf);
+         blob_finish(&bv);
       }
    }
 

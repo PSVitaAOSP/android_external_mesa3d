@@ -7473,7 +7473,22 @@ Tx::Tex(nir_tex_instr *tex)
       /* the direction in three registers from a pair boundary (CDIM 2) */
       if (kind == SGX_TEX_RAW || kind == SGX_TEX_RAW_1010102 || planes)
          Refuse("a cube of 32-bit integer, RGB10_A2UI or four 32-bit channels not supported");
-      FlushWait();
+      bool need_flush = wait_pending && (wait_has_other || pending_loads >= 4);
+      if (!need_flush && wait_pending && !pending_load_quads.empty()) {
+         for (unsigned i = 0; i < tex->num_srcs; i++) {
+            const nir_tex_src_type t = tex->src[i].src_type;
+            if (t != nir_tex_src_coord && t != nir_tex_src_bias && t != nir_tex_src_lod)
+               continue;
+            const int sq = V(tex->src[i].src.ssa).op.quad;
+            if (sq >= 0 && std::find(pending_load_quads.begin(), pending_load_quads.end(), sq) !=
+                              pending_load_quads.end()) {
+               need_flush = true;
+               break;
+            }
+         }
+      }
+      if (need_flush)
+         FlushWait();
       Operand copy = Fresh(3), level;
 
       StoreOperand(copy.reg, 0x7, coord);
@@ -7493,7 +7508,13 @@ Tx::Tex(nir_tex_instr *tex)
                       tex->op == nir_texop_txb ? &level.reg : nullptr, fconv, nolod_cube);
       }
       wait_pending = true;
-      wait_has_other = true;
+      if (r.quad >= 0) {
+         wait_has_other = false;
+         pending_loads++;
+         pending_load_quads.push_back(r.quad);
+      } else {
+         wait_has_other = true;
+      }
       if (tex->op == nir_texop_txb || replace)
          Unref(level);
       /* the coordinate's own reference stays its value's (Value takes none) */

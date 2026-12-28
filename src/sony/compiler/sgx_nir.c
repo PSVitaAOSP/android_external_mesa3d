@@ -3260,7 +3260,8 @@ is_batchable_tex(const nir_tex_instr *tex)
 {
    return tex->op == nir_texop_tex &&
           (tex->sampler_dim == GLSL_SAMPLER_DIM_2D ||
-           tex->sampler_dim == GLSL_SAMPLER_DIM_EXTERNAL) &&
+           tex->sampler_dim == GLSL_SAMPLER_DIM_EXTERNAL ||
+           tex->sampler_dim == GLSL_SAMPLER_DIM_CUBE) &&
           !tex->is_array && !tex->is_shadow && tex->num_srcs > 0;
 }
 
