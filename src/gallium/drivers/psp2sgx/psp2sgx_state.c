@@ -157,12 +157,20 @@ bind_sampler_states(struct pipe_context *pctx, mesa_shader_stage shader,
 {
    struct psp2sgx_context *ctx = psp2sgx_context(pctx);
    const unsigned s = psp2sgx_stage_slot(shader);
+   bool changed = false;
    unsigned i;
 
    if (s >= PSP2SGX_STAGES)
       return;
-   for (i = 0; i < nr && start + i < SGX_MAX_SAMPLERS; i++)
-      ctx->samplers[s][start + i] = hwcso ? hwcso[i] : NULL;
+   for (i = 0; i < nr && start + i < SGX_MAX_SAMPLERS; i++) {
+      struct psp2sgx_sampler_state *ns = hwcso ? hwcso[i] : NULL;
+      if (ctx->samplers[s][start + i] != ns) {
+         ctx->samplers[s][start + i] = ns;
+         changed = true;
+      }
+   }
+   if (!changed)
+      return;
    ctx->num_samplers[s] = 0;
    for (i = 0; i < SGX_MAX_SAMPLERS; i++)
       if (ctx->samplers[s][i])
@@ -206,13 +214,20 @@ set_sampler_views(struct pipe_context *pctx, mesa_shader_stage shader,
 {
    struct psp2sgx_context *ctx = psp2sgx_context(pctx);
    const unsigned s = psp2sgx_stage_slot(shader);
+   bool changed = false;
    unsigned i;
 
    if (s >= PSP2SGX_STAGES)
       return;
-   for (i = 0; i < nr + unbind_trailing && start + i < SGX_MAX_SAMPLERS; i++)
-      pipe_sampler_view_reference(&ctx->views[s][start + i],
-                                  views && i < nr ? views[i] : NULL);
+   for (i = 0; i < nr + unbind_trailing && start + i < SGX_MAX_SAMPLERS; i++) {
+      struct pipe_sampler_view *nv = (views && i < nr) ? views[i] : NULL;
+      if (ctx->views[s][start + i] != nv) {
+         pipe_sampler_view_reference(&ctx->views[s][start + i], nv);
+         changed = true;
+      }
+   }
+   if (!changed)
+      return;
    ctx->num_views[s] = 0;
    for (i = 0; i < SGX_MAX_SAMPLERS; i++)
       if (ctx->views[s][i])
@@ -549,11 +564,18 @@ set_constant_buffer(struct pipe_context *pctx, mesa_shader_stage shader,
       return;
    c = &ctx->constbuf[psp2sgx_stage_slot(shader)][index];
    if (!cb) {
+      if (!c->buffer && !c->user && !c->size)
+         return;
       pipe_resource_reference(&c->buffer, NULL);
       c->user = NULL;
       c->size = 0;
+      ctx->dirty |= PSP2SGX_DIRTY_CONSTANTS;
       return;
    }
+   if (c->buffer == cb->buffer && c->user == cb->user_buffer &&
+       c->offset == cb->buffer_offset && c->size == cb->buffer_size &&
+       !cb->user_buffer)
+      return;
    pipe_resource_reference(&c->buffer, cb->buffer);
    c->user = cb->user_buffer;
    c->offset = cb->buffer_offset;
