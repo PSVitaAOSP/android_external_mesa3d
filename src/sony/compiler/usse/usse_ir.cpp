@@ -898,6 +898,7 @@ private:
     void HoistLoadsGlobal();
     void CoalesceOutputs();
     void FoldOutputCopy();
+    void SinkSampleWaits();
     void ResultsIntoInternal();
     void TwoWideChains();
     std::optional<Src> LoadedSourceOf(std::size_t at, const Src& src) const;
@@ -4156,6 +4157,104 @@ void Lowering::CoalesceOutputs() {
     insts.swap(kept);
 }
 
+void Lowering::SinkSampleWaits() {
+    // Move each Wdf/WdfVertex for preceding Sample2D(s) past independent ALU
+    // instructions, guarding both RAW/WAW on Sample2D destinations and WAR on
+    // Sample2D source registers (coord, lod/grad, state) read asynchronously.
+    if (insts.size() < 3) {
+        return;
+    }
+    RefList refs;
+    std::size_t i = 0;
+    while (i < insts.size()) {
+        const Op op = insts[i].op;
+        if (op != Op::Wdf && op != Op::WdfVertex) {
+            i++;
+            continue;
+        }
+        const uint8_t drc = insts[i].u[0];
+        std::vector<std::pair<Bank, uint16_t>> dst_regs;
+        std::vector<std::pair<Bank, uint16_t>> src_regs;
+        auto add_range = [](std::vector<std::pair<Bank, uint16_t>>& vec, Reg r, uint16_t nwords) {
+            if (r.bank != Bank::Temp && r.bank != Bank::PrimAttr) {
+                return;
+            }
+            for (uint16_t w = 0; w < nwords; w++) {
+                vec.push_back({r.bank, static_cast<uint16_t>(r.n + w)});
+            }
+        };
+        bool has_other_mem = false;
+        for (std::size_t k = i; k-- > 0;) {
+            const Inst& p = insts[k];
+            if (p.op == Op::Sample2D) {
+                if (p.u[1] == drc) {
+                    add_range(dst_regs, p.reg[0], (p.ctl == 2) ? 2 : 4);
+                    add_range(src_regs, p.reg[1], 4);
+                    if (p.b[0]) {
+                        add_range(src_regs, p.src[0].reg, 4);
+                    }
+                    if (p.reg_state) {
+                        add_range(src_regs, p.xreg[0], 4);
+                    }
+                }
+                continue;
+            }
+            if (p.op == Op::Lda32) {
+                has_other_mem = true;
+                break;
+            }
+            if (IsBarrier(p)) {
+                break;
+            }
+        }
+        if (dst_regs.empty() || has_other_mem) {
+            i++;
+            continue;
+        }
+        auto overlaps = [](const std::vector<std::pair<Bank, uint16_t>>& vec, Reg r) {
+            if (r.bank != Bank::Temp && r.bank != Bank::PrimAttr) {
+                return false;
+            }
+            for (const auto& wr : vec) {
+                if (wr.first == r.bank && wr.second >= r.n && wr.second < r.n + 4) {
+                    return true;
+                }
+            }
+            return false;
+        };
+        auto blocks_sink = [&](const Inst& inst) {
+            if (IsBarrier(inst) || inst.op == Op::KillUnlessP1 || inst.op == Op::DepthF ||
+                inst.op == Op::NopAfterKill || inst.op == Op::EndVertex) {
+                return true;
+            }
+            Refs(const_cast<Inst&>(inst), refs);
+            for (const Ref& r : refs) {
+                // Any read or write to a sampled destination blocks sinking (RAW/WAW).
+                if (overlaps(dst_regs, *r.reg)) {
+                    return true;
+                }
+                // Any write to a register asynchronously read by Sample2D blocks sinking (WAR).
+                if (r.def && overlaps(src_regs, *r.reg)) {
+                    return true;
+                }
+            }
+            return false;
+        };
+        std::size_t j = i + 1;
+        while (j < insts.size() && !blocks_sink(insts[j])) {
+            j++;
+        }
+        if (j > i + 1) {
+            Inst w = insts[i];
+            insts.erase(insts.begin() + static_cast<std::ptrdiff_t>(i));
+            insts.insert(insts.begin() + static_cast<std::ptrdiff_t>(j - 1), w);
+            i = j;
+        } else {
+            i++;
+        }
+    }
+}
+
 void Lowering::FoldOutputCopy() {
     // After the registers are placed: the U8 colour's last copy into pa0
     // (FragmentEmitter::U8Output, a SOP2 of ONE x the colour + ZERO) goes, the instruction that
@@ -5571,6 +5670,7 @@ LowerResult Lowering::Run(Encoder& e, int level) {
       }
         if (level >= 2) {
             FoldOutputCopy();
+            SinkSampleWaits();
         }
     };
     if (level >= 2 && occupancy) {

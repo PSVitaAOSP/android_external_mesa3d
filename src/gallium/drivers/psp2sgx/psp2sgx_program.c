@@ -333,7 +333,17 @@ create_tes_state(struct pipe_context *pctx, const struct pipe_shader_state *cso)
 static void
 delete_program(struct pipe_context *pctx, void *hwcso)
 {
+   struct psp2sgx_context *ctx = psp2sgx_context(pctx);
    struct psp2sgx_program *prog = hwcso;
+
+   if (ctx->cached_vs_prog == prog) {
+      ctx->cached_vs_prog = NULL;
+      ctx->cached_vs_variant = NULL;
+   }
+   if (ctx->cached_fs_prog == prog) {
+      ctx->cached_fs_prog = NULL;
+      ctx->cached_fs_variant = NULL;
+   }
 
    /* the code's chunk goes when nothing in it lives; jobs in flight that
     * run it hold its BO (psp2sgx_job_draw) */

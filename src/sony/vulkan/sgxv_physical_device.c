@@ -147,6 +147,9 @@ sgxv_get_features(struct vk_features *f)
       .shaderSampledImageArrayDynamicIndexing = true,
       .shaderStorageBufferArrayDynamicIndexing = true,
       .samplerYcbcrConversion = true,
+      .timelineSemaphore = true,
+      .dynamicRendering = true,
+      .vertexAttributeInstanceRateDivisor = true,
    };
    /* ETC2 and EAC: the GL driver's (decoded on the GPU), if each is sampled, filtered and
     * blitted from */
@@ -238,6 +241,8 @@ sgxv_get_properties(const struct sgxv_physical_device *pdev, struct vk_propertie
       .maxDrawIndexedIndexValue = UINT32_MAX,
       /* the replay draws an indirect call's draws one by one */
       .maxDrawIndirectCount = UINT32_MAX,
+      .maxVertexAttribDivisor = UINT32_MAX,
+      .maxTimelineSemaphoreValueDifference = UINT64_MAX,
       /* the texture unit's DADJUST (psp2sgx_state.c) */
       .maxSamplerLodBias = 4.0f,
       .maxSamplerAnisotropy = 1.0f,
@@ -336,6 +341,9 @@ sgxv_physical_device_try_create(struct vk_instance *vk_instance, struct _drmDevi
       .KHR_external_semaphore_fd = true,
       .KHR_external_fence = true,
       .KHR_external_fence_fd = true,
+      .KHR_timeline_semaphore = true,
+      .KHR_dynamic_rendering = true,
+      .EXT_vertex_attribute_divisor = true,
    };
    struct sgxv_physical_device *pdev;
    struct vk_properties properties;

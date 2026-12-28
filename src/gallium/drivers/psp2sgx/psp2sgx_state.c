@@ -680,7 +680,12 @@ set_min_samples(struct pipe_context *pctx, unsigned min_samples)
 static void
 set_sample_mask(struct pipe_context *pctx, unsigned mask)
 {
-   psp2sgx_context(pctx)->sample_mask = mask;
+   struct psp2sgx_context *ctx = psp2sgx_context(pctx);
+
+   if (ctx->sample_mask != mask) {
+      ctx->sample_mask = mask;
+      ctx->dirty |= PSP2SGX_DIRTY_PROGRAM;
+   }
 }
 
 /*

@@ -2355,98 +2355,130 @@ draw_single(struct psp2sgx_context *ctx, const struct pipe_draw_info *info,
    }
 
    memset(&d, 0, sizeof(d));
-   vs_key(ctx, &key);
-   key.vs.xfb = xfb;
-   key.vs.flat_prim = flat_prim(ctx, info);
-   if (gs) {
-      /* the geometry variant (sgx_nir_gs.c): its corners take the provoking vertex's flat
-       * values themselves; the geometry program's sampler units after the vertex program's
-       * (gs_draw) */
-      struct psp2sgx_program both = *ctx->vs;
-      const unsigned units = util_last_bit(ctx->vs->tex_units);
+   const uint32_t vs_key_dirty = PSP2SGX_DIRTY_PROGRAM | PSP2SGX_DIRTY_VERTEX |
+                                 PSP2SGX_DIRTY_RASTERIZER | PSP2SGX_DIRTY_TEXTURES;
+   const uint32_t fs_key_dirty = PSP2SGX_DIRTY_PROGRAM | PSP2SGX_DIRTY_FRAMEBUFFER |
+                                 PSP2SGX_DIRTY_BLEND | PSP2SGX_DIRTY_ZSA |
+                                 PSP2SGX_DIRTY_RASTERIZER | PSP2SGX_DIRTY_TEXTURES;
+   const bool simple_vs = !gs && !ctx->tess_pass && !xfb && !ctx->xfb_stores && !stores &&
+                          !ctx->vs->flat_images && !flat_prim(ctx, info);
+   if (simple_vs && !(ctx->dirty & vs_key_dirty) &&
+       ctx->cached_vs_prog == ctx->vs && ctx->cached_vs_variant) {
+      d.vs = ctx->cached_vs_variant;
+   } else {
+      vs_key(ctx, &key);
+      key.vs.xfb = xfb;
+      key.vs.flat_prim = flat_prim(ctx, info);
+      if (gs) {
+         /* the geometry variant (sgx_nir_gs.c): its corners take the provoking vertex's flat
+          * values themselves; the geometry program's sampler units after the vertex program's
+          * (gs_draw) */
+         struct psp2sgx_program both = *ctx->vs;
+         const unsigned units = util_last_bit(ctx->vs->tex_units);
 
-      key.vs.flat_prim = SGX_FLAT_NONE;
-      key.vs.gs_id = gs->gs_id;
-      key.vs.gs_topo = (uint8_t)gs_topo(info->mode);
-      key.vs.gs_units = (uint8_t)units;
-      key.vs.gs_ubos = ctx->vs->ubo_slots;
-      key.vs.gs_ssbos = ctx->vs->ssbo_slots;
-      key.vs.gs_images = ctx->vs->images;
-      key.vs.gs_layer = ctx->gs_layer;
-      key.vs.gs_xfb = ctx->xfb_stores;
-      both.tex_units |= (uint16_t)(gs->tex_units << units);
-      both.shadow_units |= (uint16_t)(gs->shadow_units << units);
-      both.tex3d_units |= (uint16_t)(gs->tex3d_units << units);
-      tex_key(ctx, &both, 0, &key);
-   }
-   if (ctx->tess_pass == 1) {
-      /* the control pass (sgx_nir_tess.c): the control program's sampler units after the
-       * vertex program's (tess_control_pass) */
-      struct psp2sgx_program both = *ctx->vs;
-      const struct psp2sgx_program *tcs = ctx->tcs;
-      const unsigned units = util_last_bit(ctx->vs->tex_units);
+         key.vs.flat_prim = SGX_FLAT_NONE;
+         key.vs.gs_id = gs->gs_id;
+         key.vs.gs_topo = (uint8_t)gs_topo(info->mode);
+         key.vs.gs_units = (uint8_t)units;
+         key.vs.gs_ubos = ctx->vs->ubo_slots;
+         key.vs.gs_ssbos = ctx->vs->ssbo_slots;
+         key.vs.gs_images = ctx->vs->images;
+         key.vs.gs_layer = ctx->gs_layer;
+         key.vs.gs_xfb = ctx->xfb_stores;
+         both.tex_units |= (uint16_t)(gs->tex_units << units);
+         both.shadow_units |= (uint16_t)(gs->shadow_units << units);
+         both.tex3d_units |= (uint16_t)(gs->tex3d_units << units);
+         tex_key(ctx, &both, 0, &key);
+      }
+      if (ctx->tess_pass == 1) {
+         /* the control pass (sgx_nir_tess.c): the control program's sampler units after the
+          * vertex program's (tess_control_pass) */
+         struct psp2sgx_program both = *ctx->vs;
+         const struct psp2sgx_program *tcs = ctx->tcs;
+         const unsigned units = util_last_bit(ctx->vs->tex_units);
 
-      key.vs.flat_prim = SGX_FLAT_NONE;
-      key.vs.tcs_id = tcs->tcs_id;
-      key.vs.tcs_units = (uint8_t)units;
-      key.vs.tcs_ubos = ctx->vs->ubo_slots;
-      key.vs.tcs_ssbos = ctx->vs->ssbo_slots;
-      key.vs.tcs_images = ctx->vs->images;
-      key.vs.tess_in = (uint8_t)ctx->patch_vertices;
-      key.vs.tess_out = tcs->tess_out;
-      key.vs.tess_vmask = tcs->tess_vmask;
-      key.vs.tess_pmask = tcs->tess_pmask;
-      both.tex_units |= (uint16_t)(tcs->tex_units << units);
-      both.shadow_units |= (uint16_t)(tcs->shadow_units << units);
-      both.tex3d_units |= (uint16_t)(tcs->tex3d_units << units);
-      tex_key(ctx, &both, 0, &key);
-   } else if (ctx->tess_pass == 2) {
-      /* the evaluation draw: no attributes, the record's layout the control program's */
-      const struct psp2sgx_program *tcs = ctx->tcs, *tes = ctx->vs;
+         key.vs.flat_prim = SGX_FLAT_NONE;
+         key.vs.tcs_id = tcs->tcs_id;
+         key.vs.tcs_units = (uint8_t)units;
+         key.vs.tcs_ubos = ctx->vs->ubo_slots;
+         key.vs.tcs_ssbos = ctx->vs->ssbo_slots;
+         key.vs.tcs_images = ctx->vs->images;
+         key.vs.tess_in = (uint8_t)ctx->patch_vertices;
+         key.vs.tess_out = tcs->tess_out;
+         key.vs.tess_vmask = tcs->tess_vmask;
+         key.vs.tess_pmask = tcs->tess_pmask;
+         both.tex_units |= (uint16_t)(tcs->tex_units << units);
+         both.shadow_units |= (uint16_t)(tcs->shadow_units << units);
+         both.tex3d_units |= (uint16_t)(tcs->tex3d_units << units);
+         tex_key(ctx, &both, 0, &key);
+      } else if (ctx->tess_pass == 2) {
+         /* the evaluation draw: no attributes, the record's layout the control program's */
+         const struct psp2sgx_program *tcs = ctx->tcs, *tes = ctx->vs;
 
-      memset(key.vs.attrib_components, 0, sizeof(key.vs.attrib_components));
-      key.vs.attrib_1010102 = key.vs.attrib_signed = key.vs.attrib_norm = 0;
-      key.vs.attrib_int8 = key.vs.attrib_int16 = key.vs.attrib_float = 0;
-      key.vs.attrib_half = key.vs.attrib_bgra = 0;
-      key.vs.flat_prim = SGX_FLAT_NONE;
-      key.vs.tes = true;
-      key.vs.tess_out = tcs->tess_out;
-      key.vs.tess_vmask = tcs->tess_vmask;
-      key.vs.tess_pmask = tcs->tess_pmask;
-      key.vs.tess_prim = tes->tess_prim;
-      key.vs.tess_spacing = tes->tess_spacing;
-      key.vs.tess_cw = tes->tess_cw;
-      key.vs.tess_points = tes->tess_points;
-      /* feedback from the last stage: the geometry program's after the evaluation one */
-      key.vs.tess_xfb = ctx->xfb_stores && !gs;
-      key.vs.gs_xfb = ctx->xfb_stores && gs;
+         memset(key.vs.attrib_components, 0, sizeof(key.vs.attrib_components));
+         key.vs.attrib_1010102 = key.vs.attrib_signed = key.vs.attrib_norm = 0;
+         key.vs.attrib_int8 = key.vs.attrib_int16 = key.vs.attrib_float = 0;
+         key.vs.attrib_half = key.vs.attrib_bgra = 0;
+         key.vs.flat_prim = SGX_FLAT_NONE;
+         key.vs.tes = true;
+         key.vs.tess_out = tcs->tess_out;
+         key.vs.tess_vmask = tcs->tess_vmask;
+         key.vs.tess_pmask = tcs->tess_pmask;
+         key.vs.tess_prim = tes->tess_prim;
+         key.vs.tess_spacing = tes->tess_spacing;
+         key.vs.tess_cw = tes->tess_cw;
+         key.vs.tess_points = tes->tess_points;
+         /* feedback from the last stage: the geometry program's after the evaluation one */
+         key.vs.tess_xfb = ctx->xfb_stores && !gs;
+         key.vs.gs_xfb = ctx->xfb_stores && gs;
+      }
+      /* the merged program's image units after the vertex program's (stage0_append) */
+      if (!key.vs.compute)
+         key.vs.image_faces =
+            image_faces(ctx, 0, ctx->vs->flat_images |
+                                (gs ? gs->flat_images << key.vs.gs_images : 0) |
+                                (ctx->tess_pass == 1 ? ctx->tcs->flat_images << key.vs.tcs_images
+                                                     : 0));
+      if (key.vs.flat_prim && indirect) {
+         /* the flat variants read the indices and list each corner: counts on the CPU */
+         mesa_loge_once("psp2sgx: an indirect draw with flat varyings: dropped");
+         return;
+      }
+      /* an indexed draw's feedback: its corners listed (sgx_nir_listed_vertex) */
+      if (key.vs.flat_prim || gs || ctx->tess_pass == 1 || (xfb && info->index_size)) {
+         for (unsigned a = 0; ctx->vtx && a < ctx->vtx->num; a++)
+            if (ctx->vtx->e[a].instance_divisor)
+               key.vs.instance_attribs |= (uint16_t)(1u << a);
+         /* as prepare_indices leaves them: 8-bit indices copied as 16 */
+         if (info->index_size)
+            key.vs.flat_index = info->index_size == 4 ? 4 : 2;
+      }
+      key.vs.xfb_discard = (xfb || ctx->xfb_stores || stores) &&
+                           ctx->rasterizer->base.rasterizer_discard;
+      d.vs = psp2sgx_get_variant(ctx, ctx->vs, &key);
+      if (simple_vs && d.vs && d.vs->shader) {
+         ctx->cached_vs_prog = ctx->vs;
+         ctx->cached_vs_variant = d.vs;
+      } else {
+         ctx->cached_vs_prog = NULL;
+         ctx->cached_vs_variant = NULL;
+      }
    }
-   /* the merged program's image units after the vertex program's (stage0_append) */
-   if (!key.vs.compute)
-      key.vs.image_faces =
-         image_faces(ctx, 0, ctx->vs->flat_images |
-                             (gs ? gs->flat_images << key.vs.gs_images : 0) |
-                             (ctx->tess_pass == 1 ? ctx->tcs->flat_images << key.vs.tcs_images
-                                                  : 0));
-   if (key.vs.flat_prim && indirect) {
-      /* the flat variants read the indices and list each corner: counts on the CPU */
-      mesa_loge_once("psp2sgx: an indirect draw with flat varyings: dropped");
-      return;
+   if (!(ctx->dirty & fs_key_dirty) && !ctx->fs->flat_images &&
+       ctx->cached_fs_prog == ctx->fs && ctx->cached_fs_variant) {
+      d.fs = ctx->cached_fs_variant;
+   } else {
+      fs_key(ctx, &key);
+      d.fs = psp2sgx_get_variant(ctx, ctx->fs, &key);
+      if (!ctx->fs->flat_images && d.fs && d.fs->shader) {
+         ctx->cached_fs_prog = ctx->fs;
+         ctx->cached_fs_variant = d.fs;
+      } else {
+         ctx->cached_fs_prog = NULL;
+         ctx->cached_fs_variant = NULL;
+      }
    }
-   /* an indexed draw's feedback: its corners listed (sgx_nir_listed_vertex) */
-   if (key.vs.flat_prim || gs || ctx->tess_pass == 1 || (xfb && info->index_size)) {
-      for (unsigned a = 0; ctx->vtx && a < ctx->vtx->num; a++)
-         if (ctx->vtx->e[a].instance_divisor)
-            key.vs.instance_attribs |= (uint16_t)(1u << a);
-      /* as prepare_indices leaves them: 8-bit indices copied as 16 */
-      if (info->index_size)
-         key.vs.flat_index = info->index_size == 4 ? 4 : 2;
-   }
-   key.vs.xfb_discard = (xfb || ctx->xfb_stores || stores) &&
-                        ctx->rasterizer->base.rasterizer_discard;
-   d.vs = psp2sgx_get_variant(ctx, ctx->vs, &key);
-   fs_key(ctx, &key);
-   d.fs = psp2sgx_get_variant(ctx, ctx->fs, &key);
+   ctx->dirty &= ~(vs_key_dirty | fs_key_dirty);
    if (!d.vs || !d.vs->shader || !d.fs || !d.fs->shader)
       return;           /* reported when the variant failed to compile */
    if (!link_varyings(&d))
