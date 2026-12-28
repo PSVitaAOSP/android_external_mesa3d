@@ -4567,31 +4567,7 @@ Tx::Alu(nir_alu_instr *alu)
       if (!vmad2_src0_ok(a) && vmad2_src0_ok(b))
          std::swap(a, b);
 
-      if (n <= 2 && (key->gxp_mode || sh->num_sa + 4u < SGX_MAX_SA)) {
-         auto const_to_sa = [&](Operand &o) {
-            if (o.mod != Mod::None && o.mod != Mod::Neg)
-               return;
-            const Ch ch0 = o.swz[0];
-            if (!IsConst(ch0))
-               return;
-            if (n == 2 && o.swz[1] != ch0)
-               return;
-            static const float vals_f[] = {0.0f, 1.0f, 2.0f, 0.5f};
-            float f = vals_f[static_cast<unsigned>(ch0) - 4];
-            if (o.mod == Mod::Neg)
-               f = -f;
-            uint32_t bits;
-            memcpy(&bits, &f, 4);
-            const int idx = SaScalarLiteral(bits);
-            const Ch ch = (idx & 1) ? Ch::Y : Ch::X;
-            o.reg = Reg::Sa(static_cast<uint8_t>(idx & ~1u));
-            o.swz = {ch, ch, ch, ch};
-            o.mod = Mod::None;
-         };
-         const_to_sa(b);
-         const_to_sa(c);
-      }
-      if (vmad2_src0_ok(a) && b.mod == Mod::None && c.mod == Mod::None) {
+      if (vmad2_src0_ok(a)) {
          auto mad2_pair_ok = [&](const Operand &o, unsigned base_lane, unsigned pw, Src &out) -> bool {
             if (o.reg.bank == Bank::Const || o.reg.bank == Bank::Internal || (o.reg.n & 1u) != 0)
                return false;
@@ -4615,10 +4591,45 @@ Tx::Alu(nir_alu_instr *alu)
             out = Src{PairOf(o.reg, c0), {l0, l1, l0, l1}, o.mod};
             return true;
          };
+         const unsigned const_sa_margin = n <= 2 ? 4u : 8u;
+         const bool allow_const_sa =
+            key->gxp_mode || sh->num_sa + const_sa_margin < SGX_MAX_SA;
+         auto pair_ok_or_const = [&](const Operand &o, unsigned base_lane, unsigned pw, Src &out,
+                                     bool &is_const, uint32_t &bits_out) -> bool {
+            is_const = false;
+            if (o.mod == Mod::None && mad2_pair_ok(o, base_lane, pw, out))
+               return true;
+            if (!allow_const_sa || (o.mod != Mod::None && o.mod != Mod::Neg))
+               return false;
+            const Ch ch0 = o.swz[base_lane];
+            if (!IsConst(ch0))
+               return false;
+            if (pw == 2 && o.swz[base_lane + 1] != ch0)
+               return false;
+            static const float vals_f[] = {0.0f, 1.0f, 2.0f, 0.5f};
+            float f = vals_f[static_cast<unsigned>(ch0) - 4];
+            if (o.mod == Mod::Neg)
+               f = -f;
+            memcpy(&bits_out, &f, 4);
+            is_const = true;
+            return true;
+         };
+         auto commit_const_sa = [&](uint32_t bits) -> Src {
+            const int idx = SaScalarLiteral(bits);
+            const Ch ch = (idx & 1) ? Ch::Y : Ch::X;
+            return Src{Reg::Sa(static_cast<uint8_t>(idx & ~1u)), {ch, ch, ch, ch}, Mod::None};
+         };
          if (n <= 2) {
             Src sa2, sb2, sc2;
-            if (mad2_pair_ok(a, 0, n, sa2) && mad2_pair_ok(b, 0, n, sb2) &&
-                mad2_pair_ok(c, 0, n, sc2)) {
+            bool cb = false, cc = false;
+            uint32_t bb = 0, bc = 0;
+            if (mad2_pair_ok(a, 0, n, sa2) &&
+                pair_ok_or_const(b, 0, n, sb2, cb, bb) &&
+                pair_ok_or_const(c, 0, n, sc2, cc, bc)) {
+               if (cb)
+                  sb2 = commit_const_sa(bb);
+               if (cc)
+                  sc2 = commit_const_sa(bc);
                r = Fresh(n);
                e.Mad2({Pair(r.reg, 0), mask}, sa2, sb2, sc2);
                break;
@@ -4626,9 +4637,22 @@ Tx::Alu(nir_alu_instr *alu)
          } else {
             const unsigned hi_w = n - 2;
             Src sa_lo, sb_lo, sc_lo, sa_hi, sb_hi, sc_hi;
-            if (mad2_pair_ok(a, 0, 2, sa_lo) && mad2_pair_ok(b, 0, 2, sb_lo) &&
-                mad2_pair_ok(c, 0, 2, sc_lo) && mad2_pair_ok(a, 2, hi_w, sa_hi) &&
-                mad2_pair_ok(b, 2, hi_w, sb_hi) && mad2_pair_ok(c, 2, hi_w, sc_hi)) {
+            bool cb_lo = false, cc_lo = false, cb_hi = false, cc_hi = false;
+            uint32_t bb_lo = 0, bc_lo = 0, bb_hi = 0, bc_hi = 0;
+            if (mad2_pair_ok(a, 0, 2, sa_lo) &&
+                pair_ok_or_const(b, 0, 2, sb_lo, cb_lo, bb_lo) &&
+                pair_ok_or_const(c, 0, 2, sc_lo, cc_lo, bc_lo) &&
+                mad2_pair_ok(a, 2, hi_w, sa_hi) &&
+                pair_ok_or_const(b, 2, hi_w, sb_hi, cb_hi, bb_hi) &&
+                pair_ok_or_const(c, 2, hi_w, sc_hi, cc_hi, bc_hi)) {
+               if (cb_lo)
+                  sb_lo = commit_const_sa(bb_lo);
+               if (cc_lo)
+                  sc_lo = commit_const_sa(bc_lo);
+               if (cb_hi)
+                  sb_hi = commit_const_sa(bb_hi);
+               if (cc_hi)
+                  sc_hi = commit_const_sa(bc_hi);
                r = Fresh(n);
                e.Mad2({Pair(r.reg, 0), 0x3}, sa_lo, sb_lo, sc_lo);
                e.Mad2({Pair(r.reg, 1), static_cast<uint8_t>((1u << hi_w) - 1u)}, sa_hi, sb_hi,
@@ -6770,6 +6794,12 @@ Tx::Tex(nir_tex_instr *tex)
       e.Sample2D(r.reg, at, static_cast<uint8_t>(SaSampler(tex->texture_index, tex->backend_flags & SGX_TEX_FETCH)), &bias.reg, 0,
                  false, fconv, true);
       Unref(bias);
+   } else if (key->stage == SGX_STAGE_FRAGMENT && tex->texture_index < SGX_MAX_SAMPLERS &&
+              (key->fs.point_tex_mask & (1u << tex->texture_index)) &&
+              tex->sampler_dim == GLSL_SAMPLER_DIM_2D && !tex->is_array) {
+      e.Sample2DPoint(r.reg, at,
+                      static_cast<uint8_t>(SaSampler(tex->texture_index, tex->backend_flags & SGX_TEX_FETCH)),
+                      0, fconv == 2 ? 2 : 4, fconv);
    } else {
       e.Sample2D(r.reg, at, static_cast<uint8_t>(SaSampler(tex->texture_index, tex->backend_flags & SGX_TEX_FETCH)), nullptr, 0,
                  false, fconv);

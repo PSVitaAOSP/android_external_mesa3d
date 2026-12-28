@@ -9662,7 +9662,8 @@ void Lowering::Encode(Encoder& e, LowerResult& result) {
         auto run_retarget_pass = [&](const std::vector<uint8_t>* skip_paired) {
             bool retargeted_any = false;
             for (std::size_t n = 1; n + 2 < insts.size(); n++) {
-                if (skip_paired && ((*skip_paired)[n] || (*skip_paired)[n + 1])) {
+                if (skip_paired &&
+                    ((*skip_paired)[n - 1] || (*skip_paired)[n] || (*skip_paired)[n + 1])) {
                     continue;
                 }
                 if (!can_guard_prev(insts[n - 1]) || is_sched_barrier(insts[n]) ||
@@ -9759,7 +9760,9 @@ void Lowering::Encode(Encoder& e, LowerResult& result) {
                         break;
                     }
                     DualOp dj;
-                    if ((skip_paired && (*skip_paired)[j]) ||
+                    if ((skip_paired &&
+                         ((*skip_paired)[j] ||
+                          (j + 1 < insts.size() && (*skip_paired)[j + 1]))) ||
                         (skip_auto && skip[j] != skip[n]) || touches_internal(insts[j]) ||
                         !dual_of(insts[j], dj) || dj.f16 != d0.f16 ||
                         dj.dst.reg.bank == Bank::Internal ||

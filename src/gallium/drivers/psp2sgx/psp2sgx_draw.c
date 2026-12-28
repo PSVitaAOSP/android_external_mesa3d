@@ -441,6 +441,16 @@ fs_key(struct psp2sgx_context *ctx, struct sgx_key *key)
    key->ubo_cpu_mask = ubo_cpu_mask(ctx, 1, ctx->fs->ubo_slots);
    key->fs.tint_unorm = fs_tint_is_unorm(ctx);
    tex_key(ctx, ctx->fs, 1, key);
+   u_foreach_bit(unit, ctx->fs->tex_units) {
+      const struct pipe_sampler_view *v = ctx->views[1][unit];
+      const struct psp2sgx_sampler_state *so = ctx->samplers[1][unit];
+
+      if (v && so && v->target == PIPE_TEXTURE_2D && v->texture->nr_samples <= 1 &&
+          !(so->use_mips && v->u.tex.last_level > v->u.tex.first_level) &&
+          so->same_filter && !(so->npot & (SGX_NPOT_MAG_LINEAR | SGX_NPOT_MIN_LINEAR)) &&
+          !so->has_lod_bias && so->lod_lo == 0)
+         key->fs.point_tex_mask |= (uint16_t)(1u << unit);
+   }
    key->fs.image_faces = image_faces(ctx, 1, ctx->fs->flat_images);
    u_foreach_bit(i, ctx->fs->formatless_images & BITFIELD_MASK(SGX_MAX_IMAGES))
       key->fs.image_fmt[i] = (uint16_t)ctx->images[1][i].format;
