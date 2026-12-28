@@ -355,6 +355,24 @@ uniform_2f_update(struct gl_context *ctx, struct gl_uniform_storage *uni,
    uniform_2f_slow(ctx, (GLint)uni->remap_location, u0, u1);
 }
 
+static void __attribute__((noinline))
+uniform_3f_update(struct gl_context *ctx, struct gl_uniform_storage *uni,
+                  const uint32_t v[3])
+{
+   if (likely(uniform_leaf_mark_dirty(ctx, uni))) {
+      uint32_t *wdst = (uint32_t *)uni->storage;
+      uint32_t *ddst = uni->fast_driver_data;
+      wdst[0] = v[0];
+      wdst[1] = v[1];
+      wdst[2] = v[2];
+      ddst[0] = v[0];
+      ddst[1] = v[1];
+      ddst[2] = v[2];
+      return;
+   }
+   uniform_3f_slow(ctx, (GLint)uni->remap_location, v[0], v[1], v[2]);
+}
+
 void GLAPIENTRY
 _mesa_Uniform1f(GLint location, GLfloat v0)
 {
@@ -396,7 +414,7 @@ _mesa_Uniform2f(GLint location, GLfloat v0, GLfloat v1)
    uniform_2f_slow(ctx, location, u0, u1);
 }
 
-void GLAPIENTRY __attribute__((section(".text.hot._mesa_Uniform3f")))
+void GLAPIENTRY
 _mesa_Uniform3f(GLint location, GLfloat v0, GLfloat v1, GLfloat v2)
 {
    GET_CURRENT_CONTEXT(ctx);
@@ -410,16 +428,9 @@ _mesa_Uniform3f(GLint location, GLfloat v0, GLfloat v1, GLfloat v2)
       uint32_t *wdst = (uint32_t *)uni->storage;
       if (wdst[0] == u0 && wdst[1] == u1 && wdst[2] == u2)
          return;
-      if (likely(uniform_leaf_mark_dirty(ctx, uni))) {
-         uint32_t *ddst = uni->fast_driver_data;
-         wdst[0] = u0;
-         wdst[1] = u1;
-         wdst[2] = u2;
-         ddst[0] = u0;
-         ddst[1] = u1;
-         ddst[2] = u2;
-         return;
-      }
+      const uint32_t v[3] = { u0, u1, u2 };
+      uniform_3f_update(ctx, uni, v);
+      return;
    } else if (noop) {
       return;
    }

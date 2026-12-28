@@ -407,16 +407,13 @@ struct psp2sgx_context {
       struct psp2sgx_vertex_elements *vtx;
       struct psp2sgx_variant *variant;
       uint32_t flat_mask, flat_scalar_mask;
-      uint16_t ubo_cpu_mask;
-      bool depth_clamp, clip_halfz;
+      uint32_t meta; /* depth_clamp (0) | clip_halfz (1) | ubo_cpu_mask (16..31) */
    } vs_vcache[PSP2SGX_VCACHE_SIZE];
    struct psp2sgx_fs_vcache_entry {
       struct psp2sgx_program *prog;
       struct pipe_blend_state *blend;
       struct psp2sgx_variant *variant;
-      uint16_t ubo_cpu_mask;
-      uint8_t clip_dist_mask;
-      bool face_swap, tint_unorm;
+      uint32_t meta; /* clip_dist_mask (0..7) | face_swap (8) | tint_unorm (9) | ubo_cpu_mask (16..31) */
    } fs_vcache[PSP2SGX_VCACHE_SIZE];
    uint8_t vs_vcache_mru, vs_vcache_next;
    uint8_t fs_vcache_mru, fs_vcache_next;

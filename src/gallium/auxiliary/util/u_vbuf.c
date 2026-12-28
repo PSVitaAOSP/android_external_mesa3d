@@ -1414,7 +1414,8 @@ void u_vbuf_get_minmax_index(struct pipe_context *pipe,
    }
 }
 
-static void u_vbuf_set_driver_vertex_buffers(struct u_vbuf *mgr)
+static void __attribute__((noinline))
+u_vbuf_set_driver_vertex_buffers(struct u_vbuf *mgr)
 {
    struct pipe_context *pipe = mgr->pipe;
    unsigned count = mgr->num_real_vertex_buffers;

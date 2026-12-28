@@ -764,6 +764,112 @@ copy_sa_span(uint32_t *dst, const uint32_t *src, unsigned len)
 }
 
 static uint32_t __attribute__((noinline))
+build_sa_spans_fast(struct psp2sgx_context *ctx, struct psp2sgx_job *job,
+                    const struct sgx_shader *sh, unsigned stage,
+                    const uint32_t *uconsts, bool per_draw, bool *sa_fresh)
+{
+   STATIC_ASSERT(sizeof(struct sgx_sa_span) == 4 &&
+                 offsetof(struct sgx_sa_span, dst) == 0 &&
+                 offsetof(struct sgx_sa_span, len) == 1 &&
+                 offsetof(struct sgx_sa_span, src) == 2);
+   uint32_t *prev = job->last_sa_img[stage];
+   const struct sgx_sa_span *spans = sh->sa_dyn_spans;
+   const unsigned nspans = sh->num_sa_spans;
+   bool same = true;
+
+   for (unsigned s = 0; s < nspans; s++) {
+      uint32_t raw;
+      memcpy(&raw, &spans[s], 4);
+      const unsigned dst_off = raw & 0xffu;
+      const unsigned len = (raw >> 8) & 0xffu;
+      const unsigned src_off = raw >> 16;
+      const uint32_t *src = uconsts + src_off;
+      uint32_t *dst = prev + dst_off;
+
+      if (len == 2) {
+         const uint32_t v0 = src[0], v1 = src[1];
+         if (((v0 ^ dst[0]) | (v1 ^ dst[1])) != 0) {
+            same = false;
+            dst[0] = v0;
+            dst[1] = v1;
+            for (s++; s < nspans; s++) {
+               uint32_t raw2;
+               memcpy(&raw2, &spans[s], 4);
+               copy_sa_span(prev + (raw2 & 0xffu), uconsts + (raw2 >> 16),
+                            (raw2 >> 8) & 0xffu);
+            }
+            break;
+         }
+      } else if (len == 4) {
+         const uint32_t v0 = src[0], v1 = src[1], v2 = src[2], v3 = src[3];
+         if (v0 != dst[0] || v1 != dst[1] || v2 != dst[2] || v3 != dst[3]) {
+            same = false;
+            dst[0] = v0;
+            dst[1] = v1;
+            dst[2] = v2;
+            dst[3] = v3;
+            for (s++; s < nspans; s++) {
+               uint32_t raw2;
+               memcpy(&raw2, &spans[s], 4);
+               copy_sa_span(prev + (raw2 & 0xffu), uconsts + (raw2 >> 16),
+                            (raw2 >> 8) & 0xffu);
+            }
+            break;
+         }
+      } else {
+         bool diff = false;
+         for (unsigned k = 0; k < len; k++) {
+            if (src[k] != dst[k]) {
+               diff = true;
+               dst[k] = src[k];
+               for (k++; k < len; k++)
+                  dst[k] = src[k];
+               break;
+            }
+         }
+         if (diff) {
+            same = false;
+            for (s++; s < nspans; s++) {
+               uint32_t raw2;
+               memcpy(&raw2, &spans[s], 4);
+               copy_sa_span(prev + (raw2 & 0xffu), uconsts + (raw2 >> 16),
+                            (raw2 >> 8) & 0xffu);
+            }
+            break;
+         }
+      }
+   }
+
+   if (same) {
+      job->last_sa_sh[stage] = sh;
+      if (!per_draw && !sh->num_images)
+         ctx->dirty_sa[stage] = false;
+      return job->last_sa_va[stage];
+   }
+   uint32_t va = 0;
+   uint32_t *dst = psp2sgx_job_alloc(job, false, sh->num_sa * 4, 16, &va);
+   if (!dst) {
+      job->last_sa_va[stage] = 0;
+      return 0;
+   }
+   *sa_fresh = true;
+   const unsigned n = sh->num_sa;
+   unsigned k = 0;
+#ifdef __ARM_NEON
+   for (; k + 4 <= n; k += 4)
+      vst1q_u32(dst + k, vld1q_u32(prev + k));
+#endif
+   for (; k < n; k++)
+      dst[k] = prev[k];
+   job->last_sa_len[stage] = sh->num_sa;
+   job->last_sa_va[stage] = va;
+   job->last_sa_sh[stage] = sh;
+   if (!per_draw && !sh->num_images)
+      ctx->dirty_sa[stage] = false;
+   return va;
+}
+
+static uint32_t __attribute__((noinline))
 build_sa_images_slow(struct psp2sgx_context *ctx, struct psp2sgx_job *job,
                      const struct sgx_shader *sh, unsigned stage,
                      const struct psp2sgx_draw *d, uint32_t index_address,
@@ -906,65 +1012,9 @@ build_sa(struct psp2sgx_context *ctx, struct psp2sgx_job *job,
                }
             }
          } else if (direct_consts && sh->sa_dyn_spans) {
-            const uint32_t *uconsts = (const uint32_t *)consts;
-            const struct sgx_sa_span *spans = sh->sa_dyn_spans;
-            const unsigned nspans = sh->num_sa_spans;
-
-            for (unsigned s = 0; s < nspans; s++) {
-               const struct sgx_sa_span sp = spans[s];
-               const uint32_t *src = uconsts + sp.src;
-               uint32_t *dst = prev + sp.dst;
-
-               if (sp.len == 2) {
-                  const uint32_t v0 = src[0], v1 = src[1];
-                  if (((v0 ^ dst[0]) | (v1 ^ dst[1])) != 0) {
-                     same = false;
-                     in_place = true;
-                     dst[0] = v0;
-                     dst[1] = v1;
-                     for (s++; s < nspans; s++) {
-                        const struct sgx_sa_span sp2 = spans[s];
-                        copy_sa_span(prev + sp2.dst, uconsts + sp2.src, sp2.len);
-                     }
-                     break;
-                  }
-               } else if (sp.len == 4) {
-                  const uint32_t v0 = src[0], v1 = src[1], v2 = src[2], v3 = src[3];
-                  if (v0 != dst[0] || v1 != dst[1] || v2 != dst[2] || v3 != dst[3]) {
-                     same = false;
-                     in_place = true;
-                     dst[0] = v0;
-                     dst[1] = v1;
-                     dst[2] = v2;
-                     dst[3] = v3;
-                     for (s++; s < nspans; s++) {
-                        const struct sgx_sa_span sp2 = spans[s];
-                        copy_sa_span(prev + sp2.dst, uconsts + sp2.src, sp2.len);
-                     }
-                     break;
-                  }
-               } else {
-                  bool diff = false;
-                  for (unsigned k = 0; k < sp.len; k++) {
-                     if (src[k] != dst[k]) {
-                        diff = true;
-                        dst[k] = src[k];
-                        for (k++; k < sp.len; k++)
-                           dst[k] = src[k];
-                        break;
-                     }
-                  }
-                  if (diff) {
-                     same = false;
-                     in_place = true;
-                     for (s++; s < nspans; s++) {
-                        const struct sgx_sa_span sp2 = spans[s];
-                        copy_sa_span(prev + sp2.dst, uconsts + sp2.src, sp2.len);
-                     }
-                     break;
-                  }
-               }
-            }
+            return build_sa_spans_fast(ctx, job, sh, stage,
+                                       (const uint32_t *)consts, per_draw,
+                                       sa_fresh);
          } else if (direct_consts) {
             const uint32_t *uconsts = (const uint32_t *)consts;
             const uint32_t *slots = sh->sa_dyn_slot;
@@ -3131,29 +3181,40 @@ draw_single(struct psp2sgx_context *ctx, const struct pipe_draw_info *info,
       psp2sgx_inval_fs_vcache(ctx);
 
    const bool simple_vs = !gs && !ctx->tess_pass && !xfb && !ctx->xfb_stores && !stores &&
-                          !ctx->vs->flat_images && !flat_prim(ctx, info);
+                          !ctx->vs->flat_images &&
+                          !(unlikely(ctx->draw_slow_flags & PSP2SGX_SLOW_FLAT) &&
+                            flat_prim(ctx, info));
    const uint32_t vs_flat_mask = ctx->fs ? ctx->fs->flat_mask : 0;
    const uint32_t vs_flat_scalar_mask = ctx->fs ? ctx->fs->flat_scalar_mask : 0;
    const bool vs_depth_clamp = ctx->rasterizer && ctx->rasterizer->base.depth_clamp;
    const bool vs_clip_halfz = ctx->rasterizer && ctx->rasterizer->base.clip_halfz;
    const uint16_t vs_ubo_mask =
       ctx->vs->ubo_slots > 1 ? ubo_cpu_mask(ctx, 0, ctx->vs->ubo_slots) : 0;
+   const uint32_t vs_meta = (vs_depth_clamp ? 1u : 0u) |
+                            (vs_clip_halfz ? 2u : 0u) |
+                            ((uint32_t)vs_ubo_mask << 16);
    d.vs = NULL;
    if (likely(simple_vs)) {
       STATIC_ASSERT((PSP2SGX_VCACHE_SIZE & (PSP2SGX_VCACHE_SIZE - 1)) == 0);
       const unsigned mru = ctx->vs_vcache_mru;
-      for (unsigned off = 0; off < PSP2SGX_VCACHE_SIZE; off++) {
-         const unsigned c = (mru + off) & (PSP2SGX_VCACHE_SIZE - 1);
-         if (ctx->vs_vcache[c].prog == ctx->vs &&
-             ctx->vs_vcache[c].vtx == ctx->vtx &&
-             ctx->vs_vcache[c].flat_mask == vs_flat_mask &&
-             ctx->vs_vcache[c].flat_scalar_mask == vs_flat_scalar_mask &&
-             ctx->vs_vcache[c].depth_clamp == vs_depth_clamp &&
-             ctx->vs_vcache[c].clip_halfz == vs_clip_halfz &&
-             ctx->vs_vcache[c].ubo_cpu_mask == vs_ubo_mask) {
-            d.vs = ctx->vs_vcache[c].variant;
-            ctx->vs_vcache_mru = (uint8_t)c;
-            break;
+      const struct psp2sgx_vs_vcache_entry *e = &ctx->vs_vcache[mru];
+      if (likely(e->prog == ctx->vs && e->vtx == ctx->vtx &&
+                 e->flat_mask == vs_flat_mask &&
+                 e->flat_scalar_mask == vs_flat_scalar_mask &&
+                 e->meta == vs_meta)) {
+         d.vs = e->variant;
+      } else {
+         for (unsigned off = 1; off < PSP2SGX_VCACHE_SIZE; off++) {
+            const unsigned c = (mru + off) & (PSP2SGX_VCACHE_SIZE - 1);
+            e = &ctx->vs_vcache[c];
+            if (e->prog == ctx->vs && e->vtx == ctx->vtx &&
+                e->flat_mask == vs_flat_mask &&
+                e->flat_scalar_mask == vs_flat_scalar_mask &&
+                e->meta == vs_meta) {
+               d.vs = e->variant;
+               ctx->vs_vcache_mru = (uint8_t)c;
+               break;
+            }
          }
       }
    }
@@ -3255,9 +3316,7 @@ draw_single(struct psp2sgx_context *ctx, const struct pipe_draw_info *info,
          ctx->vs_vcache[slot].variant = d.vs;
          ctx->vs_vcache[slot].flat_mask = vs_flat_mask;
          ctx->vs_vcache[slot].flat_scalar_mask = vs_flat_scalar_mask;
-         ctx->vs_vcache[slot].ubo_cpu_mask = vs_ubo_mask;
-         ctx->vs_vcache[slot].depth_clamp = vs_depth_clamp;
-         ctx->vs_vcache[slot].clip_halfz = vs_clip_halfz;
+         ctx->vs_vcache[slot].meta = vs_meta;
          ctx->vs_vcache_mru = (uint8_t)slot;
       }
    }
@@ -3269,20 +3328,28 @@ draw_single(struct psp2sgx_context *ctx, const struct pipe_draw_info *info,
       ctx->fs->ubo_slots > 1 ? ubo_cpu_mask(ctx, 1, ctx->fs->ubo_slots) : 0;
    const bool fs_tint_unorm =
       ctx->fs->tint_uniform_slot >= 0 ? fs_tint_is_unorm(ctx) : false;
+   STATIC_ASSERT(sizeof(ctx->fs_vcache[0]) == 16);
+   const uint32_t fs_meta = (uint32_t)fs_clip_dist |
+                            (fs_face_swap ? (1u << 8) : 0u) |
+                            (fs_tint_unorm ? (1u << 9) : 0u) |
+                            ((uint32_t)fs_ubo_mask << 16);
    d.fs = NULL;
    if (likely(simple_fs)) {
       const unsigned mru = ctx->fs_vcache_mru;
-      for (unsigned off = 0; off < PSP2SGX_VCACHE_SIZE; off++) {
-         const unsigned c = (mru + off) & (PSP2SGX_VCACHE_SIZE - 1);
-         if (ctx->fs_vcache[c].prog == ctx->fs &&
-             ctx->fs_vcache[c].blend == ctx->blend &&
-             ctx->fs_vcache[c].clip_dist_mask == fs_clip_dist &&
-             ctx->fs_vcache[c].face_swap == fs_face_swap &&
-             ctx->fs_vcache[c].ubo_cpu_mask == fs_ubo_mask &&
-             ctx->fs_vcache[c].tint_unorm == fs_tint_unorm) {
-            d.fs = ctx->fs_vcache[c].variant;
-            ctx->fs_vcache_mru = (uint8_t)c;
-            break;
+      const struct psp2sgx_fs_vcache_entry *e = &ctx->fs_vcache[mru];
+      if (likely(e->prog == ctx->fs && e->blend == ctx->blend &&
+                 e->meta == fs_meta)) {
+         d.fs = e->variant;
+      } else {
+         for (unsigned off = 1; off < PSP2SGX_VCACHE_SIZE; off++) {
+            const unsigned c = (mru + off) & (PSP2SGX_VCACHE_SIZE - 1);
+            e = &ctx->fs_vcache[c];
+            if (e->prog == ctx->fs && e->blend == ctx->blend &&
+                e->meta == fs_meta) {
+               d.fs = e->variant;
+               ctx->fs_vcache_mru = (uint8_t)c;
+               break;
+            }
          }
       }
    }
@@ -3294,10 +3361,7 @@ draw_single(struct psp2sgx_context *ctx, const struct pipe_draw_info *info,
          ctx->fs_vcache[slot].prog = ctx->fs;
          ctx->fs_vcache[slot].blend = ctx->blend;
          ctx->fs_vcache[slot].variant = d.fs;
-         ctx->fs_vcache[slot].ubo_cpu_mask = fs_ubo_mask;
-         ctx->fs_vcache[slot].clip_dist_mask = fs_clip_dist;
-         ctx->fs_vcache[slot].face_swap = fs_face_swap;
-         ctx->fs_vcache[slot].tint_unorm = fs_tint_unorm;
+         ctx->fs_vcache[slot].meta = fs_meta;
          ctx->fs_vcache_mru = (uint8_t)slot;
       }
    }

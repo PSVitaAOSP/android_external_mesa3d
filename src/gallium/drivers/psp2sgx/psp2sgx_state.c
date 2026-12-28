@@ -701,6 +701,19 @@ set_constant_buffer(struct pipe_context *pctx, mesa_shader_stage shader,
    struct psp2sgx_context *ctx = psp2sgx_context(pctx);
    struct psp2sgx_constbuf *c;
 
+   if (likely(index == 0 && cb &&
+              (shader == MESA_SHADER_VERTEX || shader == MESA_SHADER_FRAGMENT))) {
+      const unsigned s = (shader == MESA_SHADER_FRAGMENT);
+      c = &ctx->constbuf[s][0];
+      if (likely(!c->buffer && !cb->buffer && cb->user_buffer &&
+                 c->user == cb->user_buffer &&
+                 c->offset == cb->buffer_offset &&
+                 c->size == cb->buffer_size)) {
+         ctx->dirty_sa[s] = true;
+         return;
+      }
+   }
+
    const unsigned s = psp2sgx_stage_slot(shader);
 
    if (index >= SGX_MAX_UBOS || s >= PSP2SGX_STAGES)
@@ -712,7 +725,6 @@ set_constant_buffer(struct pipe_context *pctx, mesa_shader_stage shader,
       pipe_resource_reference(&c->buffer, NULL);
       c->user = NULL;
       c->size = 0;
-      ctx->dirty |= PSP2SGX_DIRTY_CONSTANTS;
       if (s < 2)
          ctx->dirty_sa[s] = true;
       return;
@@ -726,7 +738,6 @@ set_constant_buffer(struct pipe_context *pctx, mesa_shader_stage shader,
    c->user = cb->user_buffer;
    c->offset = cb->buffer_offset;
    c->size = cb->buffer_size;
-   ctx->dirty |= PSP2SGX_DIRTY_CONSTANTS;
    if (s < 2)
       ctx->dirty_sa[s] = true;
 }

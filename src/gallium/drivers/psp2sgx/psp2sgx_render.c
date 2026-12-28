@@ -594,6 +594,38 @@ put_pds(struct psp2sgx_job *job, const struct pds_builder *b, unsigned align,
 /* A secondary PDS program: `count` words from `sa` into the secondary
  * attributes (none when count is 0), then the dummy USSE program (b: the
  * DDK's pixel SA program with bKickUSEDummyProgram) */
+static inline __attribute__((always_inline)) bool
+vs_pds_entry_eq(const struct psp2sgx_job *job, unsigned c,
+                uint32_t code_va, uint32_t meta,
+                uint32_t f0_addr, uint32_t f0_stride,
+                const struct psp2sgx_draw *d)
+{
+   if (job->vs_pds_tag[c].code_va != code_va ||
+       job->vs_pds_tag[c].meta != meta ||
+       job->vs_pds_tag[c].f0_addr != f0_addr ||
+       job->vs_pds_tag[c].f0_stride != f0_stride)
+      return false;
+   if (!d->num_fetch)
+      return true;
+   STATIC_ASSERT(sizeof(d->fetch[0]) == 16);
+   const uint32_t *a = (const uint32_t *)job->vs_pds_fetch[c];
+   const uint32_t *b = (const uint32_t *)d->fetch;
+   const unsigned words = d->num_fetch * 4u;
+#ifdef __ARM_NEON
+   uint32x4_t diff = vdupq_n_u32(0);
+   for (unsigned wi = 0; wi < words; wi += 4)
+      diff = vorrq_u32(diff, veorq_u32(vld1q_u32(a + wi), vld1q_u32(b + wi)));
+   uint32x2_t d2 = vorr_u32(vget_low_u32(diff), vget_high_u32(diff));
+   return vget_lane_u64(vreinterpret_u64_u32(d2), 0) == 0;
+#else
+   for (unsigned wi = 2; wi < words; wi++) {
+      if (a[wi] != b[wi])
+         return false;
+   }
+   return true;
+#endif
+}
+
 static uint32_t
 secondary_pds(struct psp2sgx_job *job, uint32_t sa, unsigned count,
               uint32_t doutu0_val, uint32_t doutu1_val, unsigned *units)
@@ -1045,14 +1077,8 @@ psp2sgx_job_draw(struct psp2sgx_job *job, const struct psp2sgx_draw *d)
 
       /* ... and the program that loads it (b: the runtime state copy
        *    program; 32 bytes of data as Sony's (a)) */
-      pds_init(&b);
-      k = pds_pair(&b, 0, state_va, pds_doutd1(0, STATE_WORDS));
-      i = pds_pair(&b, 0, st->copy_state_doutu0, 0);
-      pds_word(&b, 1, 0);
-      pds_emit(&b, pds_doutd(k));
-      pds_emit(&b, pds_doutu(i, 0));
-      pds_emit(&b, PDS_HALT);
-      copy_pds = put_pds(job, &b, 16, &copy_units);
+      copy_pds = secondary_pds(job, state_va, STATE_WORDS,
+                               st->copy_state_doutu0, 0, &copy_units);
       if (copy_pds) {
          job->last_state[1] = isp_a;
          job->last_state[2] = isp_b;
@@ -1141,42 +1167,24 @@ psp2sgx_job_draw(struct psp2sgx_job *job, const struct psp2sgx_draw *d)
       bool vs_pds_hit = false;
       const unsigned mru = job->last_vs_pds_slot;
 
-      for (unsigned off = 0; off < PSP2SGX_VS_PDS_CACHE; off++) {
-         const unsigned c = (mru + off) % PSP2SGX_VS_PDS_CACHE;
-         if (job->vs_pds_tag[c].code_va != d->vs->code_va ||
-             job->vs_pds_tag[c].meta != vs_pds_meta ||
-             job->vs_pds_tag[c].f0_addr != f0_addr ||
-             job->vs_pds_tag[c].f0_stride != f0_stride)
-            continue;
-         bool fetch_eq = true;
-         if (d->num_fetch) {
-            STATIC_ASSERT(sizeof(d->fetch[0]) == 16);
-            const uint32_t *a = (const uint32_t *)job->vs_pds_fetch[c];
-            const uint32_t *b = (const uint32_t *)d->fetch;
-            const unsigned words = d->num_fetch * 4u;
-
-#ifdef __ARM_NEON
-            uint32x4_t diff = vdupq_n_u32(0);
-            for (unsigned wi = 0; wi < words; wi += 4)
-               diff = vorrq_u32(diff, veorq_u32(vld1q_u32(a + wi), vld1q_u32(b + wi)));
-            uint32x2_t d2 = vorr_u32(vget_low_u32(diff), vget_high_u32(diff));
-            fetch_eq = (vget_lane_u64(vreinterpret_u64_u32(d2), 0) == 0);
-#else
-            for (unsigned wi = 2; wi < words; wi++) {
-               if (a[wi] != b[wi]) {
-                  fetch_eq = false;
-                  break;
-               }
+      if (likely(vs_pds_entry_eq(job, mru, d->vs->code_va, vs_pds_meta,
+                                 f0_addr, f0_stride, d))) {
+         vs_pds = job->vs_pds_tag[mru].vs_pds;
+         vs_units = job->vs_pds_tag[mru].vs_units;
+         vs_pa = job->vs_pds_tag[mru].vs_pa;
+         vs_pds_hit = true;
+      } else {
+         for (unsigned off = 1; off < PSP2SGX_VS_PDS_CACHE; off++) {
+            const unsigned c = (mru + off) % PSP2SGX_VS_PDS_CACHE;
+            if (vs_pds_entry_eq(job, c, d->vs->code_va, vs_pds_meta,
+                                f0_addr, f0_stride, d)) {
+               vs_pds = job->vs_pds_tag[c].vs_pds;
+               vs_units = job->vs_pds_tag[c].vs_units;
+               vs_pa = job->vs_pds_tag[c].vs_pa;
+               job->last_vs_pds_slot = (uint8_t)c;
+               vs_pds_hit = true;
+               break;
             }
-#endif
-         }
-         if (fetch_eq) {
-            vs_pds = job->vs_pds_tag[c].vs_pds;
-            vs_units = job->vs_pds_tag[c].vs_units;
-            vs_pa = job->vs_pds_tag[c].vs_pa;
-            job->last_vs_pds_slot = (uint8_t)c;
-            vs_pds_hit = true;
-            break;
          }
       }
       if (!vs_pds_hit) {
