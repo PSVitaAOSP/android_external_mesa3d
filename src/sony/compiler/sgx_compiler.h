@@ -690,6 +690,11 @@ struct sgx_compile_options {
     * without them, so the caller compiles it again with spill set (psp2sgx_program.c) */
    bool spill;
    bool spill_short;
+   /* no_sec_hoist: disable secondary hoisting on retry; sec_hoist_retry: failed with
+    * secondary hoisting active, so psp2sgx_program.c re-deserializes a fresh NIR
+    * (FindPdsTex mutates nir_tex_src_coord in place) and retries with no_sec_hoist */
+   bool no_sec_hoist;
+   bool sec_hoist_retry;
    /* key vs.gs_id: the geometry program, prepared (sgx_nir_prepare_gs); the compile changes
     * it, the caller frees it */
    struct nir_shader *gs;

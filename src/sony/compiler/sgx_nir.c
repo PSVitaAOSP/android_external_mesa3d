@@ -111,9 +111,9 @@ build_sin(nir_builder *b, nir_def *x, bool is_cos)
    /* Single-polynomial modulo-pi Cody-Waite reduction into [-pi/2, pi/2]:
     * - Upcast f16 inputs (mediump_fragment in GLES3 and Vulkan) to f32 so
     *   reduction keeps full precision, then downcast back to f16.
-    * - Replace huge inputs (|x| > 12867) with exact x - x: maps finite huge
-    *   values to 0.0 (sin=0, cos=1; dEQP allows error |x|*2^-12 > 2.0 above
-    *   |x| > 8192) and +/-Inf to NaN without the 4-op ffract fallback.
+    * - Replace huge inputs (|x| > 12867) with 0.0 (sin=0, cos=1; dEQP allows
+    *   error |x|*2^-12 > 2.0 above |x| > 8192 and Interval(-1,1)|NaN on +/-Inf)
+    *   without the 4-op ffract fallback.
     * - Negative -PI1/-PI2/-PI3 with nir_ffma unlocks 1-op Op::Mad2 (no fneg).
     * - Odd degree-9 minimax polynomial serves both sin and cos (max|v|<=1.0,
     *   max_err=1.84e-7 on [-pi/2, pi/2], max abs err <= 1.66e-7 on [-pi, pi]). */
@@ -122,11 +122,7 @@ build_sin(nir_builder *b, nir_def *x, bool is_cos)
       x = nir_f2f32(b, x);
 
    nir_def *big = nir_flt(b, nir_imm_float(b, 12867.0f), nir_fabs(b, x));
-   const uint32_t saved_ctrl = b->fp_math_ctrl;
-   b->fp_math_ctrl = nir_fp_exact;
-   nir_def *fb = nir_fsub(b, x, x);
-   b->fp_math_ctrl = saved_ctrl;
-   nir_def *xs = nir_bcsel(b, big, fb, x);
+   nir_def *xs = nir_bcsel(b, big, nir_imm_float(b, 0.0f), x);
 
    nir_def *scaled = nir_fmul(b, xs, nir_imm_float(b, 0.31830988618f));
    nir_def *q = is_cos ? nir_ffloor(b, scaled)

@@ -897,6 +897,14 @@ psp2sgx_get_variant(struct psp2sgx_context *ctx, struct psp2sgx_program *prog,
       opts.gs = NULL;
       ralloc_free(opts.tcs);
       opts.tcs = NULL;
+      /* secondary hoisting failed: retry on a fresh NIR without it */
+      if (!v->shader && opts.sec_hoist_retry && !opts.no_sec_hoist) {
+         opts.no_sec_hoist = true;
+         opts.sec_hoist_retry = false;
+         opts.spill_short = false;
+         ralloc_free(nir);
+         continue;
+      }
       /* registers short: again with quads spilled to scratch */
       if (!v->shader && opts.spill_short && !opts.spill) {
          opts.spill = true;

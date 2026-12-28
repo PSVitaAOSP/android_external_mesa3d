@@ -12977,6 +12977,7 @@ sgx_compile(struct nir_shader *s, const struct sgx_key *key,
    if (opts) {
       opts->sa_short = 0;
       opts->spill_short = false;
+      opts->sec_hoist_retry = false;
    }
    try {
       /* a vertex variant's image units: its program's, then a merged program's */
@@ -13161,42 +13162,26 @@ sgx_compile(struct nir_shader *s, const struct sgx_key *key,
          if (split_any)
             nir_index_ssa_defs(cimpl);
       }
-      const unsigned saved_num_images = sh->num_images;
-      const unsigned saved_image_slot = sh->image_slot;
       const unsigned sa_reserve = opts && opts->sa_reserve ? opts->sa_reserve : 8u;
-      for (int attempt = 0; attempt < 2; attempt++) {
-         Tx tx{s, key, sh, sa_reserve};
+      Tx tx{s, key, sh, sa_reserve};
 
-         tx.spill = opts && opts->spill;
-         tx.allow_sec_hoist = (attempt == 0);
-         try {
-            tx.Run();
-            tx.KeepMemTex();
-            if (sh->num_sa > SGX_MAX_SA) {
-               /* the words it lacked: the caller compiles again keeping them back */
-               if (opts)
-                  opts->sa_short = sh->num_sa - SGX_MAX_SA;
-               Refuse(tx.SaFull().c_str());
-            }
-            break;
-         } catch (const std::exception &) {
-            if (attempt == 0 && !key->gxp_mode && tx.UsedSecHoist() && sh->num_sa <= SGX_MAX_SA) {
-               sgx_sa_word *saved_sa = sh->sa;
-               free(sh->code);
-               free(sh->sec_code);
-               free(sh->mem_literals);
-               free(sh->mem_tex);
-               memset(sh, 0, sizeof(*sh));
-               memset(saved_sa, 0, SaRoom * sizeof(*saved_sa));
-               sh->sa = saved_sa;
-               sh->stage = key->stage;
-               sh->pds_tex_unit = -1;
-               sh->num_images = saved_num_images;
-               sh->image_slot = saved_image_slot;
-               continue;
-            }
-            throw;
+      tx.spill = opts && opts->spill;
+      tx.allow_sec_hoist = !(opts && opts->no_sec_hoist);
+      try {
+         tx.Run();
+         tx.KeepMemTex();
+         if (sh->num_sa > SGX_MAX_SA) {
+            /* the words it lacked: the caller compiles again keeping them back */
+            if (opts)
+               opts->sa_short = sh->num_sa - SGX_MAX_SA;
+            Refuse(tx.SaFull().c_str());
          }
+      } catch (const std::exception &) {
+         /* FindPdsTex mutates s in place, so let psp2sgx_program.c retry on fresh NIR */
+         if (!key->gxp_mode && tx.UsedSecHoist() && sh->num_sa <= SGX_MAX_SA &&
+             opts && !opts->no_sec_hoist)
+            opts->sec_hoist_retry = true;
+         throw;
       }
       if (sh->num_sa) {
          sgx_sa_word *fit = static_cast<sgx_sa_word *>(realloc(sh->sa, sh->num_sa * sizeof(*sh->sa)));
