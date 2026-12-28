@@ -57,6 +57,11 @@
 #include "pipe-loader/pipe_loader.h"
 #include "pipe/p_screen.h"
 
+/* compiler/glsl_types.h and compiler/glsl/builtin_functions.h, whose generated
+ * headers this library is not built with */
+void glsl_type_singleton_init_or_ref(void);
+void _mesa_glsl_builtin_functions_init_or_ref(void);
+
 driOptionDescription __dri2ConfigOptions[] = {
       DRI_CONF_SECTION_DEBUG
          DRI_CONF_GLX_EXTENSION_OVERRIDE()
@@ -1147,4 +1152,17 @@ dri_get_drm_device_info(const char *device_name, uint8_t *device_uuid, uint8_t *
 #else
    return false;
 #endif
+}
+
+/*
+ * Builds the GLSL compiler's built-in functions (3 MiB) and holds them for the
+ * life of the process. A process that forks its GL clients (Android's zygote)
+ * calls it before the fork, so they share one copy instead of each building
+ * its own at its first glCompileShader.
+ */
+void
+dri_preload_glsl_builtins(void)
+{
+   glsl_type_singleton_init_or_ref();
+   _mesa_glsl_builtin_functions_init_or_ref();
 }

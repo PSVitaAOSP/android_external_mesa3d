@@ -108,6 +108,11 @@
 
 #include "GL/mesa_glinterop.h"
 
+#if DETECT_OS_ANDROID
+/* libgallium_dri (frontends/dri/dri_util.c) */
+void dri_preload_glsl_builtins(void);
+#endif
+
 /**
  * Macros to help return an API entrypoint.
  *
@@ -394,6 +399,26 @@ _eglConvertAttribsToInt(const EGLAttrib *attr_list)
    }
    return int_attribs;
 }
+
+#if DETECT_OS_ANDROID
+/*
+ * Android's zygote preloads the driver (eglGetDisplay(EGL_DEFAULT_DISPLAY) in
+ * its preload: Android's EGL loads this library and stops there) and every app
+ * is forked from it. What this constructor builds in the zygote is shared by
+ * all of them: the GLSL compiler's built-in functions, which each process
+ * otherwise builds for itself at its first compile. Other processes
+ * (SurfaceFlinger) keep building them on demand and can let go of them again.
+ */
+static void __attribute__((constructor))
+_eglPreloadInZygote(void)
+{
+   /* bionic's name is argv[0] as it stands: app_main has renamed the zygote by now */
+   const char *name = getprogname();
+
+   if (name && (!strcmp(name, "zygote") || !strcmp(name, "zygote64")))
+      dri_preload_glsl_builtins();
+}
+#endif
 
 /**
  * This is typically the first EGL function that an application calls.

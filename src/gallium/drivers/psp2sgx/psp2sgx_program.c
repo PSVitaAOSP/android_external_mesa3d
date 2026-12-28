@@ -1,0 +1,532 @@
+/*
+ * Copyright © 2026 Willi Ye
+ * SPDX-License-Identifier: MIT
+ *
+ * Shader programs: NIR from st/mesa (or TGSI, through tgsi_to_nir) goes
+ * through the compiler's NIR preparation once, when the CSO is created;
+ * each variant
+ * (the state a program depends on: vertex formats, blending, the colour
+ * mask) is compiled and uploaded into its stage's code window on first use.
+ */
+#include <stdio.h>
+#include <string.h>
+#include <unistd.h>
+
+#include "compiler/nir/nir.h"
+#include "compiler/nir/nir_serialize.h"
+#include "compiler/nir/nir_xfb_info.h"
+#include "util/blob.h"
+#include "nir/tgsi_to_nir.h"
+#include "tgsi/tgsi_dump.h"
+#include "util/log.h"
+#include "util/os_time.h"
+#include "util/u_atomic.h"
+#include "util/hash_table.h"
+#include "util/ralloc.h"
+#include "util/u_debug.h"
+#include "util/u_memory.h"
+
+#include "psp2sgx_context.h"
+#include "psp2sgx_screen.h"
+#include "sgx_compiler.h"
+
+static uint32_t
+key_hash(const void *key)
+{
+   return _mesa_hash_data(key, sizeof(struct sgx_key));
+}
+
+static bool
+key_equal(const void *a, const void *b)
+{
+   return memcmp(a, b, sizeof(struct sgx_key)) == 0;
+}
+
+static struct psp2sgx_program *
+program_create(struct pipe_context *pctx, const struct pipe_shader_state *cso,
+               enum sgx_stage stage)
+{
+   struct psp2sgx_context *ctx = psp2sgx_context(pctx);
+   struct psp2sgx_program *prog = CALLOC_STRUCT(psp2sgx_program);
+   struct nir_shader *nir;
+   struct blob blob;
+
+   if (!prog)
+      return NULL;
+   prog->stage = stage;
+   if (cso->type == PIPE_SHADER_IR_NIR) {
+      /* the CSO hands the shader over */
+      nir = cso->ir.nir;
+   } else {
+      if (ctx->screen->debug & PSP2SGX_DEBUG_SHADERS)
+         tgsi_dump_to_file(cso->tokens, 0, ctx->screen->debug_out);
+      nir = tgsi_to_nir(cso->tokens, pctx->screen, false);
+   }
+   if (!nir) {
+      FREE(prog);
+      return NULL;
+   }
+   prog->flat_mask = sgx_nir_flat_inputs(nir);
+   prog->images = MIN2(nir->info.num_images, SGX_MAX_IMAGES);
+   if (nir->info.stage != MESA_SHADER_FRAGMENT && prog->images)
+      prog->flat_images = sgx_nir_flat_images(nir);
+   if (nir->info.stage == MESA_SHADER_FRAGMENT) {
+      prog->flat_images = sgx_nir_flat_images(nir);
+      prog->formatless_images = sgx_nir_formatless_images(nir);
+      prog->reads_target = nir->info.fs.uses_fbfetch_output;
+      /* gl_SampleMask written: each sample tests its bit (sgx_nir.c lower_sample_mask_out);
+       * gl_SampleMaskIn is read at either rate (sgx_vec.cpp) */
+      prog->reads_sample_mask = BITSET_TEST(nir->info.system_values_read,
+                                            SYSTEM_VALUE_SAMPLE_MASK_IN);
+      prog->reads_face = BITSET_TEST(nir->info.system_values_read, SYSTEM_VALUE_FRONT_FACE);
+      prog->reads_layer = (nir->info.inputs_read & VARYING_BIT_LAYER) ||
+                          BITSET_TEST(nir->info.system_values_read, SYSTEM_VALUE_LAYER_ID);
+      prog->sample_shading = nir->info.fs.uses_sample_shading ||
+                             nir->info.fs.uses_sample_qualifier ||
+                             (nir->info.outputs_written &
+                              BITFIELD64_BIT(FRAG_RESULT_SAMPLE_MASK));
+   }
+   prog->writes_memory = nir->info.writes_memory;
+   if (nir->info.stage == MESA_SHADER_VERTEX)
+      prog->writes_psiz = (nir->info.outputs_written & VARYING_BIT_PSIZ) != 0;
+   if (nir->info.stage == MESA_SHADER_TESS_CTRL) {
+      static uint32_t tcs_ids;
+
+      /* its record's layout (sgx_nir_tess.c): the per-vertex outputs but the levels and the
+       * bounding box, which are the patch's or go nowhere */
+      prog->tess_out = (uint8_t)nir->info.tess.tcs_vertices_out;
+      prog->tess_vmask = nir->info.outputs_written &
+                         ~(VARYING_BIT_TESS_LEVEL_OUTER | VARYING_BIT_TESS_LEVEL_INNER |
+                           VARYING_BIT_BOUNDING_BOX0 | VARYING_BIT_BOUNDING_BOX1);
+      prog->tess_pmask = nir->info.patch_outputs_written;
+      prog->tcs_id = p_atomic_inc_return(&tcs_ids);
+      sgx_nir_prepare_tess(nir);
+      prog->tcs_serial = sgx_nir_tcs_has_barrier(nir);
+   } else if (nir->info.stage == MESA_SHADER_TESS_EVAL) {
+      const enum tess_primitive_mode mode = nir->info.tess._primitive_mode;
+
+      prog->tes = true;
+      prog->tess_prim = mode == TESS_PRIMITIVE_QUADS ? SGX_TESS_QUADS :
+                        mode == TESS_PRIMITIVE_ISOLINES ? SGX_TESS_ISOLINES : SGX_TESS_TRIANGLES;
+      prog->tess_spacing = nir->info.tess.spacing == TESS_SPACING_FRACTIONAL_ODD ? SGX_TESS_ODD :
+                           nir->info.tess.spacing == TESS_SPACING_FRACTIONAL_EVEN ? SGX_TESS_EVEN :
+                           SGX_TESS_EQUAL;
+      prog->tess_cw = nir->info.tess.ccw == false;
+      prog->tess_points = nir->info.tess.point_mode;
+      sgx_nir_prepare_tess(nir);
+   } else if (stage == SGX_STAGE_GEOMETRY) {
+      static uint32_t gs_ids;
+
+      prog->gs_in_prim = (uint8_t)nir->info.gs.input_primitive;
+      prog->gs_out_prim = (uint8_t)nir->info.gs.output_primitive;
+      prog->writes_layer = (nir->info.outputs_written & VARYING_BIT_LAYER) != 0;
+      prog->gs_max_vertices = (uint16_t)nir->info.gs.vertices_out;
+      prog->gs_invocations = (uint8_t)MAX2(nir->info.gs.invocations, 1);
+      prog->gs_id = p_atomic_inc_return(&gs_ids);
+      sgx_nir_prepare_gs(nir);
+      prog->gs_static_prims = (int16_t)sgx_gs_static_prims(nir);
+   } else {
+      sgx_nir_prepare(nir);
+   }
+   prog->ubo_slots = 1;
+   nir_foreach_block(block, nir_shader_get_entrypoint(nir)) {
+      nir_foreach_instr(instr, block) {
+         nir_tex_instr *tex;
+
+         if (instr->type == nir_instr_type_intrinsic &&
+             nir_instr_as_intrinsic(instr)->intrinsic == nir_intrinsic_load_input &&
+             nir->info.stage == MESA_SHADER_VERTEX) {
+            nir_intrinsic_instr *in = nir_instr_as_intrinsic(instr);
+            const unsigned a = nir_intrinsic_base(in) +
+                               (nir_src_is_const(in->src[0]) ? nir_src_as_uint(in->src[0]) : 0);
+
+            prog->attribs |= nir_src_is_const(in->src[0]) && a < SGX_MAX_ATTRIBS ?
+                             (uint16_t)(1u << a) : (uint16_t)BITFIELD_MASK(SGX_MAX_ATTRIBS);
+         }
+         if (instr->type == nir_instr_type_intrinsic &&
+             nir_instr_as_intrinsic(instr)->intrinsic == nir_intrinsic_load_sample_pos_from_id)
+            prog->reads_sample_pos = true;
+         if (instr->type == nir_instr_type_intrinsic &&
+             nir_instr_as_intrinsic(instr)->intrinsic == nir_intrinsic_load_ubo) {
+            nir_src *bi = &nir_instr_as_intrinsic(instr)->src[0];
+
+            prog->ubo_slots = nir_src_is_const(*bi) ?
+                              MAX2(prog->ubo_slots, MIN2(nir_src_as_uint(*bi) + 2, SGX_MAX_UBOS)) :
+                              SGX_MAX_UBOS;
+         }
+         if (instr->type == nir_instr_type_intrinsic) {
+            nir_intrinsic_instr *in = nir_instr_as_intrinsic(instr);
+            const nir_src *bi = in->intrinsic == nir_intrinsic_store_ssbo ? &in->src[1] :
+                                in->intrinsic == nir_intrinsic_load_ssbo ||
+                                in->intrinsic == nir_intrinsic_ssbo_atomic ||
+                                in->intrinsic == nir_intrinsic_ssbo_atomic_swap ||
+                                in->intrinsic == nir_intrinsic_get_ssbo_size ? &in->src[0] : NULL;
+
+            if (bi)
+               prog->ssbo_slots = nir_src_is_const(*bi) ?
+                                  MAX2(prog->ssbo_slots,
+                                       MIN2(nir_src_as_uint(*bi) + 1, SGX_MAX_SSBOS)) :
+                                  SGX_MAX_SSBOS;
+         }
+         if (instr->type != nir_instr_type_tex)
+            continue;
+         tex = nir_instr_as_tex(instr);
+         if (tex->texture_index >= SGX_MAX_SAMPLERS)
+            continue;
+         prog->tex_units |= 1u << tex->texture_index;
+         if (tex->is_shadow)
+            prog->shadow_units |= 1u << tex->texture_index;
+         if (tex->sampler_dim == GLSL_SAMPLER_DIM_3D)
+            prog->tex3d_units |= 1u << tex->texture_index;
+      }
+   }
+   if (nir->xfb_info) {
+      for (unsigned b = 0; b < PIPE_MAX_SO_BUFFERS; b++) {
+         if (nir->xfb_info->buffers_written & (1u << b)) {
+            prog->xfb_buffers |= 1u << b;
+            prog->xfb_stride[b] = nir->xfb_info->buffers[b].stride;
+         }
+      }
+   }
+   if (ctx->screen->debug & PSP2SGX_DEBUG_SHADERS)
+      nir_print_shader(nir, ctx->screen->debug_out);
+   blob_init(&blob);
+   nir_serialize(&blob, nir, false);
+   ralloc_free(nir);
+   if (blob.out_of_memory) {
+      blob_finish(&blob);
+      FREE(prog);
+      return NULL;
+   }
+   blob_finish_get_buffer(&blob, &prog->nir_blob, &prog->nir_size);
+   prog->variants = _mesa_hash_table_create(NULL, key_hash, key_equal);
+   return prog;
+}
+
+static void *
+create_vs_state(struct pipe_context *pctx, const struct pipe_shader_state *cso)
+{
+   return program_create(pctx, cso, SGX_STAGE_VERTEX);
+}
+
+static void *
+create_fs_state(struct pipe_context *pctx, const struct pipe_shader_state *cso)
+{
+   return program_create(pctx, cso, SGX_STAGE_FRAGMENT);
+}
+
+static void *
+create_gs_state(struct pipe_context *pctx, const struct pipe_shader_state *cso)
+{
+   return program_create(pctx, cso, SGX_STAGE_GEOMETRY);
+}
+
+static void *
+create_tcs_state(struct pipe_context *pctx, const struct pipe_shader_state *cso)
+{
+   return program_create(pctx, cso, SGX_STAGE_TESS_CTRL);
+}
+
+/* an evaluation program: a vertex program's variants (sgx_nir_tess.c sgx_nir_tes_vertex) */
+static void *
+create_tes_state(struct pipe_context *pctx, const struct pipe_shader_state *cso)
+{
+   return program_create(pctx, cso, SGX_STAGE_VERTEX);
+}
+
+static void
+delete_program(struct pipe_context *pctx, void *hwcso)
+{
+   struct psp2sgx_program *prog = hwcso;
+
+   /* the code's chunk goes when nothing in it lives; jobs in flight that
+    * run it hold its BO (psp2sgx_job_draw) */
+   hash_table_foreach(prog->variants, entry) {
+      struct psp2sgx_variant *v = entry->data;
+
+      if (v->code_va)
+         psp2sgx_free_code(psp2sgx_context(pctx)->screen, prog->stage, v->code_va,
+                           v->shader->num_instrs * 8);
+      sgx_shader_free(v->shader);
+      FREE(v);
+   }
+   _mesa_hash_table_destroy(prog->variants, NULL);
+   free(prog->nir_blob);
+   FREE(prog);
+}
+
+static void
+bind_vs_state(struct pipe_context *pctx, void *hwcso)
+{
+   struct psp2sgx_context *ctx = psp2sgx_context(pctx);
+
+   ctx->vs = hwcso;
+   ctx->dirty |= PSP2SGX_DIRTY_PROGRAM;
+}
+
+static void
+bind_gs_state(struct pipe_context *pctx, void *hwcso)
+{
+   struct psp2sgx_context *ctx = psp2sgx_context(pctx);
+
+   ctx->gs = hwcso;
+   ctx->dirty |= PSP2SGX_DIRTY_PROGRAM;
+}
+
+static void
+bind_tcs_state(struct pipe_context *pctx, void *hwcso)
+{
+   struct psp2sgx_context *ctx = psp2sgx_context(pctx);
+
+   ctx->tcs = hwcso;
+   ctx->dirty |= PSP2SGX_DIRTY_PROGRAM;
+}
+
+static void
+bind_tes_state(struct pipe_context *pctx, void *hwcso)
+{
+   struct psp2sgx_context *ctx = psp2sgx_context(pctx);
+
+   ctx->tes = hwcso;
+   ctx->dirty |= PSP2SGX_DIRTY_PROGRAM;
+}
+
+static void
+bind_fs_state(struct pipe_context *pctx, void *hwcso)
+{
+   struct psp2sgx_context *ctx = psp2sgx_context(pctx);
+
+   ctx->fs = hwcso;
+   ctx->dirty |= PSP2SGX_DIRTY_PROGRAM;
+}
+
+/*
+ * Bring-up: every compiled variant goes to the GLSL capture directory as
+ * <pid>-<n>-<vs|fs>.sgx: the NIR it came from, the secondary attribute map
+ * and the code words.  The directory is Mesa's shader capture
+ * path (MESA_SHADER_CAPTURE_PATH, on Android also the property
+ * debug.mesa.shader.capture.path), or else /data/local/tmp/mesa-shaders
+ * while it exists (the device's init creates it).
+ */
+#define PSP2SGX_DUMP_PATH "/data/local/tmp/mesa-shaders"
+
+static const char *
+dump_path(void)
+{
+   static const char *path;
+   static int enabled = -1;
+
+   if (enabled < 0) {
+      path = os_get_option_dup("MESA_SHADER_CAPTURE_PATH");
+      if (!path || !*path)
+         path = PSP2SGX_DUMP_PATH;
+      enabled = access(path, W_OK) == 0;
+   }
+   return enabled ? path : NULL;
+}
+
+static unsigned dump_seq;
+
+static bool
+dump_variants(void)
+{
+   return dump_path() != NULL;
+}
+
+/* A variant's input before it is compiled, for the host's sgxcc --nir (a
+ * program that crashes the compiler still leaves it): "SGXN", the pointer
+ * size (nir_serialize writes structs with pointers as they are: only a build
+ * of that size reads the blob), the key's size and bytes, the NIR blob's
+ * size and bytes */
+static void
+dump_input(const struct psp2sgx_program *prog, const struct sgx_key *key, unsigned seq)
+{
+   const uint32_t ptr_size = sizeof(void *), key_size = sizeof(*key), blob_size = prog->nir_size;
+   char name[128];
+   FILE *f;
+
+   snprintf(name, sizeof(name), "%s/%d-%u-%s.nir", dump_path(), (int)getpid(), seq,
+            prog->stage == SGX_STAGE_VERTEX ? "vs" : "fs");
+   f = fopen(name, "wb");
+   if (!f)
+      return;
+   fwrite("SGXN", 1, 4, f);
+   fwrite(&ptr_size, sizeof(ptr_size), 1, f);
+   fwrite(&key_size, sizeof(key_size), 1, f);
+   fwrite(key, key_size, 1, f);
+   fwrite(&blob_size, sizeof(blob_size), 1, f);
+   fwrite(prog->nir_blob, 1, prog->nir_size, f);
+   fclose(f);
+}
+
+/* the geometry or control program a variant takes in, as it came: <pid>-<n>-gs.sgx, -tcs.sgx */
+static void
+dump_linked(const struct nir_shader *nir, const char *what, unsigned seq)
+{
+   char name[128];
+   FILE *f;
+
+   snprintf(name, sizeof(name), "%s/%d-%u-%s.sgx", dump_path(), (int)getpid(), seq, what);
+   f = fopen(name, "w");
+   if (!f)
+      return;
+   nir_print_shader((struct nir_shader *)nir, f);
+   fclose(f);
+}
+
+static void
+dump_variant(const struct psp2sgx_program *prog, const struct nir_shader *nir,
+             const struct psp2sgx_variant *v, unsigned seq)
+{
+   char name[128];
+   unsigned i;
+   FILE *f;
+
+   snprintf(name, sizeof(name), "%s/%d-%u-%s.sgx", dump_path(), (int)getpid(), seq,
+            prog->stage == SGX_STAGE_VERTEX ? "vs" : "fs");
+   f = fopen(name, "w");
+   if (!f)
+      return;
+   nir_print_shader((struct nir_shader *)nir, f);
+   fprintf(f, "\n%u instructions, %u temps, %u SAs\n%s", v->shader->num_instrs,
+           v->shader->num_temps, v->shader->num_sa,
+           v->shader->disasm ? v->shader->disasm : "");
+   for (i = 0; i < v->shader->num_instrs; i++)
+      fprintf(f, "  %016llx\n", (unsigned long long)v->shader->code[i]);
+   fclose(f);
+}
+
+struct psp2sgx_variant *
+psp2sgx_get_variant(struct psp2sgx_context *ctx, struct psp2sgx_program *prog,
+                    const struct sgx_key *key)
+{
+   struct psp2sgx_screen *screen = ctx->screen;
+   struct sgx_compile_options opts = {
+      .print_ir = (screen->debug & PSP2SGX_DEBUG_SHADERS) != 0 ||
+                  dump_variants(),
+   };
+   struct psp2sgx_variant *v = prog->last;
+   struct hash_entry *entry;
+   struct blob_reader reader;
+   struct nir_shader *nir;
+   const char *error = NULL;
+   unsigned i, seq = 0;
+
+   if (v && key_equal(&v->key, key))
+      return v;
+   entry = _mesa_hash_table_search(prog->variants, key);
+   if (entry) {
+      prog->last = entry->data;
+      return entry->data;
+   }
+
+   v = CALLOC_STRUCT(psp2sgx_variant);
+   if (!v)
+      return NULL;
+   v->key = *key;
+   if (dump_variants()) {
+      seq = __sync_add_and_fetch(&dump_seq, 1);
+      dump_input(prog, key, seq);
+   }
+   const int64_t compile_start = os_time_get_nano();
+   for (;;) {
+      blob_reader_init(&reader, prog->nir_blob, prog->nir_size);
+      nir = nir_deserialize(NULL, sgx_nir_options(), &reader);
+      if (key->stage == SGX_STAGE_VERTEX && key->vs.gs_id) {
+         /* the geometry program this variant runs (sgx_nir_gs.c), bound for the draw */
+         assert(ctx->gs && ctx->gs->gs_id == key->vs.gs_id);
+         blob_reader_init(&reader, ctx->gs->nir_blob, ctx->gs->nir_size);
+         opts.gs = nir_deserialize(NULL, sgx_nir_options(), &reader);
+         if (seq)
+            dump_linked(opts.gs, "gs", seq);
+      }
+      if (key->stage == SGX_STAGE_VERTEX && key->vs.tcs_id) {
+         /* the control program this variant runs (sgx_nir_tess.c), bound for the draw */
+         assert(ctx->tcs && ctx->tcs->tcs_id == key->vs.tcs_id);
+         blob_reader_init(&reader, ctx->tcs->nir_blob, ctx->tcs->nir_size);
+         opts.tcs = nir_deserialize(NULL, sgx_nir_options(), &reader);
+         if (seq)
+            dump_linked(opts.tcs, "tcs", seq);
+      }
+      /* an evaluation program, made the evaluation draw's vertex program */
+      if (key->stage == SGX_STAGE_VERTEX && key->vs.tes) {
+         error = prog->tes ? sgx_nir_tes_vertex(nir, key) :
+                 "an evaluation variant of a program that is not one";
+         v->shader = NULL;
+         if (!error)
+            v->shader = sgx_compile(nir, key, &opts, &error);
+      } else {
+         v->shader = sgx_compile(nir, key, &opts, &error);
+      }
+      ralloc_free(opts.gs);
+      opts.gs = NULL;
+      ralloc_free(opts.tcs);
+      opts.tcs = NULL;
+      /* registers short: again with quads spilled to scratch */
+      if (!v->shader && opts.spill_short && !opts.spill) {
+         opts.spill = true;
+         opts.spill_short = false;
+         ralloc_free(nir);
+         continue;
+      }
+      /* short of secondary attributes for its own literals: again with them kept back */
+      if (v->shader || !opts.sa_short || opts.sa_reserve >= SGX_MAX_SA)
+         break;
+      opts.sa_reserve = (opts.sa_reserve ? opts.sa_reserve : 16) + opts.sa_short;
+      ralloc_free(nir);
+   }
+   if (v->shader && v->shader->scratch_bytes && (ctx->screen->debug & PSP2SGX_DEBUG_SPILL))
+      mesa_logi("psp2sgx: %s program spills: %u bytes of scratch an instance, compiled in %lld ms",
+                prog->stage == SGX_STAGE_VERTEX ? "vertex" : "fragment", v->shader->scratch_bytes,
+                (long long)((os_time_get_nano() - compile_start) / 1000000));
+   if (!v->shader) {
+      /* the program cannot run: draws with it are dropped */
+      mesa_loge("psp2sgx: %s program not supported: %s",
+                prog->stage == SGX_STAGE_VERTEX ? "vertex" : "fragment", error);
+   } else {
+      if (dump_variants())
+         dump_variant(prog, nir, v, seq);
+      if (screen->debug & PSP2SGX_DEBUG_SHADERS) {
+         fprintf(screen->debug_out, "psp2sgx: %s variant, %u instructions, %u temps\n%s",
+                 prog->stage == SGX_STAGE_VERTEX ? "vertex" : "fragment",
+                 v->shader->num_instrs, v->shader->num_temps,
+                 v->shader->disasm ? v->shader->disasm : "");
+         for (i = 0; i < v->shader->num_instrs; i++)
+            fprintf(screen->debug_out, "  %016llx\n",
+                    (unsigned long long)v->shader->code[i]);
+      }
+      v->code_va = psp2sgx_upload_code(screen, prog->stage,
+                                       v->shader->code,
+                                       v->shader->num_instrs * 8,
+                                       v->shader->num_temps, &v->code_bo);
+      if (!v->code_va) {
+         sgx_shader_free(v->shader);
+         v->shader = NULL;
+      }
+   }
+   ralloc_free(nir);
+   /* a failed compile is cached too, so it is reported once */
+   _mesa_hash_table_insert(prog->variants, &v->key, v);
+   prog->last = v;
+   return v;
+}
+
+void
+psp2sgx_program_init(struct pipe_context *pctx)
+{
+   pctx->create_vs_state = create_vs_state;
+   pctx->create_fs_state = create_fs_state;
+   pctx->bind_vs_state = bind_vs_state;
+   pctx->bind_fs_state = bind_fs_state;
+   pctx->delete_vs_state = delete_program;
+   pctx->delete_fs_state = delete_program;
+   pctx->create_gs_state = create_gs_state;
+   pctx->bind_gs_state = bind_gs_state;
+   pctx->delete_gs_state = delete_program;
+   pctx->create_tcs_state = create_tcs_state;
+   pctx->bind_tcs_state = bind_tcs_state;
+   pctx->delete_tcs_state = delete_program;
+   pctx->create_tes_state = create_tes_state;
+   pctx->bind_tes_state = bind_tes_state;
+   pctx->delete_tes_state = delete_program;
+}

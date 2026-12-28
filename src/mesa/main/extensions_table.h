@@ -284,6 +284,7 @@ EXT(EXT_polygon_offset_clamp                , ARB_polygon_offset_clamp          
 EXT(EXT_primitive_bounding_box              , OES_primitive_bounding_box             ,  x ,  x ,  x ,  31, 2014)
 EXT(EXT_protected_textures                  , EXT_protected_textures                 ,  x ,  x ,  x ,  30, 2017)
 EXT(EXT_provoking_vertex                    , EXT_provoking_vertex                   , GLL, GLC,  x ,  x , 2009)
+EXT(EXT_pvrtc_sRGB                          , EXT_pvrtc_sRGB                         ,  x ,  x ,  x , ES2, 2013)
 EXT(EXT_read_format_bgra                    , dummy_true                             ,  x ,  x , ES1, ES2, 2009)
 EXT(EXT_render_snorm                        , EXT_render_snorm                       ,  x ,  x ,  x,   30, 2014)
 EXT(EXT_rescale_normal                      , dummy_true                             , GLL,  x ,  x ,  x , 1997)
@@ -371,6 +372,8 @@ EXT(GREMEDY_string_marker                   , GREMEDY_string_marker             
 EXT(IBM_multimode_draw_arrays               , dummy_true                             , GLL, GLC,  x ,  x , 1998)
 EXT(IBM_rasterpos_clip                      , dummy_true                             , GLL,  x ,  x ,  x , 1996)
 EXT(IBM_texture_mirrored_repeat             , dummy_true                             , GLL,  x ,  x ,  x , 1998)
+
+EXT(IMG_texture_compression_pvrtc           , IMG_texture_compression_pvrtc          ,  x ,  x , ES1, ES2, 2008)
 
 EXT(INGR_blend_func_separate                , dummy_true                             , GLL,  x ,  x ,  x , 1999)
 

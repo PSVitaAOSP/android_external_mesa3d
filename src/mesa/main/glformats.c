@@ -1101,6 +1101,14 @@ _mesa_is_color_format(GLenum format)
       case GL_ATC_RGB_AMD:
       case GL_ATC_RGBA_EXPLICIT_ALPHA_AMD:
       case GL_ATC_RGBA_INTERPOLATED_ALPHA_AMD:
+      case GL_COMPRESSED_RGB_PVRTC_2BPPV1_IMG:
+      case GL_COMPRESSED_RGB_PVRTC_4BPPV1_IMG:
+      case GL_COMPRESSED_RGBA_PVRTC_2BPPV1_IMG:
+      case GL_COMPRESSED_RGBA_PVRTC_4BPPV1_IMG:
+      case GL_COMPRESSED_SRGB_PVRTC_2BPPV1_EXT:
+      case GL_COMPRESSED_SRGB_PVRTC_4BPPV1_EXT:
+      case GL_COMPRESSED_SRGB_ALPHA_PVRTC_2BPPV1_EXT:
+      case GL_COMPRESSED_SRGB_ALPHA_PVRTC_4BPPV1_EXT:
       /* generic integer formats */
       case GL_RED_INTEGER:
       case GL_GREEN_INTEGER:
@@ -1393,6 +1401,9 @@ _mesa_is_compressed_format(const struct gl_context *ctx, GLenum format)
       return _mesa_has_KHR_texture_compression_astc_ldr(ctx);
    case MESA_FORMAT_LAYOUT_ATC:
       return _mesa_has_AMD_compressed_ATC_texture(ctx);
+   case MESA_FORMAT_LAYOUT_PVRTC:
+      return _mesa_is_format_srgb(m_format) ? _mesa_has_EXT_pvrtc_sRGB(ctx)
+                                            : _mesa_has_IMG_texture_compression_pvrtc(ctx);
    default:
       return GL_FALSE;
    }
@@ -1422,6 +1433,10 @@ _mesa_is_srgb_format(GLenum format)
    case GL_COMPRESSED_SRGB8_ETC2:
    case GL_COMPRESSED_SRGB8_ALPHA8_ETC2_EAC:
    case GL_COMPRESSED_SRGB8_PUNCHTHROUGH_ALPHA1_ETC2:
+   case GL_COMPRESSED_SRGB_PVRTC_2BPPV1_EXT:
+   case GL_COMPRESSED_SRGB_PVRTC_4BPPV1_EXT:
+   case GL_COMPRESSED_SRGB_ALPHA_PVRTC_2BPPV1_EXT:
+   case GL_COMPRESSED_SRGB_ALPHA_PVRTC_4BPPV1_EXT:
    case GL_COMPRESSED_SRGB_ALPHA_BPTC_UNORM:
    case GL_COMPRESSED_SRGB8_ALPHA8_ASTC_4x4_KHR:
    case GL_COMPRESSED_SRGB8_ALPHA8_ASTC_5x4_KHR:

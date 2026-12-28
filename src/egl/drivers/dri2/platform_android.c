@@ -42,6 +42,7 @@
 #include "util/compiler.h"
 #include "util/libsync.h"
 #include "util/os_file.h"
+#include "util/format/u_format.h"
 
 #include "main/glconfig.h"
 #include "egl_dri2.h"
@@ -857,12 +858,22 @@ droid_add_configs_for_visuals(_EGLDisplay *disp)
          has_rgba = true;
    }
 
+   bool has_float = false;
    for (int i = 0; i < ARRAY_SIZE(format_count); i++) {
       if (!format_count[i]) {
          _eglLog(_EGL_DEBUG, "No DRI config supports native format 0x%x",
                  visuals[i].hal_format);
+      } else if (util_format_is_float(visuals[i].pipe_format)) {
+         has_float = true;
       }
    }
+
+   /* dri2_setup_screen() always offers EXT_pixel_format_float. On Android
+    * every config is backed by a gralloc format, so with no floating-point
+    * visual there is no float config, and clients that trust the extension
+    * (hwui asks for an RGBA16F window config and aborts without one) break.
+    */
+   disp->Extensions.EXT_pixel_format_float = has_float;
 }
 
 static const struct dri2_egl_display_vtbl droid_display_vtbl = {

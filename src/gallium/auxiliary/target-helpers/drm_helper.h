@@ -53,6 +53,7 @@ const struct drm_driver_descriptor descriptor_name = {         \
 #undef GALLIUM_ASAHI
 #undef GALLIUM_ROCKET
 #undef GALLIUM_ETHOSU
+#undef GALLIUM_PSP2SGX
 #endif
 
 #ifdef GALLIUM_I915
@@ -373,6 +374,23 @@ DRM_DRIVER_DESCRIPTOR(etnaviv, NULL, 0)
 
 #else
 DRM_DRIVER_DESCRIPTOR_STUB(etnaviv)
+#endif
+
+#ifdef GALLIUM_PSP2SGX
+#include "psp2sgx/drm/psp2sgx_drm_public.h"
+
+static struct pipe_screen *
+pipe_psp2sgx_create_screen(int fd, const struct pipe_screen_config *config)
+{
+   struct pipe_screen *screen;
+
+   screen = psp2sgx_drm_screen_create(fd);
+   return screen ? debug_screen_wrap(screen) : NULL;
+}
+DRM_DRIVER_DESCRIPTOR(psp2sgx, NULL, 0)
+
+#else
+DRM_DRIVER_DESCRIPTOR_STUB(psp2sgx)
 #endif
 
 #ifdef GALLIUM_TEGRA

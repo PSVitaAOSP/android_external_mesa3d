@@ -51,6 +51,7 @@ link_deps := \
 	$(strip $(all_objects)) \
 	$(my_target_libatomic) \
 	$(my_target_libcrt_builtins) \
+	$(my_target_libgcc) \
 	$(my_target_crtbegin_so_o) \
 	$(my_target_crtend_so_o)
 
@@ -132,6 +133,17 @@ $(MESON_GEN_FILES_TARGET): PRIVATE_RTTI_FLAG := $(LOCAL_RTTI_FLAG)
 $(MESON_GEN_FILES_TARGET): PRIVATE_DEBUG_CFLAGS := $(debug_cflags)
 $(MESON_GEN_FILES_TARGET): PRIVATE_C_INCLUDES := $(my_c_includes)
 $(MESON_GEN_FILES_TARGET): PRIVATE_IMPORTED_INCLUDES := $(imported_includes)
+# Android 8.1-9: the imported (exported) include flags are in a file that
+# c-includes reads with $$(cat ...), which does not survive the quoting
+# below; the recipe expands the file itself (MESA3D_IMPORT_INCLUDES_FILE)
+ifeq ($(strip $(imported_includes)),)
+ifneq ($(strip $(import_includes)),)
+MESA3D_IMPORT_INCLUDES_FILE := $(import_includes)
+endif
+endif
+$(MESON_GEN_FILES_TARGET): PRIVATE_IMPORT_INCLUDES :=
+$(MESON_GEN_FILES_TARGET): MESA3D_IMPORT_INCLUDES_FILE := $(MESA3D_IMPORT_INCLUDES_FILE)
+$(MESON_GEN_FILES_TARGET): MESA3D_ANDROID_DIR := $(MY_PATH)
 $(MESON_GEN_FILES_TARGET): PRIVATE_LDFLAGS := $(my_ldflags)
 $(MESON_GEN_FILES_TARGET): PRIVATE_LDLIBS := $(my_ldlibs)
 $(MESON_GEN_FILES_TARGET): PRIVATE_TIDY_CHECKS := $(my_tidy_checks)
@@ -149,7 +161,8 @@ $(MESON_GEN_FILES_TARGET): PRIVATE_TARGET_GLOBAL_CONLYFLAGS := $(my_target_globa
 $(MESON_GEN_FILES_TARGET): PRIVATE_TARGET_GLOBAL_CPPFLAGS := $(my_target_global_cppflags)
 $(MESON_GEN_FILES_TARGET): PRIVATE_TARGET_GLOBAL_LDFLAGS := $(my_target_global_ldflags)
 
-$(MESON_GEN_FILES_TARGET): PRIVATE_TARGET_LIBCRT_BUILTINS := $(my_target_libcrt_builtins)
+# Android 8.1-9 link libgcc where later releases link libclang_rt.builtins
+$(MESON_GEN_FILES_TARGET): PRIVATE_TARGET_LIBCRT_BUILTINS := $(my_target_libcrt_builtins) $(my_target_libgcc)
 $(MESON_GEN_FILES_TARGET): PRIVATE_TARGET_LIBATOMIC := $(my_target_libatomic)
 $(MESON_GEN_FILES_TARGET): PRIVATE_TARGET_CRTBEGIN_SO_O := $(my_target_crtbegin_so_o)
 $(MESON_GEN_FILES_TARGET): PRIVATE_TARGET_CRTEND_SO_O := $(my_target_crtend_so_o)
@@ -179,12 +192,13 @@ endef
 define m-lld-flags-cleaned
   $(patsubst -Wl$(comma)--build-id=%,, \
   $(subst prebuilts/,$(AOSP_ABSOLUTE_PATH)/prebuilts/, \
+  $(subst --ld-path=build/,--ld-path=$(AOSP_ABSOLUTE_PATH)/build/, \
   $(subst $(OUT_DIR)/,$(call relative-to-absolute,$(OUT_DIR))/, \
   $(subst -Wl$(comma)--fatal-warnings,,                \
   $(subst -Wl$(comma)--no-undefined-version,,          \
   $(subst -Wl$(comma)--gc-sections,,                   \
   $(patsubst %dummy.o,,                                \
-    $(m-lld-flags))))))))
+    $(m-lld-flags)))))))))
 endef
 
 define m-cpp-flags
@@ -219,7 +233,14 @@ endef
 define nospace-includes
   $(subst $(space)-isystem$(space),$(space)-isystem, \
   $(subst $(space)-I$(space),$(space)-I, \
-  $(strip $(c-includes))))
+  $(strip $(filter-out $$(cat% ),$(c-includes)))))
+endef
+
+# Android 8.1-9: the imported include flags from MESA3D_IMPORT_INCLUDES_FILE
+# as meson list items (import_includes.awk), expanded by the recipe's shell
+# once the file exists
+define imported-includes-items
+$(if $(MESA3D_IMPORT_INCLUDES_FILE),$$(awk -v top=$(AOSP_ABSOLUTE_PATH) -f $(MESA3D_ANDROID_DIR)/import_includes.awk $(MESA3D_IMPORT_INCLUDES_FILE)))
 endef
 
 # Ensure include paths are always absolute
@@ -242,13 +263,13 @@ endef
 
 $(MESON_GEN_FILES_TARGET): PREPROCESS_MESON_CONFIGS:=$(PREPROCESS_MESON_CONFIGS)
 $(MESON_GEN_FILES_TARGET): MESON_GEN_DIR:=$(MESON_GEN_DIR)
-$(MESON_GEN_FILES_TARGET): $(sort $(shell find -L $(MESA3D_TOP) -not -path '*/\.*'))
+$(MESON_GEN_FILES_TARGET): $(sort $(shell find -L $(MESA3D_TOP) -not -path '*/\.*')) $(MESA3D_IMPORT_INCLUDES_FILE)
 	mkdir -p $(dir $@)
 	echo -e "[properties]\n"                                                                                                  \
 		"c_args = [$(foreach flag,$(call filter-c-flags,$(m-c-flags)),'$(flag)', ) \
-                           $(foreach inc,$(nospace-includes),'$(call abs-include,$(inc))', )'']\n" \
+                           $(foreach inc,$(nospace-includes),'$(call abs-include,$(inc))', )$(imported-includes-items)'']\n" \
 		"cpp_args = [$(foreach flag,$(call filter-c-flags,$(m-cpp-flags)),'$(flag)', ) \
-                             $(foreach inc,$(nospace-includes),'$(call abs-include,$(inc))', )'']\n" \
+                             $(foreach inc,$(nospace-includes),'$(call abs-include,$(inc))', )$(imported-includes-items)'']\n" \
 		"c_link_args = [$(foreach flag, $(m-lld-flags-cleaned),'$(flag)',)'']\n"                                          \
 		"cpp_link_args = [$(foreach flag, $(m-lld-flags-cleaned),'$(flag)',)'']\n"                                        \
 		"needs_exe_wrapper = true\n"                                                                                      \

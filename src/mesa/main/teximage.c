@@ -1393,6 +1393,14 @@ compressedteximage_only_format(GLenum format)
    case GL_ATC_RGB_AMD:
    case GL_ATC_RGBA_EXPLICIT_ALPHA_AMD:
    case GL_ATC_RGBA_INTERPOLATED_ALPHA_AMD:
+   case GL_COMPRESSED_RGB_PVRTC_2BPPV1_IMG:
+   case GL_COMPRESSED_RGB_PVRTC_4BPPV1_IMG:
+   case GL_COMPRESSED_RGBA_PVRTC_2BPPV1_IMG:
+   case GL_COMPRESSED_RGBA_PVRTC_4BPPV1_IMG:
+   case GL_COMPRESSED_SRGB_PVRTC_2BPPV1_EXT:
+   case GL_COMPRESSED_SRGB_PVRTC_4BPPV1_EXT:
+   case GL_COMPRESSED_SRGB_ALPHA_PVRTC_2BPPV1_EXT:
+   case GL_COMPRESSED_SRGB_ALPHA_PVRTC_4BPPV1_EXT:
       return true;
    default:
       return false;
@@ -1434,6 +1442,12 @@ _mesa_target_can_be_compressed(const struct gl_context *ctx, GLenum target,
    GLboolean target_can_be_compresed = GL_FALSE;
    mesa_format format = _mesa_glenum_to_compressed_format(ctx, intFormat);
    enum mesa_format_layout layout = _mesa_get_format_layout(format);
+
+   /* IMG_texture_compression_pvrtc: 2D textures and cube maps */
+   if (layout == MESA_FORMAT_LAYOUT_PVRTC && _mesa_is_array_texture(target))
+      return write_error(error, GL_INVALID_OPERATION);
+   if (layout == MESA_FORMAT_LAYOUT_PVRTC && target == GL_TEXTURE_3D)
+      return write_error(error, GL_INVALID_OPERATION);
 
    switch (target) {
    case GL_TEXTURE_2D:
@@ -2177,6 +2191,15 @@ compressed_texture_error_check(struct gl_context *ctx, GLint dimensions,
                                                    &ctx->Unpack,
                                                    "glCompressedTexImage")) {
       return GL_FALSE;
+   }
+
+   /* IMG_texture_compression_pvrtc: power-of-two sizes */
+   if (_mesa_get_format_layout(_mesa_glenum_to_compressed_format(ctx, internalFormat)) ==
+          MESA_FORMAT_LAYOUT_PVRTC &&
+       (!util_is_power_of_two_nonzero(width) || !util_is_power_of_two_nonzero(height))) {
+      reason = "PVRTC sizes not powers of two";
+      error = GL_INVALID_VALUE;
+      goto error;
    }
 
    /* check image size in bytes */
@@ -5685,7 +5708,12 @@ compressed_subtexture_error_check(struct gl_context *ctx, GLint dims,
       return GL_TRUE;
    }
 
-   if (compressedteximage_only_format(format)) {
+   /* IMG_texture_compression_pvrtc: a texel depends on four blocks, so a
+    * level is replaced whole or not at all */
+   if (compressedteximage_only_format(format) &&
+       !(_mesa_get_format_layout(texImage->TexFormat) == MESA_FORMAT_LAYOUT_PVRTC &&
+         xoffset == 0 && yoffset == 0 && width == (GLsizei)texImage->Width &&
+         height == (GLsizei)texImage->Height)) {
       _mesa_error(ctx, GL_INVALID_OPERATION, "%s(format=%s cannot be updated)",
                   callerName, _mesa_enum_to_string(format));
       return GL_TRUE;

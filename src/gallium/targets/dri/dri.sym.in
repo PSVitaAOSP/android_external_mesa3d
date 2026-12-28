@@ -6,6 +6,8 @@
                 _mesa_glapi_get_proc_offset;
                 _mesa_glapi_set_context;
                 _mesa_glapi_set_dispatch;
+                _mesa_glapi_get_context;
+                _mesa_glapi_get_dispatch;
                 _mesa_glapi_tls_Context;
                 _mesa_glapi_tls_Dispatch;
 
@@ -26,6 +28,7 @@
 		kopper*;
 		dri_query_renderer_string;
 		dri_query_renderer_integer;
+		dri_preload_glsl_builtins;
 		dri_flush_drawable;
 		dri_flush;
 		dri_invalidate_drawable;

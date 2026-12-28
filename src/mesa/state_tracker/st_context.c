@@ -65,6 +65,14 @@
 #include "util/u_upload_mgr.h"
 #include "util/u_vbuf.h"
 #include "util/u_memory.h"
+#include "util/os_mman.h"
+#if DETECT_OS_ANDROID
+#include <sys/prctl.h>
+#ifndef PR_SET_VMA
+#define PR_SET_VMA 0x53564d41
+#define PR_SET_VMA_ANON_NAME 0
+#endif
+#endif
 #include "util/hash_table.h"
 #include "util/thread_sched.h"
 #include "util/u_threaded_context.h"
@@ -760,6 +768,34 @@ st_init_driver_functions(struct pipe_screen *screen,
 }
 
 
+/*
+ * The context comes from pages of its own, which are zero and take memory only once
+ * written: what a GLES context never touches (the client attribute stack, glthread's
+ * state; over half of its 600 KB) stays out of the process. A memset would write all of
+ * it. Page alignment covers GLmatrix's 16 bytes.
+ */
+static struct gl_context *
+st_alloc_gl_context(void)
+{
+   void *ctx = os_mmap(NULL, sizeof(struct gl_context), PROT_READ | PROT_WRITE,
+                       MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+
+   if (ctx == MAP_FAILED)
+      return NULL;
+#if DETECT_OS_ANDROID
+   /* its own line in smaps and dumpsys meminfo */
+   prctl(PR_SET_VMA, PR_SET_VMA_ANON_NAME, (unsigned long)ctx, sizeof(struct gl_context),
+         (unsigned long)"mesa gl_context");
+#endif
+   return ctx;
+}
+
+static void
+st_free_gl_context(struct gl_context *ctx)
+{
+   os_munmap(ctx, sizeof(*ctx));
+}
+
 struct st_context *
 st_create_context(gl_api api, struct pipe_context *pipe,
                   const struct gl_config *visual,
@@ -775,18 +811,16 @@ st_create_context(gl_api api, struct pipe_context *pipe,
    memset(&funcs, 0, sizeof(funcs));
    st_init_driver_functions(pipe->screen, &funcs, has_egl_image_validate);
 
-   /* gl_context must be 16-byte aligned due to the alignment on GLmatrix. */
-   ctx = align_malloc(sizeof(struct gl_context), 16);
+   ctx = st_alloc_gl_context();
    if (!ctx)
       return NULL;
-   memset(ctx, 0, sizeof(*ctx));
 
    ctx->pipe = pipe;
    ctx->screen = pipe->screen;
 
    if (!_mesa_initialize_context(ctx, api, no_error, visual, shareCtx, &funcs,
                                  options)) {
-      align_free(ctx);
+      st_free_gl_context(ctx);
       return NULL;
    }
 
@@ -804,7 +838,7 @@ st_create_context(gl_api api, struct pipe_context *pipe,
    st = st_create_context_priv(ctx, pipe, options);
    if (!st) {
       _mesa_free_context_data(ctx, true);
-      align_free(ctx);
+      st_free_gl_context(ctx);
    }
 
    return st;
@@ -961,7 +995,7 @@ st_destroy_context(struct st_context *st)
 
    _mesa_destroy_debug_output(ctx);
 
-   align_free(ctx);
+   st_free_gl_context(ctx);
 
    if (save_ctx == ctx) {
       /* unbind the context we just deleted */

@@ -236,6 +236,7 @@ with_gallium_d3d12 = gallium_drivers.contains('d3d12')
 with_gallium_asahi = gallium_drivers.contains('asahi')
 with_gallium_rocket = gallium_drivers.contains('rocket')
 with_gallium_ethosu = gallium_drivers.contains('ethosu')
+with_gallium_psp2sgx = gallium_drivers.contains('psp2sgx')
 foreach gallium_driver : gallium_drivers
   pre_args += '-DHAVE_@0@'.format(gallium_driver.to_upper())
 endforeach
@@ -315,6 +316,10 @@ with_nouveau_vk = _vulkan_drivers.contains('nouveau')
 with_asahi_vk = _vulkan_drivers.contains('asahi')
 with_gfxstream_vk = _vulkan_drivers.contains('gfxstream')
 with_kosmickrisp_vk = _vulkan_drivers.contains('kosmickrisp')
+with_psp2sgx_vk = _vulkan_drivers.contains('psp2sgx')
+if with_psp2sgx_vk and not gallium_drivers.contains('psp2sgx')
+  error('The psp2sgx Vulkan driver runs on the psp2sgx gallium driver: add it to gallium-drivers.')
+endif
 with_any_vk = _vulkan_drivers.length() != 0
 
 with_llvm = with_llvm \
@@ -615,10 +620,11 @@ foreach platform : _platforms
   pre_args += '-DHAVE_@0@_PLATFORM'.format(platform.to_upper())
 endforeach
 
-if with_platform_android and get_option('platform-sdk-version') >= 29
+if with_platform_android
   # By default the NDK compiler, at least, emits emutls references instead of
   # ELF TLS, even when building targeting newer API levels.  Make it actually do
-  # ELF TLS instead.
+  # ELF TLS instead. The Vita's bionic has ELF TLS since its 8.1 (__tls_get_addr
+  # in LIBC_Q), as Android 10's has.
   c_cpp_args += '-fno-emulated-tls'
   add_project_link_arguments('-Wl,-plugin-opt=-emulated-tls=0', language: ['c', 'cpp'])
 endif

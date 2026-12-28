@@ -107,6 +107,10 @@ _mesa_gl_compressed_format_base_format(GLenum format)
    case GL_PALETTE8_RGB8_OES:
    case GL_PALETTE8_R5_G6_B5_OES:
    case GL_ATC_RGB_AMD:
+   case GL_COMPRESSED_RGB_PVRTC_2BPPV1_IMG:
+   case GL_COMPRESSED_RGB_PVRTC_4BPPV1_IMG:
+   case GL_COMPRESSED_SRGB_PVRTC_2BPPV1_EXT:
+   case GL_COMPRESSED_SRGB_PVRTC_4BPPV1_EXT:
       return GL_RGB;
 
    case GL_COMPRESSED_RGBA:
@@ -134,6 +138,10 @@ _mesa_gl_compressed_format_base_format(GLenum format)
    case GL_PALETTE8_RGBA4_OES:
    case GL_ATC_RGBA_EXPLICIT_ALPHA_AMD:
    case GL_ATC_RGBA_INTERPOLATED_ALPHA_AMD:
+   case GL_COMPRESSED_RGBA_PVRTC_2BPPV1_IMG:
+   case GL_COMPRESSED_RGBA_PVRTC_4BPPV1_IMG:
+   case GL_COMPRESSED_SRGB_ALPHA_PVRTC_2BPPV1_EXT:
+   case GL_COMPRESSED_SRGB_ALPHA_PVRTC_4BPPV1_EXT:
       return GL_RGBA;
 
    case GL_COMPRESSED_ALPHA:
@@ -472,6 +480,20 @@ _mesa_get_compressed_formats(struct gl_context *ctx, GLint *formats)
       formats[n++] = GL_ATC_RGBA_INTERPOLATED_ALPHA_AMD;
    }
 
+   /* IMG_texture_compression_pvrtc's and EXT_pvrtc_sRGB's formats */
+   if (_mesa_has_IMG_texture_compression_pvrtc(ctx)) {
+      formats[n++] = GL_COMPRESSED_RGB_PVRTC_2BPPV1_IMG;
+      formats[n++] = GL_COMPRESSED_RGB_PVRTC_4BPPV1_IMG;
+      formats[n++] = GL_COMPRESSED_RGBA_PVRTC_2BPPV1_IMG;
+      formats[n++] = GL_COMPRESSED_RGBA_PVRTC_4BPPV1_IMG;
+   }
+   if (_mesa_has_EXT_pvrtc_sRGB(ctx)) {
+      formats[n++] = GL_COMPRESSED_SRGB_PVRTC_2BPPV1_EXT;
+      formats[n++] = GL_COMPRESSED_SRGB_PVRTC_4BPPV1_EXT;
+      formats[n++] = GL_COMPRESSED_SRGB_ALPHA_PVRTC_2BPPV1_EXT;
+      formats[n++] = GL_COMPRESSED_SRGB_ALPHA_PVRTC_4BPPV1_EXT;
+   }
+
    assert(n <= ARRAY_SIZE(discard_formats));
 
    return n;
@@ -685,6 +707,22 @@ _mesa_glenum_to_compressed_format(const struct gl_context *ctx, GLenum format)
       return MESA_FORMAT_ATC_RGBA_EXPLICIT;
    case GL_ATC_RGBA_INTERPOLATED_ALPHA_AMD:
       return MESA_FORMAT_ATC_RGBA_INTERPOLATED;
+   case GL_COMPRESSED_RGB_PVRTC_2BPPV1_IMG:
+      return MESA_FORMAT_PVRTC1_RGB_2BPP;
+   case GL_COMPRESSED_RGB_PVRTC_4BPPV1_IMG:
+      return MESA_FORMAT_PVRTC1_RGB_4BPP;
+   case GL_COMPRESSED_RGBA_PVRTC_2BPPV1_IMG:
+      return MESA_FORMAT_PVRTC1_RGBA_2BPP;
+   case GL_COMPRESSED_RGBA_PVRTC_4BPPV1_IMG:
+      return MESA_FORMAT_PVRTC1_RGBA_4BPP;
+   case GL_COMPRESSED_SRGB_PVRTC_2BPPV1_EXT:
+      return MESA_FORMAT_PVRTC1_SRGB_2BPP;
+   case GL_COMPRESSED_SRGB_PVRTC_4BPPV1_EXT:
+      return MESA_FORMAT_PVRTC1_SRGB_4BPP;
+   case GL_COMPRESSED_SRGB_ALPHA_PVRTC_2BPPV1_EXT:
+      return MESA_FORMAT_PVRTC1_SRGBA_2BPP;
+   case GL_COMPRESSED_SRGB_ALPHA_PVRTC_4BPPV1_EXT:
+      return MESA_FORMAT_PVRTC1_SRGBA_4BPP;
 
    default:
       return MESA_FORMAT_NONE;
@@ -881,6 +919,22 @@ _mesa_compressed_format_to_glenum(struct gl_context *ctx,
       return GL_ATC_RGBA_EXPLICIT_ALPHA_AMD;
    case MESA_FORMAT_ATC_RGBA_INTERPOLATED:
       return GL_ATC_RGBA_INTERPOLATED_ALPHA_AMD;
+   case MESA_FORMAT_PVRTC1_RGB_2BPP:
+      return GL_COMPRESSED_RGB_PVRTC_2BPPV1_IMG;
+   case MESA_FORMAT_PVRTC1_RGB_4BPP:
+      return GL_COMPRESSED_RGB_PVRTC_4BPPV1_IMG;
+   case MESA_FORMAT_PVRTC1_RGBA_2BPP:
+      return GL_COMPRESSED_RGBA_PVRTC_2BPPV1_IMG;
+   case MESA_FORMAT_PVRTC1_RGBA_4BPP:
+      return GL_COMPRESSED_RGBA_PVRTC_4BPPV1_IMG;
+   case MESA_FORMAT_PVRTC1_SRGB_2BPP:
+      return GL_COMPRESSED_SRGB_PVRTC_2BPPV1_EXT;
+   case MESA_FORMAT_PVRTC1_SRGB_4BPP:
+      return GL_COMPRESSED_SRGB_PVRTC_4BPPV1_EXT;
+   case MESA_FORMAT_PVRTC1_SRGBA_2BPP:
+      return GL_COMPRESSED_SRGB_ALPHA_PVRTC_2BPPV1_EXT;
+   case MESA_FORMAT_PVRTC1_SRGBA_4BPP:
+      return GL_COMPRESSED_SRGB_ALPHA_PVRTC_4BPPV1_EXT;
 
    default:
       _mesa_problem(ctx, "Unexpected mesa texture format in"

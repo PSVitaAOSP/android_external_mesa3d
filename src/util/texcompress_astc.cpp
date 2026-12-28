@@ -36,9 +36,16 @@
 #include "texcompress_astc.h"
 #include "macros.h"
 #include "util/half_float.h"
+#include "util/u_cpu_detect.h"
 #include <stdio.h>
 #include <cstdlib>  // for abort() on windows
 #include <stdarg.h>
+#include <string.h>
+#include <thread>
+#include <vector>
+#if defined(__ARM_NEON) || defined(__ARM_NEON__)
+#include <arm_neon.h>
+#endif
 
 static bool VERBOSE_DECODE = false;
 static bool VERBOSE_WRITE = false;
@@ -271,41 +278,29 @@ static uint32_t hash52(uint32_t p)
    return p;
 }
 
-static int select_partition(int seed, int x, int y, int z, int partitioncount,
-                            int small_block)
+/* A block's partition pattern: the seeds its hash gives, the same for every texel */
+struct partition_pattern
 {
-   if (small_block) {
-      x <<= 1;
-      y <<= 1;
-      z <<= 1;
-   }
+   uint32_t rnum;
+   uint8_t seed[12];
+   int count;
+};
+
+static void partition_pattern_init(partition_pattern *pp, int seed, int partitioncount)
+{
    seed += (partitioncount - 1) * 1024;
    uint32_t rnum = hash52(seed);
-   uint8_t seed1 = rnum & 0xF;
-   uint8_t seed2 = (rnum >> 4) & 0xF;
-   uint8_t seed3 = (rnum >> 8) & 0xF;
-   uint8_t seed4 = (rnum >> 12) & 0xF;
-   uint8_t seed5 = (rnum >> 16) & 0xF;
-   uint8_t seed6 = (rnum >> 20) & 0xF;
-   uint8_t seed7 = (rnum >> 24) & 0xF;
-   uint8_t seed8 = (rnum >> 28) & 0xF;
-   uint8_t seed9 = (rnum >> 18) & 0xF;
-   uint8_t seed10 = (rnum >> 22) & 0xF;
-   uint8_t seed11 = (rnum >> 26) & 0xF;
-   uint8_t seed12 = ((rnum >> 30) | (rnum << 2)) & 0xF;
+   uint8_t s[12] = {
+      (uint8_t)(rnum & 0xF),         (uint8_t)((rnum >> 4) & 0xF),
+      (uint8_t)((rnum >> 8) & 0xF),  (uint8_t)((rnum >> 12) & 0xF),
+      (uint8_t)((rnum >> 16) & 0xF), (uint8_t)((rnum >> 20) & 0xF),
+      (uint8_t)((rnum >> 24) & 0xF), (uint8_t)((rnum >> 28) & 0xF),
+      (uint8_t)((rnum >> 18) & 0xF), (uint8_t)((rnum >> 22) & 0xF),
+      (uint8_t)((rnum >> 26) & 0xF), (uint8_t)(((rnum >> 30) | (rnum << 2)) & 0xF),
+   };
 
-   seed1 *= seed1;
-   seed2 *= seed2;
-   seed3 *= seed3;
-   seed4 *= seed4;
-   seed5 *= seed5;
-   seed6 *= seed6;
-   seed7 *= seed7;
-   seed8 *= seed8;
-   seed9 *= seed9;
-   seed10 *= seed10;
-   seed11 *= seed11;
-   seed12 *= seed12;
+   for (int i = 0; i < 12; ++i)
+      s[i] *= s[i];
 
    int sh1, sh2, sh3;
    if (seed & 1) {
@@ -317,32 +312,40 @@ static int select_partition(int seed, int x, int y, int z, int partitioncount,
    }
    sh3 = (seed & 0x10) ? sh1 : sh2;
 
-   seed1 >>= sh1;
-   seed2 >>= sh2;
-   seed3 >>= sh1;
-   seed4 >>= sh2;
-   seed5 >>= sh1;
-   seed6 >>= sh2;
-   seed7 >>= sh1;
-   seed8 >>= sh2;
-   seed9 >>= sh3;
-   seed10 >>= sh3;
-   seed11 >>= sh3;
-   seed12 >>= sh3;
+   for (int i = 0; i < 8; ++i)
+      s[i] >>= (i & 1) ? sh2 : sh1;
+   for (int i = 8; i < 12; ++i)
+      s[i] >>= sh3;
 
-   int a = seed1 * x + seed2 * y + seed11 * z + (rnum >> 14);
-   int b = seed3 * x + seed4 * y + seed12 * z + (rnum >> 10);
-   int c = seed5 * x + seed6 * y + seed9 * z + (rnum >> 6);
-   int d = seed7 * x + seed8 * y + seed10 * z + (rnum >> 2);
+   pp->rnum = rnum;
+   memcpy(pp->seed, s, sizeof(s));
+   pp->count = partitioncount;
+}
+
+static int partition_at(const partition_pattern *pp, int x, int y, int z, int small_block)
+{
+   const uint8_t *s = pp->seed;
+   const uint32_t rnum = pp->rnum;
+
+   if (small_block) {
+      x <<= 1;
+      y <<= 1;
+      z <<= 1;
+   }
+
+   int a = s[0] * x + s[1] * y + s[10] * z + (rnum >> 14);
+   int b = s[2] * x + s[3] * y + s[11] * z + (rnum >> 10);
+   int c = s[4] * x + s[5] * y + s[8] * z + (rnum >> 6);
+   int d = s[6] * x + s[7] * y + s[9] * z + (rnum >> 2);
 
    a &= 0x3F;
    b &= 0x3F;
    c &= 0x3F;
    d &= 0x3F;
 
-   if (partitioncount < 4)
+   if (pp->count < 4)
       d = 0;
-   if (partitioncount < 3)
+   if (pp->count < 3)
       c = 0;
 
    if (a >= b && a >= c && a >= d)
@@ -355,10 +358,45 @@ static int select_partition(int seed, int x, int y, int z, int partitioncount,
       return 3;
 }
 
+static int select_partition(int seed, int x, int y, int z, int partitioncount,
+                            int small_block)
+{
+   partition_pattern pp;
+
+   partition_pattern_init(&pp, seed, partitioncount);
+   return partition_at(&pp, x, y, z, small_block);
+}
+
+
+#ifdef __has_builtin
+#if __has_builtin(__builtin_bitreverse32)
+#define ASTC_HAVE_BITREVERSE 1
+#endif
+#endif
+
+static inline uint32_t bitreverse32(uint32_t v)
+{
+#ifdef ASTC_HAVE_BITREVERSE
+   return __builtin_bitreverse32(v);
+#else
+   v = ((v >> 1) & 0x55555555u) | ((v & 0x55555555u) << 1);
+   v = ((v >> 2) & 0x33333333u) | ((v & 0x33333333u) << 2);
+   v = ((v >> 4) & 0x0f0f0f0fu) | ((v & 0x0f0f0f0fu) << 4);
+   v = ((v >> 8) & 0x00ff00ffu) | ((v & 0x00ff00ffu) << 8);
+   return (v >> 16) | (v << 16);
+#endif
+}
 
 struct InputBitVector
 {
-   uint32_t data[4];
+   /* the block's 128 bits, then two zero words: get_bits reads two words at any offset */
+   uint32_t data[6];
+
+   void load(const uint8_t *in)
+   {
+      memcpy(data, in, 16);
+      data[4] = data[5] = 0;
+   }
 
    void printf_bits(int offset, int count, const char *fmt = "", ...)
    {
@@ -381,28 +419,11 @@ struct InputBitVector
    uint32_t get_bits(int offset, int count)
    {
       assert(count >= 0 && count < 32);
+      assert(offset >= 0 && offset <= 128);
 
-      uint32_t out = 0;
-      if (offset < 32)
-         out |= data[0] >> offset;
-
-      if (0 < offset && offset <= 32)
-         out |= data[1] << (32 - offset);
-      if (32 < offset && offset < 64)
-         out |= data[1] >> (offset - 32);
-
-      if (32 < offset && offset <= 64)
-         out |= data[2] << (64 - offset);
-      if (64 < offset && offset < 96)
-         out |= data[2] >> (offset - 64);
-
-      if (64 < offset && offset <= 96)
-         out |= data[3] << (96 - offset);
-      if (96 < offset && offset < 128)
-         out |= data[3] >> (offset - 96);
-
-      out &= (1 << count) - 1;
-      return out;
+      const int w = offset >> 5;
+      const uint64_t v = data[w] | (uint64_t)data[w + 1] << 32;
+      return (uint32_t)(v >> (offset & 31)) & ((1u << count) - 1);
    }
 
    uint64_t get_bits64(int offset, int count)
@@ -436,10 +457,7 @@ struct InputBitVector
    {
       assert(offset >= count);
       uint32_t tmp = get_bits(offset - count, count);
-      uint32_t out = 0;
-      for (int i = 0; i < count; ++i)
-         out |= ((tmp >> i) & 1) << (count - 1 - i);
-      return out;
+      return count ? bitreverse32(tmp) >> (32 - count) : 0;
    }
 };
 
@@ -539,12 +557,18 @@ class Decoder
 public:
    Decoder(int block_w, int block_h, int block_d, bool srgb, bool output_unorm8)
       : block_w(block_w), block_h(block_h), block_d(block_d), srgb(srgb),
-        output_unorm8(output_unorm8) {}
+        output_unorm8(output_unorm8),
+        ds(block_w <= 1 ? 0 : (1024 + block_w / 2) / (block_w - 1)),
+        dt(block_h <= 1 ? 0 : (1024 + block_h / 2) / (block_h - 1)) {}
 
    decode_error::type decode(const uint8_t *in, uint16_t *output) const;
+   /* the block's texels as RGBA8 rows, stride bytes apart (output_unorm8 only) */
+   void decode_rgba8(const uint8_t *in, uint8_t *out, unsigned stride) const;
 
    int block_w, block_h, block_d;
    bool srgb, output_unorm8;
+   /* the infill's steps across the block (the spec's Ds, Dt) */
+   int ds, dt;
 };
 
 struct Block
@@ -632,9 +656,10 @@ struct Block
    void unpack_colour_endpoints(InputBitVector in);
    void decode_colour_endpoints();
    void unpack_weights(InputBitVector in);
-   void compute_infill_weights(int block_w, int block_h, int block_d);
+   void compute_infill_weights(const Decoder &decoder);
 
    void write_decoded(const Decoder &decoder, uint16_t *output);
+   void write_rgba8(const Decoder &decoder, uint8_t *out, unsigned stride);
 };
 
 
@@ -642,7 +667,7 @@ decode_error::type Decoder::decode(const uint8_t *in, uint16_t *output) const
 {
    Block blk;
    InputBitVector in_vec;
-   memcpy(&in_vec.data, in, 16);
+   in_vec.load(in);
    decode_error::type err = blk.decode(*this, in_vec);
    if (err == decode_error::ok) {
       blk.write_decoded(*this, output);
@@ -665,6 +690,29 @@ decode_error::type Decoder::decode(const uint8_t *in, uint16_t *output) const
       }
    }
    return err;
+}
+
+void Decoder::decode_rgba8(const uint8_t *in, uint8_t *out, unsigned stride) const
+{
+   Block blk;
+   InputBitVector in_vec;
+
+   assert(output_unorm8 && block_d == 1);
+   in_vec.load(in);
+   if (blk.decode(*this, in_vec) == decode_error::ok) {
+      blk.write_rgba8(*this, out, stride);
+      return;
+   }
+   /* the error colour */
+   for (int y = 0; y < block_h; ++y) {
+      uint8_t *row = out + y * stride;
+      for (int x = 0; x < block_w; ++x) {
+         row[x * 4 + 0] = 0xff;
+         row[x * 4 + 1] = 0;
+         row[x * 4 + 2] = 0xff;
+         row[x * 4 + 3] = 0xff;
+      }
+   }
 }
 
 
@@ -1159,163 +1207,222 @@ void Block::unpack_weights(InputBitVector in)
    }
 }
 
+/* One weight's unquantisation, as the spec's table */
+static uint8_t unquantise_weight(int trits, int quints, int bits, uint8_t v)
+{
+   uint8_t w;
+
+   if (trits) {
+
+      if (bits == 0) {
+         w = v * 32;
+      } else {
+         uint8_t A, B, C, D;
+         A = (v & 0x1) ? 0x7F : 0x00;
+         switch (bits) {
+         case 1:
+            B = 0;
+            C = 50;
+            D = v >> 1;
+            break;
+         case 2:
+            B = (v & 0x2) ? 0x45 : 0x00;
+            C = 23;
+            D = v >> 2;
+            break;
+         case 3:
+            B = ((v & 0x6) >> 1) | ((v & 0x6) << 4);
+            C = 11;
+            D = v >> 3;
+            break;
+         default:
+            UNREACHABLE("");
+         }
+         uint16_t T = D * C + B;
+         T = T ^ A;
+         T = (A & 0x20) | (T >> 2);
+         assert(T < 64);
+         if (T > 32)
+            T++;
+         w = T;
+      }
+
+   } else if (quints) {
+
+      if (bits == 0) {
+         w = v * 16;
+      } else {
+         uint8_t A, B, C, D;
+         A = (v & 0x1) ? 0x7F : 0x00;
+         switch (bits) {
+         case 1:
+            B = 0;
+            C = 28;
+            D = v >> 1;
+            break;
+         case 2:
+            B = (v & 0x2) ? 0x42 : 0x00;
+            C = 13;
+            D = v >> 2;
+            break;
+         default:
+            UNREACHABLE("");
+         }
+         uint16_t T = D * C + B;
+         T = T ^ A;
+         T = (A & 0x20) | (T >> 2);
+         assert(T < 64);
+         if (T > 32)
+            T++;
+         w = T;
+      }
+
+   } else {
+
+      switch (bits) {
+      case 1: w = v ? 0x3F : 0x00; break;
+      case 2: w = v | (v << 2) | (v << 4); break;
+      case 3: w = v | (v << 3); break;
+      case 4: w = (v >> 2) | (v << 2); break;
+      case 5: w = (v >> 4) | (v << 1); break;
+      default: UNREACHABLE("");
+      }
+      assert(w < 64);
+      if (w > 32)
+         w++;
+   }
+   return w;
+}
+
+/* Every weight range's unquantised values, [trits][quints][bits][value] */
+struct weight_unquantise_table
+{
+   uint8_t w[2][2][6][32];
+
+   weight_unquantise_table()
+   {
+      memset(w, 0, sizeof(w));
+      for (int trits = 0; trits < 2; ++trits) {
+         for (int quints = 0; quints < 2 - trits; ++quints) {
+            const int max_bits = trits ? 3 : quints ? 2 : 5;
+            for (int bits = trits || quints ? 0 : 1; bits <= max_bits; ++bits) {
+               const int levels = (trits ? 3 : quints ? 5 : 1) << bits;
+               for (int v = 0; v < levels && v < 32; ++v)
+                  w[trits][quints][bits][v] = unquantise_weight(trits, quints, bits, v);
+            }
+         }
+      }
+   }
+};
+
 void Block::unquantise_weights()
 {
+   static const weight_unquantise_table table;
+   const uint8_t *t = table.w[wt_trits != 0][wt_quints != 0][wt_bits];
+
    assert(num_weights <= (int)ARRAY_SIZE(weights_quant));
    assert(num_weights <= (int)ARRAY_SIZE(weights));
+   assert(wt_bits <= 5);
 
    memset(weights, 0, sizeof(weights));
 
-   for (int i = 0; i < num_weights; ++i) {
-
-      uint8_t v = weights_quant[i];
-      uint8_t w;
-
-      if (wt_trits) {
-
-         if (wt_bits == 0) {
-            w = v * 32;
-         } else {
-            uint8_t A, B, C, D;
-            A = (v & 0x1) ? 0x7F : 0x00;
-            switch (wt_bits) {
-            case 1:
-               B = 0;
-               C = 50;
-               D = v >> 1;
-               break;
-            case 2:
-               B = (v & 0x2) ? 0x45 : 0x00;
-               C = 23;
-               D = v >> 2;
-               break;
-            case 3:
-               B = ((v & 0x6) >> 1) | ((v & 0x6) << 4);
-               C = 11;
-               D = v >> 3;
-               break;
-            default:
-               UNREACHABLE("");
-            }
-            uint16_t T = D * C + B;
-            T = T ^ A;
-            T = (A & 0x20) | (T >> 2);
-            assert(T < 64);
-            if (T > 32)
-               T++;
-            w = T;
-         }
-
-      } else if (wt_quints) {
-
-         if (wt_bits == 0) {
-            w = v * 16;
-         } else {
-            uint8_t A, B, C, D;
-            A = (v & 0x1) ? 0x7F : 0x00;
-            switch (wt_bits) {
-            case 1:
-               B = 0;
-               C = 28;
-               D = v >> 1;
-               break;
-            case 2:
-               B = (v & 0x2) ? 0x42 : 0x00;
-               C = 13;
-               D = v >> 2;
-               break;
-            default:
-               UNREACHABLE("");
-            }
-            uint16_t T = D * C + B;
-            T = T ^ A;
-            T = (A & 0x20) | (T >> 2);
-            assert(T < 64);
-            if (T > 32)
-               T++;
-            w = T;
-         }
-         weights[i] = w;
-
-      } else {
-
-         switch (wt_bits) {
-         case 1: w = v ? 0x3F : 0x00; break;
-         case 2: w = v | (v << 2) | (v << 4); break;
-         case 3: w = v | (v << 3); break;
-         case 4: w = (v >> 2) | (v << 2); break;
-         case 5: w = (v >> 4) | (v << 1); break;
-         default: UNREACHABLE("");
-         }
-         assert(w < 64);
-         if (w > 32)
-            w++;
-      }
-      weights[i] = w;
-   }
+   for (int i = 0; i < num_weights; ++i)
+      weights[i] = t[weights_quant[i] & 31];
 }
 
-void Block::compute_infill_weights(int block_w, int block_h, int block_d)
+/*
+ * The weight grid's bilinear infill over the block's texels. A texel's grid position and
+ * fractions depend on its column and row alone: they are worked out once a column and once
+ * a row. The third dimension is not decoded (block_d is 1 for 2D formats).
+ */
+void Block::compute_infill_weights(const Decoder &decoder)
 {
-   int Ds = block_w <= 1 ? 0 : (1024 + block_w / 2) / (block_w - 1);
-   int Dt = block_h <= 1 ? 0 : (1024 + block_h / 2) / (block_h - 1);
-   int Dr = block_d <= 1 ? 0 : (1024 + block_d / 2) / (block_d - 1);
+   const int block_w = decoder.block_w, block_h = decoder.block_h, block_d = decoder.block_d;
+   uint8_t js[12], fs[12], jt[12], ft[12];
+
+   assert(block_w <= 12 && block_h <= 12);
+   for (int s = 0; s < block_w; ++s) {
+      int gs = (decoder.ds * s * (wt_w - 1) + 32) >> 6;
+      assert(gs >= 0 && gs <= 176);
+      js[s] = gs >> 4;
+      fs[s] = gs & 0xf;
+   }
+   for (int t = 0; t < block_h; ++t) {
+      int gt = (decoder.dt * t * (wt_h - 1) + 32) >> 6;
+      assert(gt >= 0 && gt <= 176);
+      jt[t] = gt >> 4;
+      ft[t] = gt & 0xf;
+   }
+
+#if defined(__ARM_NEON) || defined(__ARM_NEON__)
+   /*
+    * One plane: a row's texels at once, eight a vector. A texel's four grid weights come
+    * from the grid's rows jt and jt + 1 (16 bytes each from the padded weights) by table
+    * lookup; the products fit 16 bits and (sum + 8) >> 4 is a rounding narrow. Lanes past
+    * the row land on the next row's texels, which are written after them.
+    */
+   if (!dual_plane) {
+      uint8_t jsa[16] = { 0 }, js1a[16] = { 0 }, fsa[16] = { 0 };
+      for (int s = 0; s < block_w; ++s) {
+         jsa[s] = js[s];
+         js1a[s] = js[s] + 1;
+         fsa[s] = fs[s];
+      }
+      const int halves = block_w > 8 ? 2 : 1;
+      for (int r = 0; r < block_d; ++r) {
+         for (int t = 0; t < block_h; ++t) {
+            const uint8_t *r0 = &weights[jt[t] * wt_w], *r1 = r0 + wt_w;
+            assert(r1 + 16 <= weights + ARRAY_SIZE(weights));
+            const uint8x8x2_t g0 = { { vld1_u8(r0), vld1_u8(r0 + 8) } };
+            const uint8x8x2_t g1 = { { vld1_u8(r1), vld1_u8(r1 + 8) } };
+            const uint8x8_t vft = vdup_n_u8(ft[t]);
+            uint8_t *out = &infill_weights[0][r * block_w * block_h + t * block_w];
+
+            for (int h = 0; h < halves; ++h) {
+               const uint8x8_t vjs = vld1_u8(jsa + 8 * h), vjs1 = vld1_u8(js1a + 8 * h);
+               const uint8x8_t vfs = vld1_u8(fsa + 8 * h);
+               const uint8x8_t w11 = vrshrn_n_u16(vmull_u8(vfs, vft), 4);
+               const uint8x8_t w10 = vsub_u8(vft, w11), w01 = vsub_u8(vfs, w11);
+               const uint8x8_t w00 = vadd_u8(vsub_u8(vsub_u8(vdup_n_u8(16), vfs), vft), w11);
+               uint16x8_t sum = vmull_u8(vtbl2_u8(g0, vjs), w00);
+               sum = vmlal_u8(sum, vtbl2_u8(g0, vjs1), w01);
+               sum = vmlal_u8(sum, vtbl2_u8(g1, vjs), w10);
+               sum = vmlal_u8(sum, vtbl2_u8(g1, vjs1), w11);
+               vst1_u8(out + 8 * h, vrshrn_n_u16(sum, 4));
+            }
+         }
+      }
+      return;
+   }
+#endif
+
    for (int r = 0; r < block_d; ++r) {
       for (int t = 0; t < block_h; ++t) {
+         const int row = r * block_w * block_h + t * block_w;
+
          for (int s = 0; s < block_w; ++s) {
-            int cs = Ds * s;
-            int ct = Dt * t;
-            int cr = Dr * r;
-            int gs = (cs * (wt_w - 1) + 32) >> 6;
-            int gt = (ct * (wt_h - 1) + 32) >> 6;
-            int gr = (cr * (wt_d - 1) + 32) >> 6;
-            assert(gs >= 0 && gs <= 176);
-            assert(gt >= 0 && gt <= 176);
-            assert(gr >= 0 && gr <= 176);
-            int js = gs >> 4;
-            int fs = gs & 0xf;
-            int jt = gt >> 4;
-            int ft = gt & 0xf;
-            int jr = gr >> 4;
-            int fr = gr & 0xf;
-
-            /* TODO: 3D */
-            (void)jr;
-            (void)fr;
-
-            int w11 = (fs * ft + 8) >> 4;
-            int w10 = ft - w11;
-            int w01 = fs - w11;
-            int w00 = 16 - fs - ft + w11;
+            int w11 = (fs[s] * ft[t] + 8) >> 4;
+            int w10 = ft[t] - w11;
+            int w01 = fs[s] - w11;
+            int w00 = 16 - fs[s] - ft[t] + w11;
+            int v0 = js[s] + jt[t] * wt_w;
 
             if (dual_plane) {
-               int p00, p01, p10, p11, i0, i1;
-               int v0 = js + jt * wt_w;
-               p00 = weights[(v0) * 2];
-               p01 = weights[(v0 + 1) * 2];
-               p10 = weights[(v0 + wt_w) * 2];
-               p11 = weights[(v0 + wt_w + 1) * 2];
-               i0 = (p00*w00 + p01*w01 + p10*w10 + p11*w11 + 8) >> 4;
-               p00 = weights[(v0) * 2 + 1];
-               p01 = weights[(v0 + 1) * 2 + 1];
-               p10 = weights[(v0 + wt_w) * 2 + 1];
-               p11 = weights[(v0 + wt_w + 1) * 2 + 1];
+               const uint8_t *p = &weights[v0 * 2];
+               const uint8_t *q = &weights[(v0 + wt_w) * 2];
                assert((v0 + wt_w + 1) * 2 + 1 < (int)ARRAY_SIZE(weights));
-               i1 = (p00*w00 + p01*w01 + p10*w10 + p11*w11 + 8) >> 4;
+               int i0 = (p[0] * w00 + p[2] * w01 + q[0] * w10 + q[2] * w11 + 8) >> 4;
+               int i1 = (p[1] * w00 + p[3] * w01 + q[1] * w10 + q[3] * w11 + 8) >> 4;
                assert(0 <= i0 && i0 <= 64);
-               infill_weights[0][s + t*block_w + r*block_w*block_h] = i0;
-               infill_weights[1][s + t*block_w + r*block_w*block_h] = i1;
+               infill_weights[0][row + s] = i0;
+               infill_weights[1][row + s] = i1;
             } else {
-               int p00, p01, p10, p11, i;
-               int v0 = js + jt * wt_w;
-               p00 = weights[v0];
-               p01 = weights[v0 + 1];
-               p10 = weights[v0 + wt_w];
-               p11 = weights[v0 + wt_w + 1];
+               const uint8_t *p = &weights[v0];
+               const uint8_t *q = &weights[v0 + wt_w];
                assert(v0 + wt_w + 1 < (int)ARRAY_SIZE(weights));
-               i = (p00*w00 + p01*w01 + p10*w10 + p11*w11 + 8) >> 4;
+               int i = (p[0] * w00 + p[1] * w01 + q[0] * w10 + q[1] * w11 + 8) >> 4;
                assert(0 <= i && i <= 64);
-               infill_weights[0][s + t*block_w + r*block_w*block_h] = i;
+               infill_weights[0][row + s] = i;
             }
          }
       }
@@ -1575,7 +1682,7 @@ decode_error::type Block::decode(const Decoder &decoder, InputBitVector in)
       }
    }
 
-   compute_infill_weights(decoder.block_w, decoder.block_h, decoder.block_d);
+   compute_infill_weights(decoder);
 
    if (VERBOSE_DECODE) {
       for (int plane = 0; plane <= dual_plane; ++plane) {
@@ -1706,6 +1813,114 @@ void Block::write_decoded(const Decoder &decoder, uint16_t *output)
    }
 }
 
+/*
+ * write_decoded's texels for UNORM8 (2D blocks), written as RGBA8 rows: a texel's channels
+ * are (c0 * (64 - w) + c1 * w + 32) >> 6 taken to 8 bits, the same as >> 14 of the sum.
+ */
+void Block::write_rgba8(const Decoder &decoder, uint8_t *out, unsigned stride)
+{
+   const int block_w = decoder.block_w, block_h = decoder.block_h;
+
+   if (is_void_extent) {
+      const uint8_t c[4] = {
+         (uint8_t)(void_extent_colour_r >> 8), (uint8_t)(void_extent_colour_g >> 8),
+         (uint8_t)(void_extent_colour_b >> 8), (uint8_t)(void_extent_colour_a >> 8),
+      };
+      for (int y = 0; y < block_h; ++y)
+         for (int x = 0; x < block_w; ++x)
+            memcpy(out + y * stride + x * 4, c, 4);
+      return;
+   }
+
+   partition_pattern pattern;
+   const int small_block = block_w * block_h < 31;
+   if (num_parts > 1)
+      partition_pattern_init(&pattern, partition_index, num_parts);
+
+#if defined(__ARM_NEON) || defined(__ARM_NEON__)
+   /*
+    * Two texels a vector, in 8-bit endpoint math: with X = e0 * (64 - w) + e1 * w (16 bits),
+    * sRGB's c0 = e0 << 8 | 0x80 makes the texel (X + 32) >> 6, a rounding narrow; linear's
+    * c0 = e0 * 257 makes it (257 X + 32) >> 14, which is q + ((257 r + 64 q + 32) >> 14) for
+    * X = 64 q + r, all in 16 bits. Endpoints and weights come by table lookup: partition p's
+    * channel i is byte 4 p + i, texel k's weight byte k of its row.
+    */
+   uint8_t e0t[16] = { 0 }, e1t[16] = { 0 }, part[12 * 12 + 8] = { 0 };
+   for (int p = 0; p < num_parts; ++p) {
+      memcpy(e0t + 4 * p, endpoints_decoded[0][p].v, 4);
+      memcpy(e1t + 4 * p, endpoints_decoded[1][p].v, 4);
+   }
+   if (num_parts > 1) {
+      for (int y = 0; y < block_h; ++y)
+         for (int x = 0; x < block_w; ++x)
+            part[y * block_w + x] = partition_at(&pattern, x, y, 0, small_block);
+   }
+   const uint8x8x2_t e0tab = { { vld1_u8(e0t), vld1_u8(e0t + 8) } };
+   const uint8x8x2_t e1tab = { { vld1_u8(e1t), vld1_u8(e1t + 8) } };
+   static const uint8_t pair[8] = { 0, 0, 0, 0, 1, 1, 1, 1 };
+   static const uint8_t chan[8] = { 0, 1, 2, 3, 0, 1, 2, 3 };
+   const uint8x8_t vpair = vld1_u8(pair), vchan = vld1_u8(chan);
+   uint8_t ccs[8] = { 0 };
+   if (dual_plane)
+      ccs[colour_component_selector] = ccs[colour_component_selector + 4] = 0xff;
+   const uint8x8_t plane2 = vld1_u8(ccs);
+   const uint8x8_t sixty_four = vdup_n_u8(64);
+
+   for (int y = 0; y < block_h; ++y) {
+      uint8_t *row = out + y * stride;
+
+      for (int x = 0; x < block_w; x += 2) {
+         const int idx = y * block_w + x;
+         uint8x8_t w = vtbl1_u8(vld1_u8(&infill_weights[0][idx]), vpair);
+         if (dual_plane)
+            w = vbsl_u8(plane2, vtbl1_u8(vld1_u8(&infill_weights[1][idx]), vpair), w);
+         const uint8x8_t sel =
+            vmla_u8(vchan, vtbl1_u8(vld1_u8(&part[idx]), vpair), vdup_n_u8(4));
+         const uint16x8_t sum = vmlal_u8(vmull_u8(vtbl2_u8(e0tab, sel), vsub_u8(sixty_four, w)),
+                                         vtbl2_u8(e1tab, sel), w);
+         uint8x8_t c;
+         if (decoder.srgb) {
+            c = vrshrn_n_u16(sum, 6);
+         } else {
+            const uint16x8_t q = vshrq_n_u16(sum, 6);
+            const uint16x8_t r = vandq_u16(sum, vdupq_n_u16(63));
+            const uint16x8_t t = vmlaq_u16(vaddq_u16(vshlq_n_u16(q, 6), vdupq_n_u16(32)), r,
+                                           vdupq_n_u16(257));
+            c = vmovn_u16(vaddq_u16(q, vshrq_n_u16(t, 14)));
+         }
+         if (x + 1 < block_w)
+            vst1_u8(row + x * 4, c);
+         else
+            vst1_lane_u32((uint32_t *)(row + x * 4), vreinterpret_u32_u8(c), 0);
+      }
+   }
+#else
+   uint16_t c0[4][4], c1[4][4];
+   for (int p = 0; p < num_parts; ++p) {
+      for (int i = 0; i < 4; ++i) {
+         const uint8_t e0 = endpoints_decoded[0][p].v[i], e1 = endpoints_decoded[1][p].v[i];
+         c0[p][i] = decoder.srgb ? (uint16_t)((e0 << 8) | 0x80) : (uint16_t)((e0 << 8) | e0);
+         c1[p][i] = decoder.srgb ? (uint16_t)((e1 << 8) | 0x80) : (uint16_t)((e1 << 8) | e1);
+      }
+   }
+   int idx = 0;
+   for (int y = 0; y < block_h; ++y) {
+      uint8_t *row = out + y * stride;
+
+      for (int x = 0; x < block_w; ++x, ++idx) {
+         const int p = num_parts > 1 ? partition_at(&pattern, x, y, 0, small_block) : 0;
+         assert(p < num_parts);
+         int w[4];
+         w[0] = w[1] = w[2] = w[3] = infill_weights[0][idx];
+         if (dual_plane)
+            w[colour_component_selector] = infill_weights[1][idx];
+         for (int i = 0; i < 4; ++i)
+            row[x * 4 + i] = (c0[p][i] * (64 - w[i]) + c1[p][i] * w[i] + 32) >> 14;
+      }
+   }
+#endif
+}
+
 void Block::calculate_from_weights()
 {
    wt_trits = 0;
@@ -1797,7 +2012,35 @@ decode_error::type Block::calculate_colour_endpoints_size()
    return decode_error::invalid_colour_endpoints_size;
 }
 
+/* Block rows [row0, row1) of an image: each row decoded into a band of cached memory, then
+ * its texel rows copied out whole and in order, so a destination in write-combined or
+ * uncached memory (a mapped texture) takes long sequential stores, never the byte stores
+ * of the decode. */
+static void
+unpack_astc_2d_ldr_rows(const Decoder &dec, uint8_t *dst_row, unsigned dst_stride,
+                        const uint8_t *src_row, unsigned src_stride, unsigned src_width,
+                        unsigned src_height, unsigned row0, unsigned row1)
+{
+   const unsigned blk_w = dec.block_w, blk_h = dec.block_h, block_size = 16;
+   const unsigned x_blocks = (src_width + blk_w - 1) / blk_w;
+   const unsigned band_stride = x_blocks * blk_w * 4;
+   std::vector<uint8_t> band((size_t)band_stride * blk_h);
+
+   for (unsigned y = row0; y < row1; ++y) {
+      const uint8_t *src = src_row + (size_t)y * src_stride;
+
+      for (unsigned x = 0; x < x_blocks; ++x)
+         dec.decode_rgba8(src + x * block_size, &band[x * blk_w * 4], band_stride);
+      /* This can be smaller with NPOT dimensions. */
+      const unsigned rows = MIN2(blk_h, src_height - y * blk_h);
+      for (unsigned sub_y = 0; sub_y < rows; ++sub_y)
+         memcpy(dst_row + ((size_t)y * blk_h + sub_y) * dst_stride, &band[sub_y * band_stride],
+                (size_t)src_width * 4);
+   }
+}
+
 /**
+ * Decode ASTC 2D LDR texture data./**
  * Decode ASTC 2D LDR texture data.
  *
  * \param src_width in pixels
@@ -1821,37 +2064,24 @@ _mesa_unpack_astc_2d_ldr(uint8_t *dst_row,
 
    unsigned blk_w = desc->block.width, blk_h = desc->block.height;
 
-   const unsigned block_size = 16;
    unsigned x_blocks = (src_width + blk_w - 1) / blk_w;
    unsigned y_blocks = (src_height + blk_h - 1) / blk_h;
 
    Decoder dec(blk_w, blk_h, 1, srgb, true);
 
-   for (unsigned y = 0; y < y_blocks; ++y) {
-      for (unsigned x = 0; x < x_blocks; ++x) {
-         /* Same size as the largest block. */
-         uint16_t block_out[12 * 12 * 4];
+   /* The block rows split between the CPUs, an image of a few thousand texels or more;
+    * the decode is all CPU work, with nothing shared but the read-only source. */
+   const unsigned cpus = MAX2(util_get_cpu_caps()->nr_cpus, 1);
+   const unsigned threads = MIN2(cpus, MAX2((x_blocks * y_blocks) / 256, 1u));
+   std::vector<std::thread> pool;
 
-         dec.decode(src_row + x * block_size, block_out);
-
-         /* This can be smaller with NPOT dimensions. */
-         unsigned dst_blk_w = MIN2(blk_w, src_width  - x*blk_w);
-         unsigned dst_blk_h = MIN2(blk_h, src_height - y*blk_h);
-
-         for (unsigned sub_y = 0; sub_y < dst_blk_h; ++sub_y) {
-            for (unsigned sub_x = 0; sub_x < dst_blk_w; ++sub_x) {
-               uint8_t *dst = dst_row + sub_y * dst_stride +
-                              (x * blk_w + sub_x) * 4;
-               const uint16_t *src = &block_out[(sub_y * blk_w + sub_x) * 4];
-
-               dst[0] = src[0];
-               dst[1] = src[1];
-               dst[2] = src[2];
-               dst[3] = src[3];
-            }
-         }
-      }
-      src_row += src_stride;
-      dst_row += dst_stride * blk_h;
+   for (unsigned t = 1; t < threads; ++t) {
+      pool.emplace_back(unpack_astc_2d_ldr_rows, std::cref(dec), dst_row, dst_stride, src_row,
+                        src_stride, src_width, src_height, y_blocks * t / threads,
+                        y_blocks * (t + 1) / threads);
    }
+   unpack_astc_2d_ldr_rows(dec, dst_row, dst_stride, src_row, src_stride, src_width,
+                           src_height, 0, y_blocks / threads);
+   for (std::thread &th : pool)
+      th.join();
 }

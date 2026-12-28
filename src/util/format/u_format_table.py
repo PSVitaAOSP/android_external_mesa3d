@@ -154,7 +154,7 @@ def has_access(format):
     ]
     if format.short_name() in noaccess_formats:
         return False
-    if format.layout in ('astc', 'atc'):
+    if format.layout in ('astc', 'atc', 'pvrtc'):
         return False
     if format.layout == 'etc' and format.short_name() != 'etc1_rgb8':
         return False
@@ -231,7 +231,7 @@ def collect_yuv_formats(formats):
 
 def collect_compr_formats(formats):
     compr_formats = []
-    for compr_type in ['s3tc', 'rgtc', 'etc', 'bptc', 'astc', 'atc', 'fxt1']:
+    for compr_type in ['s3tc', 'rgtc', 'etc', 'bptc', 'astc', 'atc', 'fxt1', 'pvrtc']:
         for cs in ['RGB', 'SRGB']:
             for name, f in formats.items():
                 if f.layout == compr_type and f.colorspace == cs:
