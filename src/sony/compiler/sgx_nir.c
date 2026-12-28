@@ -2660,6 +2660,10 @@ grad_to_lod(nir_builder *b, nir_tex_instr *tex, unsigned n)
  * texel's centre, (i + offset + 0.5) / size, with textureLod at its level:
  * a filter returns that texel there.  An array's layer is left alone.
  */
+static nir_def *tex_query(nir_builder *b, nir_tex_instr *tex, nir_texop op, unsigned comps);
+static nir_def *read_lambda(nir_builder *b, nir_tex_instr *tex, nir_def *coord, nir_def *size,
+                            unsigned comps, uint8_t lod);
+
 static bool
 lower_offset_fetch(nir_builder *b, nir_tex_instr *tex, void *data)
 {
@@ -2693,6 +2697,17 @@ lower_offset_fetch(nir_builder *b, nir_tex_instr *tex, void *data)
                                    nir_fadd_imm(b, lod, 0.5f)))), -1.0f);
 
       level = nir_f2i32(b, nir_fmax(b, near, nir_imm_float(b, 0.0f)));
+   } else if (b->shader->info.stage == MESA_SHADER_FRAGMENT &&
+              tex->sampler_dim != GLSL_SAMPLER_DIM_CUBE &&
+              nir_cursor_current_block(b->cursor)->cf_node.parent->type == nir_cf_node_function) {
+      nir_def *base = nir_imax(b, base_size(b, tex, n), nir_imm_int(b, 1));
+      nir_def *max_lv = nir_fadd_imm(b, tex_query(b, tex, nir_texop_query_levels, 1), -1.0f);
+      nir_def *lambda = read_lambda(b, tex, nir_trim_vector(b, coord, n),
+                                    nir_i2f32(b, base), n, 0);
+      nir_def *near = nir_fadd_imm(b, nir_fneg(b, nir_ffloor(b, nir_fneg(b,
+                                   nir_fadd_imm(b, lambda, 0.5f)))), -1.0f);
+
+      level = nir_f2i32(b, nir_fmin(b, nir_fmax(b, near, nir_imm_float(b, 0.0f)), max_lv));
    } else {
       level = nir_imm_int(b, 0);
    }

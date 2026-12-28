@@ -373,6 +373,11 @@ public:
     void RemapSecAttr(uint16_t sym_base, uint16_t new_base, bool to_pa = false);
     /// Number of IR instructions currently queued in the builder.
     std::size_t InstCount() const { return insts.size(); }
+    /// Mark virtual quad `quad` as temp-only so register allocation never places it in PrimAttr.
+    void MarkTempOnly(uint32_t quad) {
+        temp_only_quads.push_back(quad);
+    }
+
     /// Runs the passes (level 2 adds the optimising ones), allocates, and encodes into `e`
     /// (the caller then patches kills and places the nosched bits). Throws
     /// std::runtime_error when the values do not fit.
@@ -389,6 +394,7 @@ private:
     std::vector<Inst> insts;
     std::vector<std::vector<CopyEntry>> par_copies;
     std::vector<RegClass> classes;
+    std::vector<uint32_t> temp_only_quads;
     int label_count = 0;
     bool sync_next = false;
 };

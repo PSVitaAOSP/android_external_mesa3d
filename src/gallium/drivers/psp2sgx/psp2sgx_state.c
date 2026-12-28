@@ -131,6 +131,7 @@ create_sampler_state(struct pipe_context *pctx,
    so->has_lod_bias = (bias != GXM_LOD_BIAS_NONE);
    so->lod_lo = lod_level(cso->min_lod, mip, false);
    so->lod_hi = lod_level(cso->max_lod, mip, true);
+   so->max_lod_le_zero = !(cso->max_lod > 0.0f);
    so->compare = cso->compare_mode == PIPE_TEX_COMPARE_R_TO_TEXTURE ?
                  (uint8_t)(cso->compare_func + 1) : 0;
    so->tex3d = SGX_TEX3D_PRESENT |

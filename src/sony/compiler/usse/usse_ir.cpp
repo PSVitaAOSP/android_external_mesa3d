@@ -977,6 +977,7 @@ public:
     bool last_phase_alone = false;                         ///< Builder::last_phase_alone
     std::array<int, 6> scratch_sa{-1, -1, -1, -1, -1, -1}; ///< Builder::scratch_sa
     bool scratch_vertex = false;                           ///< Builder::scratch_vertex
+    std::vector<uint32_t> temp_only_quads;                 ///< Builder::temp_only_quads
     uint32_t peak_live = 0;                                ///< LowerResult::peak_live
     uint32_t peak_at = 0;                                  ///< LowerResult::peak_at
     std::vector<uint16_t> peak_regs;                       ///< LowerResult::peak_regs
@@ -1679,6 +1680,11 @@ void Lowering::MarkBanks() {
         }
         if (inst.op == Op::Sample2D && inst.reg_state && IsVirtual(inst.xreg[0])) {
             intervals[QuadOf(inst.xreg[0])].temp_or_pa = true;
+        }
+    }
+    for (uint32_t q : temp_only_quads) {
+        if (q < intervals.size()) {
+            intervals[q].temp_only = true;
         }
     }
     for (uint32_t q = 0; q < halves.size(); q++) {
@@ -11398,6 +11404,7 @@ LowerResult Builder::Lower(Encoder& e, int level) {
     lowering.last_phase_alone = last_phase_alone;
     lowering.scratch_sa = scratch_sa;
     lowering.scratch_vertex = scratch_vertex;
+    lowering.temp_only_quads = temp_only_quads;
     lowering.occupancy = occupancy;
     return lowering.Run(e, level);
 }

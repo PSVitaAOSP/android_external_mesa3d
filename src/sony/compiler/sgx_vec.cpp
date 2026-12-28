@@ -875,6 +875,8 @@ Tx::Fresh(unsigned comps, bool temp_only, bool unsplit)
       temp_only ? 3u : unsplit ? 4u : (comps <= 1u ? 0u : comps == 2u ? 1u : 2u);
 
    o.quad = NewQuad(bucket);
+   if (temp_only)
+      e.MarkTempOnly(static_cast<uint32_t>(o.quad));
    o.reg = Reg::V(static_cast<uint16_t>(o.quad * 4));
    const unsigned pad = comps == 3 ? 2u : 0u;
    for (unsigned c = 0; c < 4; c++)
@@ -1965,6 +1967,57 @@ Tx::TryAlu16(nir_alu_instr *alu)
                }
             }
          }
+         /* In the then-branch of if (flt/fge(c, x)) or (x, c) with finite c,
+          * x is provably non-NaN because IEEE flt/fge return false on NaN. */
+         auto dom_guard_non_nan = [&](unsigned chan) -> bool {
+            nir_cf_node *child = &alu->instr.block->cf_node;
+            for (nir_cf_node *p = child->parent; p; child = p, p = p->parent) {
+               if (p->type != nir_cf_node_if)
+                  continue;
+               nir_if *nif = nir_cf_node_as_if(p);
+               bool in_then = false;
+               foreach_list_typed(nir_cf_node, it, node, &nif->then_list) {
+                  if (it == child) {
+                     in_then = true;
+                     break;
+                  }
+               }
+               if (!in_then)
+                  continue;
+               nir_instr *ci = nir_def_instr(nif->condition.ssa);
+               if (ci->type != nir_instr_type_alu)
+                  continue;
+               nir_alu_instr *calu = nir_instr_as_alu(ci);
+               if ((calu->op != nir_op_flt && calu->op != nir_op_fge) ||
+                   calu->def.num_components != 1)
+                  continue;
+               for (int side = 0; side < 2; side++) {
+                  nir_const_value *cv = nir_src_as_const_value(calu->src[side].src);
+                  if (!cv)
+                     continue;
+                  const unsigned bs = calu->src[side].src.ssa->bit_size;
+                  if (bs != 16 && bs != 32)
+                     continue;
+                  const float f = (float)nir_const_value_as_float(
+                     cv[calu->src[side].swizzle[0]], bs);
+                  if (!std::isfinite(f))
+                     continue;
+                  const nir_alu_src *xs = &calu->src[1 - side];
+                  if (xs->src.ssa == sd && xs->swizzle[0] == chan)
+                     return true;
+               }
+            }
+            return false;
+         };
+         bool all_dom = true;
+         for (unsigned c = 0; c < n; c++) {
+            if (!dom_guard_non_nan(alu->src[idx].swizzle[c])) {
+               all_dom = false;
+               break;
+            }
+         }
+         if (all_dom)
+            return true;
          return false;
       };
       const bool non_nan = is_non_nan_src(0) && is_non_nan_src(1);
@@ -2151,15 +2204,15 @@ Tx::TryAlu16(nir_alu_instr *alu)
          return true;
       }
       if (dn == 3) {
-         /* Keep normalize() self-dots (fdot3(v, v) feeding frsq) in F32: unnormalized
-          * world-space/inv_model varyings overflow FP16 (>255.9 -> +Inf) or flush below
-          * FP16 min normal (<0.0078 -> 0 -> frsq=Inf -> NaN), turning gl_trex foliage black.
-          * Scoping this to load_input turned gl_trex black and hit a GPU timeout. */
+         /* Keep pure normalize() self-dots (single-use fdot3(v, v) feeding frsq) in F32:
+          * gl_trex's 5 normalize() calls (incl. ts_normal & half_vector) all have a single
+          * frsq use and flush <2^-14 to 0 -> Inf/NaN in F16, whereas gl_alu2's 16 light
+          * fdot3(light_dir, light_dir) ops have 2 uses (attenuation ffma + frsq) and stay F16. */
          const bool is_self = alu->src[0].src.ssa == alu->src[1].src.ssa &&
                               alu->src[0].swizzle[0] == alu->src[1].swizzle[0] &&
                               alu->src[0].swizzle[1] == alu->src[1].swizzle[1] &&
                               alu->src[0].swizzle[2] == alu->src[1].swizzle[2];
-         if (is_self) {
+         if (is_self && list_is_singular(&d->uses)) {
             bool feeds_frsq = false;
             nir_foreach_use(u, d) {
                nir_instr *ui = nir_src_use_instr(u);
@@ -2227,8 +2280,9 @@ Tx::TryAlu16(nir_alu_instr *alu)
    }
    case nir_op_frsq: {
       /* Keep flog2/fexp2/frcp on proven F32 Comp: only VCOMP.RSQ on F16 was HW-verified on
-       * SGX543, and gl_trex pow(0, specular_exponent) in F16 propagates NaN/black pixels. */
-      if (n != 1)
+       * SGX543, and gl_trex pow(0, specular_exponent) in F16 propagates NaN/black pixels.
+       * Also keep frsq in F32 when its input is F32 so VPCK cannot flush tiny F32 dots to 0. */
+      if (n != 1 || !V(alu->src[0].src.ssa).op.f16)
          return false;
       Operand s = AluSrc16(alu, 0, 1);
       if (!s.f16 || s.reg.bank == Bank::Const || s.reg.bank == Bank::Internal || IsConst(s.swz[0]))
@@ -7452,10 +7506,22 @@ Operand
 Tx::BiasLevel(nir_tex_instr *tex)
 {
    Operand bias = Fresh(1, true);
+   Operand src = Value(tex->src[nir_tex_instr_src_index(tex, nir_tex_src_bias)].src.ssa);
 
    FlushWait();
-   StoreOperand(bias.reg, 0x1,
-                Value(tex->src[nir_tex_instr_src_index(tex, nir_tex_src_bias)].src.ssa));
+   /* Non-divergent Cube txb takes hardware SMP lodm=1, which truncates like LOD replace;
+    * add +0.5f when sampling nearest mipmap level (matches textures.md / sgx_nir_cube_lod). */
+   if (tex->sampler_dim == GLSL_SAMPLER_DIM_CUBE &&
+       tex->texture_index < SGX_MAX_SAMPLERS &&
+       (key->tex.mip_nearest & (1u << tex->texture_index))) {
+      const float half = 0.5f;
+      Operand adj = Binary(VecOp::Add, src, ConstVec(&half, 1), 1);
+
+      StoreOperand(bias.reg, 0x1, adj);
+      Unref(adj);
+   } else {
+      StoreOperand(bias.reg, 0x1, src);
+   }
    return bias;
 }
 
