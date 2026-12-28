@@ -140,11 +140,20 @@ sgxv_DestroyEvent(VkDevice _device, VkEvent _event, const VkAllocationCallbacks 
 uint32_t
 sgxv_event_value(struct sgxv_device *dev, struct sgxv_event *event)
 {
+   struct pipe_fence_handle *done = NULL;
+   uint32_t set;
+
+   mtx_lock(&dev->event_lock);
    if (event->fence && dev->pscreen->fence_finish(dev->pscreen, NULL, event->fence, 0)) {
       event->set = event->pending;
-      dev->pscreen->fence_reference(dev->pscreen, &event->fence, NULL);
+      done = event->fence;
+      event->fence = NULL;
    }
-   return event->set;
+   set = event->set;
+   mtx_unlock(&dev->event_lock);
+   if (done)
+      dev->pscreen->fence_reference(dev->pscreen, &done, NULL);
+   return set;
 }
 
 VKAPI_ATTR VkResult VKAPI_CALL
@@ -163,9 +172,18 @@ sgxv_GetEventStatus(VkDevice _device, VkEvent _event)
 static void
 host_set(struct sgxv_device *dev, struct sgxv_event *event, uint32_t value)
 {
+   struct pipe_fence_handle *old;
+
    simple_mtx_lock(&dev->lock);
-   dev->pscreen->fence_reference(dev->pscreen, &event->fence, NULL);
+   mtx_lock(&dev->event_lock);
+   old = event->fence;
+   event->fence = NULL;
    event->set = value;
+   if (value)
+      cnd_broadcast(&dev->event_cnd);
+   mtx_unlock(&dev->event_lock);
+   if (old)
+      dev->pscreen->fence_reference(dev->pscreen, &old, NULL);
    simple_mtx_unlock(&dev->lock);
 }
 

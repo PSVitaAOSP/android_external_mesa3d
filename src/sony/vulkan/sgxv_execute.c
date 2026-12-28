@@ -976,6 +976,17 @@ end_rendering(struct exec *x)
       blit.filter = PIPE_TEX_FILTER_NEAREST;
       x->pctx->blit(x->pctx, &blit);
    }
+   const bool whole = area->offset.x == 0 && area->offset.y == 0 &&
+                      area->extent.width >= x->fb.width && area->extent.height >= x->fb.height;
+   if (whole) {
+      for (uint32_t i = 0; i < ri->colorAttachmentCount; i++) {
+         const VkRenderingAttachmentInfo *a = &ri->pColorAttachments[i];
+         VK_FROM_HANDLE(sgxv_image_view, view, a->imageView);
+
+         if (view && a->storeOp == VK_ATTACHMENT_STORE_OP_DONT_CARE)
+            x->pctx->invalidate_resource(x->pctx, view_plane(view)->res);
+      }
+   }
    if (d && d->imageView)
       zs = sgxv_image_view_from_handle(d->imageView);
    else if (s && s->imageView)
@@ -1035,14 +1046,23 @@ begin_rendering(struct exec *x, const VkRenderingInfo *ri)
    x->pctx->set_framebuffer_state(x->pctx, fb);
    x->dirty_dsa = true;
    x->rendering = ri;
+   /* the clears, scissored to the render area unless it is the whole target */
+   whole = area->offset.x == 0 && area->offset.y == 0 && area->extent.width >= fb->width &&
+           area->extent.height >= fb->height;
+   /* color attachments with LOAD_OP_DONT_CARE over the whole target: skip bg_object load */
+   if (whole) {
+      for (uint32_t i = 0; i < ri->colorAttachmentCount; i++) {
+         const VkRenderingAttachmentInfo *a = &ri->pColorAttachments[i];
+         VK_FROM_HANDLE(sgxv_image_view, view, a->imageView);
+
+         if (view && a->loadOp == VK_ATTACHMENT_LOAD_OP_DONT_CARE)
+            x->pctx->invalidate_resource(x->pctx, view_plane(view)->res);
+      }
+   }
    /* depth and stencil the pass neither loads nor clears: not loaded */
    if (zs && (!x->has_depth || ri->pDepthAttachment->loadOp == VK_ATTACHMENT_LOAD_OP_DONT_CARE) &&
        (!x->has_stencil || ri->pStencilAttachment->loadOp == VK_ATTACHMENT_LOAD_OP_DONT_CARE))
       x->pctx->invalidate_resource(x->pctx, view_plane(zs)->res);
-
-   /* the clears, scissored to the render area unless it is the whole target */
-   whole = area->offset.x == 0 && area->offset.y == 0 && area->extent.width >= fb->width &&
-           area->extent.height >= fb->height;
    const struct pipe_scissor_state sc = {
       .minx = (uint16_t)area->offset.x,
       .miny = (uint16_t)area->offset.y,
@@ -2146,32 +2166,147 @@ copy_query_results(struct exec *x, const struct vk_cmd_copy_query_pool_results *
 
 /* An event a command sets: the value once the work before it has ended (its fence) */
 static void
+apply_dependency_info(struct exec *x, const VkDependencyInfo *dep)
+{
+   const VkAccessFlags2 write_mask =
+      VK_ACCESS_2_SHADER_WRITE_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT |
+      VK_ACCESS_2_MEMORY_WRITE_BIT;
+   const VkAccessFlags2 gpu_write_mask =
+      write_mask | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT |
+      VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT |
+      VK_ACCESS_2_TRANSFER_WRITE_BIT;
+   const VkPipelineStageFlags2 src_3d =
+      VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT |
+      VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT |
+      VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT |
+      VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT |
+      VK_PIPELINE_STAGE_2_TRANSFER_BIT |
+      VK_PIPELINE_STAGE_2_COPY_BIT |
+      VK_PIPELINE_STAGE_2_BLIT_BIT |
+      VK_PIPELINE_STAGE_2_RESOLVE_BIT |
+      VK_PIPELINE_STAGE_2_CLEAR_BIT |
+      VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT |
+      VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT |
+      VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+   const VkPipelineStageFlags2 dst_ta_img_explicit =
+      VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT |
+      VK_PIPELINE_STAGE_2_TESSELLATION_CONTROL_SHADER_BIT |
+      VK_PIPELINE_STAGE_2_TESSELLATION_EVALUATION_SHADER_BIT |
+      VK_PIPELINE_STAGE_2_GEOMETRY_SHADER_BIT |
+      VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT |
+      VK_PIPELINE_STAGE_2_TRANSFER_BIT |
+      VK_PIPELINE_STAGE_2_COPY_BIT |
+      VK_PIPELINE_STAGE_2_BLIT_BIT |
+      VK_PIPELINE_STAGE_2_CLEAR_BIT;
+   const VkPipelineStageFlags2 dst_ta_all =
+      VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT |
+      VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+   const VkPipelineStageFlags2 dst_ta =
+      dst_ta_img_explicit | dst_ta_all |
+      VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT |
+      VK_PIPELINE_STAGE_2_VERTEX_INPUT_BIT |
+      VK_PIPELINE_STAGE_2_VERTEX_ATTRIBUTE_INPUT_BIT |
+      VK_PIPELINE_STAGE_2_INDEX_INPUT_BIT;
+   bool flush_writes = false;
+   bool wait_3d_for_ta = false;
+   bool wait_3d_for_ta_img = false;
+
+   for (uint32_t i = 0; i < dep->memoryBarrierCount; i++) {
+      const VkMemoryBarrier2 *b = &dep->pMemoryBarriers[i];
+      if (b->srcAccessMask & write_mask)
+         flush_writes = true;
+      if ((b->srcStageMask & src_3d) && (b->dstStageMask & dst_ta) &&
+          ((b->srcAccessMask & gpu_write_mask) ||
+           (b->dstAccessMask & gpu_write_mask)))
+         wait_3d_for_ta = true;
+   }
+   for (uint32_t i = 0; i < dep->bufferMemoryBarrierCount; i++) {
+      const VkBufferMemoryBarrier2 *b = &dep->pBufferMemoryBarriers[i];
+      if (b->srcAccessMask & write_mask)
+         flush_writes = true;
+      if ((b->srcStageMask & src_3d) && (b->dstStageMask & dst_ta) &&
+          ((b->srcAccessMask & gpu_write_mask) ||
+           (b->dstAccessMask & gpu_write_mask)))
+         wait_3d_for_ta = true;
+   }
+   for (uint32_t i = 0; i < dep->imageMemoryBarrierCount; i++) {
+      const VkImageMemoryBarrier2 *b = &dep->pImageMemoryBarriers[i];
+      if (b->srcAccessMask & write_mask)
+         flush_writes = true;
+      if ((b->srcStageMask & src_3d) &&
+          ((b->srcAccessMask & gpu_write_mask) ||
+           (b->dstAccessMask & gpu_write_mask) ||
+           b->oldLayout != b->newLayout)) {
+         if (b->dstStageMask & dst_ta_img_explicit)
+            wait_3d_for_ta = true;
+         else if (b->dstStageMask & dst_ta_all)
+            wait_3d_for_ta_img = true;
+      }
+   }
+   if (flush_writes)
+      x->pctx->memory_barrier(x->pctx, ~0u);
+   if (wait_3d_for_ta || wait_3d_for_ta_img) {
+      struct psp2sgx_context *pctx = psp2sgx_context(x->pctx);
+      if (pctx->job)
+         psp2sgx_flush(pctx, NULL);
+      if (wait_3d_for_ta)
+         pctx->next_ta_wait_3d = true;
+      else
+         pctx->next_ta_wait_3d_img = true;
+   }
+}
+
+static void
 set_event(struct exec *x, VkEvent _event, uint32_t value)
 {
    VK_FROM_HANDLE(sgxv_event, event, _event);
    struct pipe_screen *screen = x->dev->pscreen;
-   struct pipe_fence_handle *fence = NULL;
+   struct pipe_fence_handle *fence = NULL, *old;
 
    x->pctx->flush(x->pctx, &fence, 0);
-   screen->fence_reference(screen, &event->fence, NULL);
+   mtx_lock(&x->dev->event_lock);
+   old = event->fence;
    if (fence) {
       event->fence = fence;
       event->pending = value;
    } else {
+      event->fence = NULL;
       event->set = value;
    }
+   if (value)
+      cnd_broadcast(&x->dev->event_cnd);
+   mtx_unlock(&x->dev->event_lock);
+   if (old)
+      screen->fence_reference(screen, &old, NULL);
 }
 
 /* A wait: events set by earlier commands are ordered before it (the queue's jobs end in
- * order), and so are the host's set before the submit */
+ * order); events not yet set wait on event_cnd without holding dev->lock so the host thread
+ * can call vkSetEvent() after vkQueueSubmit() returns (submit thread enabled on queues). */
 static VkResult
 wait_events(struct exec *x, const struct vk_cmd_wait_events2 *c)
 {
    for (uint32_t i = 0; i < c->event_count; i++) {
       VK_FROM_HANDLE(sgxv_event, event, c->events[i]);
 
-      if (!event->fence && !event->set)
-         return unsupported("waits on events the host sets after the submit");
+      mtx_lock(&x->dev->event_lock);
+      if (!(event->fence ? event->pending : event->set)) {
+         mtx_unlock(&x->dev->event_lock);
+         if (psp2sgx_context(x->pctx)->job)
+            psp2sgx_flush(psp2sgx_context(x->pctx), NULL);
+         /* Acquire event_lock before releasing dev->lock so host_set() cannot slip
+          * between the state check and cnd_wait() (lock order: dev->lock -> event_lock). */
+         mtx_lock(&x->dev->event_lock);
+         simple_mtx_unlock(&x->dev->lock);
+         while (!(event->fence ? event->pending : event->set))
+            cnd_wait(&x->dev->event_cnd, &x->dev->event_lock);
+         mtx_unlock(&x->dev->event_lock);
+         simple_mtx_lock(&x->dev->lock);
+      } else {
+         mtx_unlock(&x->dev->event_lock);
+      }
+      if (c->dependency_infos)
+         apply_dependency_info(x, &c->dependency_infos[i]);
    }
    return VK_SUCCESS;
 }
@@ -2334,12 +2469,27 @@ replay(struct exec *x, struct sgxv_cmd_buffer *cmd)
          const VkCopyBufferInfo2 *c = e->u.copy_buffer2.copy_buffer_info;
          VK_FROM_HANDLE(sgxv_buffer, src, c->srcBuffer);
          VK_FROM_HANDLE(sgxv_buffer, dst, c->dstBuffer);
+         struct psp2sgx_buffer_copy_region regs[32];
+         bool used_gpu = false;
 
-         mark_buffer_gpu_written(dst);
-         for (uint32_t i = 0; i < c->regionCount; i++)
-            copy_buffer(x, dst->mem->buffer, dst->offset + c->pRegions[i].dstOffset,
-                        src->mem->buffer, src->offset + c->pRegions[i].srcOffset,
-                        c->pRegions[i].size);
+         for (uint32_t base = 0; base < c->regionCount; base += ARRAY_SIZE(regs)) {
+            const uint32_t n = MIN2(c->regionCount - base, ARRAY_SIZE(regs));
+            bool chunk_gpu = false;
+
+            for (uint32_t i = 0; i < n; i++) {
+               regs[i].dst_offset = (uint32_t)(dst->offset + c->pRegions[base + i].dstOffset);
+               regs[i].src_offset = (uint32_t)(src->offset + c->pRegions[base + i].srcOffset);
+               regs[i].size = (uint32_t)c->pRegions[base + i].size;
+            }
+            if (!psp2sgx_copy_buffer_regions(psp2sgx_context(x->pctx),
+                                             psp2sgx_resource(dst->mem->buffer),
+                                             psp2sgx_resource(src->mem->buffer),
+                                             regs, n, &chunk_gpu))
+               mesa_loge("psp2sgx: a buffer copy refused by the kernel");
+            used_gpu |= chunk_gpu;
+         }
+         if (used_gpu)
+            mark_buffer_gpu_written(dst);
          break;
       }
       case VK_CMD_COPY_BUFFER_TO_IMAGE2: {
@@ -2437,96 +2587,9 @@ replay(struct exec *x, struct sgxv_cmd_buffer *cmd)
       case VK_CMD_WAIT_EVENTS2:
          result = wait_events(x, &e->u.wait_events2);
          break;
-      case VK_CMD_PIPELINE_BARRIER2: {
-         const VkDependencyInfo *dep = e->u.pipeline_barrier2.dependency_info;
-         const VkAccessFlags2 write_mask =
-            VK_ACCESS_2_SHADER_WRITE_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT |
-            VK_ACCESS_2_MEMORY_WRITE_BIT;
-         const VkAccessFlags2 gpu_write_mask =
-            write_mask | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT |
-            VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT |
-            VK_ACCESS_2_TRANSFER_WRITE_BIT;
-         const VkPipelineStageFlags2 src_3d =
-            VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT |
-            VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT |
-            VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT |
-            VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT |
-            VK_PIPELINE_STAGE_2_TRANSFER_BIT |
-            VK_PIPELINE_STAGE_2_COPY_BIT |
-            VK_PIPELINE_STAGE_2_BLIT_BIT |
-            VK_PIPELINE_STAGE_2_RESOLVE_BIT |
-            VK_PIPELINE_STAGE_2_CLEAR_BIT |
-            VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT |
-            VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT |
-            VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
-         const VkPipelineStageFlags2 dst_ta_img_explicit =
-            VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT |
-            VK_PIPELINE_STAGE_2_TESSELLATION_CONTROL_SHADER_BIT |
-            VK_PIPELINE_STAGE_2_TESSELLATION_EVALUATION_SHADER_BIT |
-            VK_PIPELINE_STAGE_2_GEOMETRY_SHADER_BIT |
-            VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT |
-            VK_PIPELINE_STAGE_2_TRANSFER_BIT |
-            VK_PIPELINE_STAGE_2_COPY_BIT |
-            VK_PIPELINE_STAGE_2_BLIT_BIT |
-            VK_PIPELINE_STAGE_2_CLEAR_BIT;
-         const VkPipelineStageFlags2 dst_ta_all =
-            VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT |
-            VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
-         const VkPipelineStageFlags2 dst_ta =
-            dst_ta_img_explicit | dst_ta_all |
-            VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT |
-            VK_PIPELINE_STAGE_2_VERTEX_INPUT_BIT |
-            VK_PIPELINE_STAGE_2_VERTEX_ATTRIBUTE_INPUT_BIT |
-            VK_PIPELINE_STAGE_2_INDEX_INPUT_BIT;
-         bool flush_writes = false;
-         bool wait_3d_for_ta = false;
-         bool wait_3d_for_ta_img = false;
-
-         for (uint32_t i = 0; i < dep->memoryBarrierCount; i++) {
-            const VkMemoryBarrier2 *b = &dep->pMemoryBarriers[i];
-            if (b->srcAccessMask & write_mask)
-               flush_writes = true;
-            if ((b->srcStageMask & src_3d) && (b->dstStageMask & dst_ta) &&
-                ((b->srcAccessMask & gpu_write_mask) ||
-                 (b->dstAccessMask & gpu_write_mask)))
-               wait_3d_for_ta = true;
-         }
-         for (uint32_t i = 0; i < dep->bufferMemoryBarrierCount; i++) {
-            const VkBufferMemoryBarrier2 *b = &dep->pBufferMemoryBarriers[i];
-            if (b->srcAccessMask & write_mask)
-               flush_writes = true;
-            if ((b->srcStageMask & src_3d) && (b->dstStageMask & dst_ta) &&
-                ((b->srcAccessMask & gpu_write_mask) ||
-                 (b->dstAccessMask & gpu_write_mask)))
-               wait_3d_for_ta = true;
-         }
-         for (uint32_t i = 0; i < dep->imageMemoryBarrierCount; i++) {
-            const VkImageMemoryBarrier2 *b = &dep->pImageMemoryBarriers[i];
-            if (b->srcAccessMask & write_mask)
-               flush_writes = true;
-            if ((b->srcStageMask & src_3d) &&
-                ((b->srcAccessMask & gpu_write_mask) ||
-                 (b->dstAccessMask & gpu_write_mask) ||
-                 b->oldLayout != b->newLayout)) {
-               if (b->dstStageMask & dst_ta_img_explicit)
-                  wait_3d_for_ta = true;
-               else if (b->dstStageMask & dst_ta_all)
-                  wait_3d_for_ta_img = true;
-            }
-         }
-         if (flush_writes)
-            x->pctx->memory_barrier(x->pctx, ~0u);
-         if (wait_3d_for_ta || wait_3d_for_ta_img) {
-            struct psp2sgx_context *pctx = psp2sgx_context(x->pctx);
-            if (pctx->job)
-               psp2sgx_flush(pctx, NULL);
-            if (wait_3d_for_ta)
-               pctx->next_ta_wait_3d = true;
-            else
-               pctx->next_ta_wait_3d_img = true;
-         }
+      case VK_CMD_PIPELINE_BARRIER2:
+         apply_dependency_info(x, e->u.pipeline_barrier2.dependency_info);
          break;
-      }
       case VK_CMD_WRITE_TIMESTAMP2:
          /* timestampValidBits == 0; treat as no-op instead of failing the submit. */
          break;

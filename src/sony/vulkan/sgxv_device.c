@@ -177,7 +177,10 @@ sgxv_CreateDevice(VkPhysicalDevice physicalDevice, const VkDeviceCreateInfo *pCr
       return result;
    }
    dev->vk.command_buffer_ops = &sgxv_cmd_buffer_ops;
+   vk_device_enable_threaded_submit(&dev->vk);
    simple_mtx_init(&dev->lock, mtx_plain);
+   mtx_init(&dev->event_lock, mtx_plain);
+   cnd_init(&dev->event_cnd);
    list_inithead(&dev->pipelines);
 
    fd = open(pdev->path, O_RDWR | O_CLOEXEC);
@@ -225,6 +228,8 @@ fail_queues:
 fail_screen:
    dev->pscreen->destroy(dev->pscreen);
 fail_init:
+   cnd_destroy(&dev->event_cnd);
+   mtx_destroy(&dev->event_lock);
    simple_mtx_destroy(&dev->lock);
    vk_device_finish(&dev->vk);
    vk_free(&dev->vk.alloc, dev);
@@ -258,6 +263,8 @@ sgxv_DestroyDevice(VkDevice _device, const VkAllocationCallbacks *pAllocator)
    }
    dev->pctx->destroy(dev->pctx);
    dev->pscreen->destroy(dev->pscreen);
+   cnd_destroy(&dev->event_cnd);
+   mtx_destroy(&dev->event_lock);
    simple_mtx_destroy(&dev->lock);
    vk_device_finish(&dev->vk);
    vk_free(&dev->vk.alloc, dev);
@@ -738,6 +745,11 @@ sgxv_queue_init(struct sgxv_device *dev, struct sgxv_queue *queue,
    if (result != VK_SUCCESS)
       return result;
    queue->vk.driver_submit = sgxv_queue_submit;
+   result = vk_queue_enable_submit_thread(&queue->vk);
+   if (result != VK_SUCCESS) {
+      vk_queue_finish(&queue->vk);
+      return result;
+   }
    return VK_SUCCESS;
 }
 

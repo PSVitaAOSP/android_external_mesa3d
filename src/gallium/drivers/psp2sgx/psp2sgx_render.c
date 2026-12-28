@@ -908,17 +908,27 @@ psp2sgx_job_draw(struct psp2sgx_job *job, const struct psp2sgx_draw *d)
    const uint32_t clip0 = 2u << 30 | (l & 0xff) << 16 | (r & 0xff);
    const uint32_t clip1 = (t & 0xff) << 16 | (bt & 0xff);
    const uint32_t mte_ctrl = MTECTRL_WCLAMPEN | cull;
+   const uint32_t dms_word =
+      psp2sgx_pixel_dms(fs_pa, fs->pixel_temps, fs_sa_regs) | pds_msbs(fs_sec, fs_prim);
+   const uint32_t outselects =
+      (4 + vs->num_varying_words + (vs->writes_psiz ? 1 : 0)) << 24 |
+      OUTSELECTS_WPRESENT | (vs->writes_psiz ? OUTSELECTS_SIZE : 0);
+   uint32_t texsize = 0;
+   for (k = 0; k < vs->num_varyings; k++)            /* UV or UVST */
+      texsize |= (vs->varyings[k].components == 2 ? 1u : 7u) << (3 * k);
 
    if (job->has_last_state &&
-       job->last_state_vs == d->vs && job->last_state_fs == d->fs &&
        job->last_state_fs_sec == fs_sec && job->last_state_fs_prim == fs_prim &&
        job->last_state_fs_sec_units == fs_sec_units &&
        job->last_state_fs_prim_units == fs_prim_units &&
        job->last_state[1] == isp_a && job->last_state[2] == isp_b &&
        job->last_state[3] == isp_c && job->last_state[4] == isp_a_back &&
        job->last_state[6] == isp_c_back &&
+       job->last_state[8] == dms_word &&
        job->last_state[10] == clip0 && job->last_state[11] == clip1 &&
+       job->last_state[19] == outselects &&
        job->last_state[21] == mte_ctrl &&
+       job->last_state[22] == texsize &&
        job->last_state[12] == fui_(d->viewport_translate[0]) &&
        job->last_state[13] == fui_(d->viewport_scale[0]) &&
        job->last_state[14] == fui_(d->viewport_translate[1]) &&
@@ -937,8 +947,7 @@ psp2sgx_job_draw(struct psp2sgx_job *job, const struct psp2sgx_draw *d)
       state[i++] = isp_b;
       state[i++] = isp_c_back;
       state[i++] = pds_ptr(fs_sec, fs_sec_units);
-      state[i++] = psp2sgx_pixel_dms(fs_pa, fs->pixel_temps, fs_sa_regs) |
-                   pds_msbs(fs_sec, fs_prim);
+      state[i++] = dms_word;
       state[i++] = pds_ptr(fs_prim, fs_prim_units);
       /* region clip: draw only inside the tiles l..r x t..bt (b: OUTSIDE
        * mode).  Tile-granular: the pixel-exact scissor is not done yet (c) */
@@ -952,17 +961,10 @@ psp2sgx_job_draw(struct psp2sgx_job *job, const struct psp2sgx_draw *d)
       state[i++] = fui_(d->viewport_scale[2]);
       state[i++] = 0;                                      /* WRAP */
       /* position and a texture coordinate set per varying, of its words */
-      state[i++] = (4 + vs->num_varying_words + (vs->writes_psiz ? 1 : 0)) << 24 |
-                   OUTSELECTS_WPRESENT | (vs->writes_psiz ? OUTSELECTS_SIZE : 0);
+      state[i++] = outselects;
       state[i++] = 0x3727c5ac;                             /* WCLAMP 1e-5 (a) */
       state[i++] = mte_ctrl;                               /* (a) */
-      {
-         uint32_t texsize = 0;
-
-         for (k = 0; k < vs->num_varyings; k++)            /* UV or UVST */
-            texsize |= (vs->varyings[k].components == 2 ? 1u : 7u) << (3 * k);
-         state[i++] = texsize;
-      }
+      state[i++] = texsize;
       state[i++] = 0;                                      /* TEXFLOAT: F32 */
       assert(i == STATE_WORDS);
 
@@ -992,8 +994,6 @@ psp2sgx_job_draw(struct psp2sgx_job *job, const struct psp2sgx_draw *d)
          }
       }
       if (job->has_last_state) {
-         job->last_state_vs = d->vs;
-         job->last_state_fs = d->fs;
          job->last_state_fs_sec = fs_sec;
          job->last_state_fs_prim = fs_prim;
          job->last_state_fs_sec_units = fs_sec_units;

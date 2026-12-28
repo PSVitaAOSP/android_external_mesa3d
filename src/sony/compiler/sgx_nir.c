@@ -505,11 +505,13 @@ is_uniform_expr(nir_def *d)
 static bool
 fold_gxp_affine_fma_instr(nir_builder *b, nir_alu_instr *alu, void *data)
 {
+   const bool full = data != NULL;
+
    if (nir_alu_instr_is_exact(alu) || alu->def.bit_size != 32 || alu->def.num_components != 1)
       return false;
 
    /* Helper: unwrap fneg(y) inside a scalar constant-multiplied FMA so src0 stays unnegated
-    * (vmad2 rejects Mod::Neg on src0). */
+    * (vmad2 rejects Mod::Neg on src0). 100% IEEE-754 bit-exact. */
    if (alu->op == nir_op_ffma) {
       for (unsigned ci = 0; ci < 2; ci++) {
          float c;
@@ -533,7 +535,7 @@ fold_gxp_affine_fma_instr(nir_builder *b, nir_alu_instr *alu, void *data)
       }
    }
 
-   if (alu->op == nir_op_fmul) {
+   if (full && alu->op == nir_op_fmul) {
       for (unsigned ci = 0; ci < 2; ci++) {
          float c;
          if (!is_scalar_f32_const(&alu->src[ci], &c))
@@ -608,7 +610,7 @@ fold_gxp_affine_fma_instr(nir_builder *b, nir_alu_instr *alu, void *data)
       return false;
    }
 
-   if (alu->op == nir_op_fadd) {
+   if (full && alu->op == nir_op_fadd) {
       for (unsigned di = 0; di < 2; di++) {
          float dv;
          if (!is_scalar_f32_const(&alu->src[di], &dv))
@@ -637,7 +639,7 @@ fold_gxp_affine_fma_instr(nir_builder *b, nir_alu_instr *alu, void *data)
       return false;
    }
 
-   if (alu->op == nir_op_ffma) {
+   if (full && alu->op == nir_op_ffma) {
       float dv;
       if (is_scalar_f32_const(&alu->src[2], &dv)) {
          for (unsigned ci = 0; ci < 2; ci++) {
@@ -789,6 +791,13 @@ fold_gxp_affine_fma_instr(nir_builder *b, nir_alu_instr *alu, void *data)
 
 static bool
 fold_gxp_affine_fma(nir_shader *s)
+{
+   return nir_shader_alu_pass(s, fold_gxp_affine_fma_instr, nir_metadata_control_flow,
+                              (void *)(uintptr_t)1);
+}
+
+static bool
+fold_safe_affine_fma(nir_shader *s)
 {
    return nir_shader_alu_pass(s, fold_gxp_affine_fma_instr, nir_metadata_control_flow, NULL);
 }
@@ -1440,6 +1449,8 @@ optimize(nir_shader *s, bool gxp_mode)
       NIR_PASS(progress, s, scalarize_splat_alu);
       if (gxp_mode) {
          NIR_PASS(progress, s, fold_gxp_affine_fma);
+      } else {
+         NIR_PASS(progress, s, fold_safe_affine_fma);
       }
       NIR_PASS(progress, s, fold_known_bits);
       NIR_PASS(progress, s, nir_opt_constant_folding);

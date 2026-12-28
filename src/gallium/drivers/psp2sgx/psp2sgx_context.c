@@ -48,7 +48,7 @@ psp2sgx_next_syncobj(struct psp2sgx_context *ctx)
 {
    if (!ctx->has_syncobjs)
       return 0;
-   return ctx->syncobjs[ctx->syncobj_next++ & (PSP2SGX_SYNCOBJ_RING - 1)];
+   return ctx->syncobjs[ctx->syncobj_next & (PSP2SGX_SYNCOBJ_RING - 1)];
 }
 
 void

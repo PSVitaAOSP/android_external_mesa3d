@@ -174,6 +174,18 @@ struct pipe_resource *psp2sgx_etc_shadow(struct psp2sgx_context *ctx,
 bool psp2sgx_blocks_twiddle(struct psp2sgx_context *ctx, struct psp2sgx_resource *rsc,
                           unsigned level, unsigned layer, struct psp2sgx_resource *lin);
 
+struct psp2sgx_buffer_copy_region {
+   uint32_t dst_offset;
+   uint32_t src_offset;
+   uint32_t size;
+};
+
+bool psp2sgx_copy_buffer_regions(struct psp2sgx_context *ctx,
+                                 struct psp2sgx_resource *dst,
+                                 struct psp2sgx_resource *src,
+                                 const struct psp2sgx_buffer_copy_region *regions,
+                                 unsigned count, bool *used_gpu);
+
 void psp2sgx_resource_screen_init(struct pipe_screen *pscreen);
 /* Resources in a BO the caller made, at an offset (sgxv's images, and buffers at 0): the
  * layout of one (the bytes it takes; per level its first byte, row stride and layer stride),

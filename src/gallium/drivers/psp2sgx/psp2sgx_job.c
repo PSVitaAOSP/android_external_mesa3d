@@ -343,6 +343,8 @@ psp2sgx_job_submit(struct psp2sgx_context *ctx, struct psp2sgx_job *job,
       } else {
          submitted = true;
          ctx->submit_seq++;
+         if (out_sync)
+            ctx->syncobj_next++;
          if (submit.flags & PSP2SGX_SUBMIT_FENCE_FD_OUT)
             fd = submit.fence_fd;
          else if (out_sync)

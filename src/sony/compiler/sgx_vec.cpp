@@ -4591,6 +4591,37 @@ Tx::Alu(nir_alu_instr *alu)
          const_to_sa(b);
          const_to_sa(c);
       }
+      if (n <= 2 && vmad2_src0_ok(a) && b.mod == Mod::None && c.mod == Mod::None) {
+         auto mad2_ok = [&](const Operand &o, Src &out) -> bool {
+            if (o.reg.bank == Bank::Const || o.reg.bank == Bank::Internal || (o.reg.n & 1u) != 0)
+               return false;
+            const Ch c0 = o.swz[0];
+            if (c0 > Ch::W)
+               return false;
+            if (n == 1) {
+               const Reg pair = PairOf(o.reg, c0);
+               const Ch ch = (static_cast<unsigned>(c0) & 1u) ? Ch::Y : Ch::X;
+               out = Src{pair, {ch, ch, ch, ch}, o.mod};
+               return true;
+            }
+            const Ch c1 = o.swz[1];
+            if (c1 > Ch::W ||
+                (static_cast<unsigned>(c0) >> 1) != (static_cast<unsigned>(c1) >> 1))
+               return false;
+            const Ch l0 = (static_cast<unsigned>(c0) & 1u) ? Ch::Y : Ch::X;
+            const Ch l1 = (static_cast<unsigned>(c1) & 1u) ? Ch::Y : Ch::X;
+            if (l0 == Ch::Y && l1 == Ch::X)
+               return false;
+            out = Src{PairOf(o.reg, c0), {l0, l1, l0, l1}, o.mod};
+            return true;
+         };
+         Src sa2, sb2, sc2;
+         if (mad2_ok(a, sa2) && mad2_ok(b, sb2) && mad2_ok(c, sc2)) {
+            r = Fresh(n);
+            e.Mad2({Pair(r.reg, 0), mask}, sa2, sb2, sc2);
+            break;
+         }
+      }
       const Src sb = Materialize(I0, b);
       const Src sc = Materialize(I1, c);
       /* the multiply-add's first source only has the table swizzles */
@@ -4609,17 +4640,52 @@ Tx::Alu(nir_alu_instr *alu)
 
       a = AluSrc(alu, 0, w);
       b = AluSrc(alu, 1, w);
-      if (w == 2) {
-         /* a three-wide dot whose third lane is 0 in both sources (-0 and
-          * |0| are 0): 0 times the second source's repeated x is NaN where
-          * that x is infinite (dEQP precision length, distance) */
-         a.swz[2] = Ch::Zero;
-         b.swz[2] = Ch::Zero;
-      }
-      const Src sb = Materialize(I1, b);
+      if (key->gxp_mode) {
+         if (w == 2) {
+            /* a three-wide dot whose third lane is 0 in both sources (-0 and
+             * |0| are 0): 0 times the second source's repeated x is NaN where
+             * that x is infinite (dEQP precision length, distance) */
+            a.swz[2] = Ch::Zero;
+            b.swz[2] = Ch::Zero;
+         }
+         const Src sb = Materialize(I1, b);
 
-      r = Fresh(1);
-      e.Dot({Pair(r.reg, 0), 0x1}, Direct(a), sb, w == 4);
+         r = Fresh(1);
+         e.Dot({Pair(r.reg, 0), 0x1}, Direct(a), sb, w == 4);
+         break;
+      }
+      /* SGX543 F32 VDP3/VDP4 truncates intermediate mantissas when aligning
+       * term exponents, violating GLES3 precision.dot on near-cancellation and
+       * extreme-exponent inputs. Lower to Mul + Add in F32 (also dual-issue friendly). */
+      Operand p = Binary(VecOp::Mul, a, b, w);
+      if (w == 2) {
+         Operand px = p, py = p;
+         px.swz = XXXX;
+         py.swz = YYYY;
+         r = Binary(VecOp::Add, px, py, 1);
+         Unref(p);
+      } else if (w == 3) {
+         Operand px = p, py = p, pz = p;
+         px.swz = XXXX;
+         py.swz = YYYY;
+         pz.swz = ZZZZ;
+         Operand s0 = Binary(VecOp::Add, px, py, 1);
+         r = Binary(VecOp::Add, s0, pz, 1);
+         Unref(s0);
+         Unref(p);
+      } else {
+         Operand px = p, py = p, pz = p, pw = p;
+         px.swz = XXXX;
+         py.swz = YYYY;
+         pz.swz = ZZZZ;
+         pw.swz = WWWW;
+         Operand s0 = Binary(VecOp::Add, px, py, 1);
+         Operand s1 = Binary(VecOp::Add, s0, pz, 1);
+         r = Binary(VecOp::Add, s1, pw, 1);
+         Unref(s1);
+         Unref(s0);
+         Unref(p);
+      }
       break;
    }
 
@@ -10871,7 +10937,9 @@ Tx::EmitSecondary()
             const uint8_t bit = static_cast<uint8_t>(1u << so.f16_lane);
             if (v.f16) {
                const Ch ch = v.swz[0];
-               e.Vec16(VecOp::Add, {dst, 0x3}, {v.reg, {ch, ch, ch, ch}, v.mod},
+               const Reg sreg = v.reg.bank == Bank::Const ? Reg::C(0) : Pair(v.reg, 0);
+               const uint8_t rm = (bit & 0x3u) ? 1u : 2u;
+               e.Vec16(VecOp::Add, {dst, rm}, {sreg, {ch, ch, ch, ch}, v.mod},
                        {Reg::C(0), XXXX}, Pred::None, false, bit);
             } else if (v.mod != Mod::None || IsConst(v.swz[0]) ||
                        v.reg.bank == Bank::Const || v.reg.bank == Bank::Internal) {
@@ -11188,7 +11256,7 @@ Tx::Run()
       has_kill = true;
    }
    if (std::any_of(uniform_mem + 32, uniform_mem + 256, [](bool m) { return m; }) ||
-       sh->num_mem_literals > 32u || ubo_const_far) {
+       sh->num_mem_literals > 32u || ubo_const_far || tex_mem) {
       /* the loads at constant offsets > 508 bytes (MemLoad) multiply it by their rows,
        * for the whole program: defined here, before any branch */
       sixteen = Fresh(1);

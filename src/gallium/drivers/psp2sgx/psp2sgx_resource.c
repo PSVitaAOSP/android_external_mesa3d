@@ -700,14 +700,29 @@ psp2sgx_blocks_twiddle(struct psp2sgx_context *ctx, struct psp2sgx_resource *rsc
 
       return psp2sgx_ptla_copy(ctx, 4, &dst, 0, 0, &src, 0, 0, 1, Y);
    }
+   struct psp2sgx_ptla_blit blits[28];
+   unsigned nb = 0;
    for (unsigned k = 0; ok && k < squares; k++) {
-      const struct psp2sgx_ptla_surface dst = {
-         rsc->bo, base + k * side * side * 4, side * 4, PSP2SGX_PTLA_TWIDDLED,
+      blits[nb++] = (struct psp2sgx_ptla_blit) {
+         .dst_offset = base + k * side * side * 4,
+         .dst_stride = side * 4,
+         .dst_layout = PSP2SGX_PTLA_TWIDDLED,
+         .dx = 0, .dy = 0,
+         .src_offset = lin->offset[0],
+         .src_stride = lin->stride[0],
+         .src_layout = PSP2SGX_PTLA_STRIDED,
+         .sx = X > Y ? k * side : 0,
+         .sy = X > Y ? 0 : k * side,
+         .w = side, .h = side,
+         .cpp = 4,
       };
-
-      ok = psp2sgx_ptla_copy(ctx, 4, &dst, 0, 0, &src, X > Y ? k * side : 0,
-                             X > Y ? 0 : k * side, side, side);
+      if (nb == ARRAY_SIZE(blits)) {
+         ok = psp2sgx_ptla_copy_batch(ctx, rsc->bo, lin->bo, blits, nb);
+         nb = 0;
+      }
    }
+   if (ok && nb)
+      ok = psp2sgx_ptla_copy_batch(ctx, rsc->bo, lin->bo, blits, nb);
    return ok;
 }
 
@@ -1056,27 +1071,87 @@ ptla_texels(const struct psp2sgx_resource *rsc)
           !util_format_is_compressed(rsc->base.format);
 }
 
-/* bytes of one buffer into another on the 2D unit: rows of 2048 texels of 4, 2 or 1 bytes,
- * the surfaces' starts on words (a byte's or half-word's place in its word as x) */
-static bool
-copy_buffer(struct psp2sgx_context *ctx, struct psp2sgx_resource *dst, unsigned dstx,
-            struct psp2sgx_resource *src, unsigned srcx, unsigned bytes)
+/* Copy one or more buffer regions via direct CPU memmove (when small and both BOs
+ * are idle) or batched PTLA TRANSFER submits (avoiding per-region serial GPU drains). */
+bool
+psp2sgx_copy_buffer_regions(struct psp2sgx_context *ctx,
+                            struct psp2sgx_resource *dst,
+                            struct psp2sgx_resource *src,
+                            const struct psp2sgx_buffer_copy_region *regions,
+                            unsigned count, bool *used_gpu)
 {
-   const unsigned all = dstx | srcx | bytes;
-   const unsigned cpp = !(all & 3) ? 4 : !(all & 1) ? 2 : 1, row = 2048;
-   unsigned n = bytes / cpp, done = 0;
+   uint64_t total = 0;
 
-   while (n) {
-      const unsigned rows = MIN2(n / row, 4096), w = rows ? row : n, h = rows ? rows : 1;
-      const unsigned d = dstx + done * cpp, sx = srcx + done * cpp;
-      const struct psp2sgx_ptla_surface ds = { dst->bo, d & ~3u, row * cpp, PSP2SGX_PTLA_STRIDED };
-      const struct psp2sgx_ptla_surface ss = { src->bo, sx & ~3u, row * cpp, PSP2SGX_PTLA_STRIDED };
+   if (used_gpu)
+      *used_gpu = false;
+   for (unsigned i = 0; i < count; i++)
+      total += regions[i].size;
+   if (!total)
+      return true;
 
-      if (!psp2sgx_ptla_copy(ctx, cpp, &ds, (d & 3) / cpp, 0, &ss, (sx & 3) / cpp, 0, w, h))
-         return false;
-      done += w * h;
-      n -= w * h;
+   if (total <= 65536 &&
+       !(ctx->job && (psp2sgx_job_uses_bo(ctx->job, dst->bo, false) ||
+                      psp2sgx_job_uses_bo(ctx->job, src->bo, true))) &&
+       psp2sgx_bo_wait(dst->bo, PSP2SGX_BO_WAIT_WRITE, 0) &&
+       (dst->bo == src->bo || psp2sgx_bo_wait(src->bo, PSP2SGX_BO_WAIT_READ, 0))) {
+      uint8_t *dmap = psp2sgx_bo_map(dst->bo);
+      uint8_t *smap = dst->bo == src->bo ? dmap : psp2sgx_bo_map(src->bo);
+
+      if (dmap && smap) {
+         for (unsigned i = 0; i < count; i++) {
+            if (regions[i].size)
+               memmove(dmap + regions[i].dst_offset, smap + regions[i].src_offset,
+                       regions[i].size);
+         }
+         ctx->dirty_sa[0] = ctx->dirty_sa[1] = true;
+         return true;
+      }
    }
+
+   struct psp2sgx_ptla_blit blits[28];
+   unsigned nb = 0;
+   const unsigned row = 2048;
+
+   for (unsigned i = 0; i < count; i++) {
+      const unsigned dstx = regions[i].dst_offset;
+      const unsigned srcx = regions[i].src_offset;
+      const unsigned bytes = regions[i].size;
+      if (!bytes)
+         continue;
+      const unsigned all = dstx | srcx | bytes;
+      const unsigned cpp = !(all & 3) ? 4 : !(all & 1) ? 2 : 1;
+      unsigned n = bytes / cpp, done = 0;
+
+      while (n) {
+         const unsigned rows = MIN2(n / row, 4096), w = rows ? row : n, h = rows ? rows : 1;
+         const unsigned d = dstx + done * cpp, sx = srcx + done * cpp;
+
+         blits[nb++] = (struct psp2sgx_ptla_blit) {
+            .dst_offset = d & ~3u,
+            .dst_stride = row * cpp,
+            .dst_layout = PSP2SGX_PTLA_STRIDED,
+            .dx = (d & 3) / cpp, .dy = 0,
+            .src_offset = sx & ~3u,
+            .src_stride = row * cpp,
+            .src_layout = PSP2SGX_PTLA_STRIDED,
+            .sx = (sx & 3) / cpp, .sy = 0,
+            .w = w, .h = h,
+            .cpp = cpp,
+         };
+         if (nb == ARRAY_SIZE(blits)) {
+            if (!psp2sgx_ptla_copy_batch(ctx, dst->bo, src->bo, blits, nb))
+               return false;
+            nb = 0;
+         }
+         done += w * h;
+         n -= w * h;
+      }
+   }
+   if (nb && !psp2sgx_ptla_copy_batch(ctx, dst->bo, src->bo, blits, nb))
+      return false;
+   if (used_gpu)
+      *used_gpu = true;
+   ctx->dirty_sa[0] = ctx->dirty_sa[1] = true;
    return true;
 }
 
@@ -1095,9 +1170,13 @@ resource_copy_region(struct pipe_context *pctx, struct pipe_resource *pdst, unsi
    struct psp2sgx_resource *dst = psp2sgx_resource(pdst), *src = psp2sgx_resource(psrc);
 
    if (pdst->target == PIPE_BUFFER && psrc->target == PIPE_BUFFER) {
-      if (!copy_buffer(ctx, dst, dstx, src, box->x, box->width))
+      const struct psp2sgx_buffer_copy_region reg = {
+         .dst_offset = dstx,
+         .src_offset = (uint32_t)box->x,
+         .size = (uint32_t)box->width,
+      };
+      if (!psp2sgx_copy_buffer_regions(ctx, dst, src, &reg, 1, NULL))
          mesa_loge("psp2sgx: a buffer copy refused by the kernel");
-      ctx->dirty_sa[0] = ctx->dirty_sa[1] = true;
       return;
    }
    if (!ptla_texels(dst) || !ptla_texels(src) || dst->cpp != src->cpp ||
@@ -1106,31 +1185,81 @@ resource_copy_region(struct pipe_context *pctx, struct pipe_resource *pdst, unsi
       util_resource_copy_region(pctx, pdst, dst_level, dstx, dsty, dstz, psrc, src_level, box);
       return;
    }
+   /* Direct CPU memmove bypass for small idle strided texture copies (avoids serial PTLA). */
+   const unsigned planes = MAX2(dst->planes, 1);
+   const uint64_t copy_bytes =
+      (uint64_t)box->width * box->height * box->depth * planes * dst->cpp;
+   if (copy_bytes <= 32768 &&
+       !(ctx->job && (psp2sgx_job_uses_bo(ctx->job, dst->bo, false) ||
+                      psp2sgx_job_uses_bo(ctx->job, src->bo, true))) &&
+       psp2sgx_bo_wait(dst->bo, PSP2SGX_BO_WAIT_WRITE, 0) &&
+       (dst->bo == src->bo || psp2sgx_bo_wait(src->bo, PSP2SGX_BO_WAIT_READ, 0))) {
+      uint8_t *dmap = psp2sgx_bo_map(dst->bo);
+      uint8_t *smap = dst->bo == src->bo ? dmap : psp2sgx_bo_map(src->bo);
+
+      if (dmap && smap) {
+         const size_t row_bytes = (size_t)box->width * dst->cpp;
+         const uint32_t dstride = dst->stride[dst_level];
+         const uint32_t sstride = src->stride[src_level];
+
+         for (int z = 0; z < box->depth; z++) {
+            for (unsigned p = 0; p < planes; p++) {
+               uint8_t *dp = dmap + dst->offset[dst_level] +
+                             (dstz + z) * dst->slice_size[dst_level] +
+                             p * dst->plane_size + dsty * dstride + dstx * dst->cpp;
+               uint8_t *sp = smap + src->offset[src_level] +
+                             (box->z + z) * src->slice_size[src_level] +
+                             p * src->plane_size + box->y * sstride + box->x * src->cpp;
+               if (row_bytes == dstride && row_bytes == sstride) {
+                  memmove(dp, sp, row_bytes * box->height);
+               } else if (dst->bo == src->bo && dp > sp &&
+                          dp < sp + (size_t)box->height * sstride) {
+                  for (int y = box->height - 1; y >= 0; y--)
+                     memmove(dp + (size_t)y * dstride, sp + (size_t)y * sstride, row_bytes);
+               } else {
+                  for (int y = 0; y < box->height; y++)
+                     memmove(dp + (size_t)y * dstride, sp + (size_t)y * sstride, row_bytes);
+               }
+            }
+         }
+         return;
+      }
+   }
+
    /* the unit's texels: 8 bytes as two words */
    const unsigned k = dst->cpp == 8 ? 2 : 1, cpp = dst->cpp / k;
 
    assert(psp2sgx_ptla_copies(cpp) && (box->x + box->width) * k <= 8192 &&
           (dstx + box->width) * k <= 8192);
+   struct psp2sgx_ptla_blit blits[28];
+   unsigned nb = 0;
    for (int z = 0; z < box->depth; z++) {
-      for (unsigned p = 0; p < MAX2(dst->planes, 1); p++) {
-         const struct psp2sgx_ptla_surface ds = {
-            dst->bo, dst->offset[dst_level] + (dstz + z) * dst->slice_size[dst_level] +
-                        p * dst->plane_size,
-            dst->stride[dst_level], PSP2SGX_PTLA_STRIDED,
+      for (unsigned p = 0; p < planes; p++) {
+         blits[nb++] = (struct psp2sgx_ptla_blit) {
+            .dst_offset = dst->offset[dst_level] + (dstz + z) * dst->slice_size[dst_level] +
+                          p * dst->plane_size,
+            .dst_stride = dst->stride[dst_level],
+            .dst_layout = PSP2SGX_PTLA_STRIDED,
+            .dx = dstx * k, .dy = dsty,
+            .src_offset = src->offset[src_level] + (box->z + z) * src->slice_size[src_level] +
+                          p * src->plane_size,
+            .src_stride = src->stride[src_level],
+            .src_layout = PSP2SGX_PTLA_STRIDED,
+            .sx = box->x * k, .sy = box->y,
+            .w = box->width * k, .h = box->height,
+            .cpp = cpp,
          };
-         const struct psp2sgx_ptla_surface ss = {
-            src->bo, src->offset[src_level] + (box->z + z) * src->slice_size[src_level] +
-                        p * src->plane_size,
-            src->stride[src_level], PSP2SGX_PTLA_STRIDED,
-         };
-
-         if (!psp2sgx_ptla_copy(ctx, cpp, &ds, dstx * k, dsty, &ss, box->x * k, box->y,
-                                box->width * k, box->height)) {
-            mesa_loge("psp2sgx: a texture copy refused by the kernel");
-            return;
+         if (nb == ARRAY_SIZE(blits)) {
+            if (!psp2sgx_ptla_copy_batch(ctx, dst->bo, src->bo, blits, nb)) {
+               mesa_loge("psp2sgx: a texture copy refused by the kernel");
+               return;
+            }
+            nb = 0;
          }
       }
    }
+   if (nb && !psp2sgx_ptla_copy_batch(ctx, dst->bo, src->bo, blits, nb))
+      mesa_loge("psp2sgx: a texture copy refused by the kernel");
 }
 
 static bool

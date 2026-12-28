@@ -19,6 +19,7 @@
 #include <stdbool.h>
 #include <stdint.h>
 
+#include "c11/threads.h"
 #include "pipe/p_context.h"
 #include "pipe/p_screen.h"
 #include "pipe/p_state.h"
@@ -94,6 +95,8 @@ struct sgxv_device {
    struct pipe_screen *pscreen; /* psp2sgx's, on the device's own render node file */
    struct pipe_context *pctx;   /* the queues': a submit replays its commands on it */
    simple_mtx_t lock;           /* pctx, and the state objects made on it */
+   mtx_t event_lock;            /* VkEvent state & wakeup (lock order: dev->lock -> event_lock) */
+   cnd_t event_cnd;
    struct list_head pipelines;  /* live pipelines (for VkPipelineCache lifetime) */
    /* SGXV_QUEUES at most, of the one family: their submits take the context in turn */
    struct sgxv_queue queues[SGXV_QUEUES];

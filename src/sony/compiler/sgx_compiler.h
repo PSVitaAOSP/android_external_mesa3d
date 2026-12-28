@@ -560,7 +560,7 @@ struct sgx_pds_tex {
    uint8_t format;     /* 0=f32x4 (0x30), 1=f16x4 (0x20), 2=raw u32 (0x40) */
 };
 
-#define SGX_MAX_FS_PDS_TEX 6
+#define SGX_MAX_FS_PDS_TEX 8
 
 struct sgx_fs_pds_tex {
    uint8_t varying;       /* index in sh->varyings[] */

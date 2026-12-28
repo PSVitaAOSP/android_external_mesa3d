@@ -137,6 +137,8 @@ blit(struct psp2sgx_context *ctx, unsigned format, uint32_t flags,
    }
    /* a flush after it hands out a fence that waits for it too */
    ctx->submit_seq++;
+   if (out_sync)
+      ctx->syncobj_next++;
    dst->bo->gpu_written = true;
    if (out_sync)
       psp2sgx_last_syncobj(ctx, out_sync);
@@ -155,6 +157,87 @@ psp2sgx_ptla_copy(struct psp2sgx_context *ctx, unsigned cpp,
    assert(twiddle_ok(dst, cpp, dx, dy, w, h) && twiddle_ok(src, cpp, sx, sy, w, h));
    assert(dst->layout == PSP2SGX_PTLA_STRIDED || src->layout == PSP2SGX_PTLA_STRIDED);
    return blit(ctx, ptla_format[cpp], 0, dst, dx, dy, w, h, src, sx, sy, w, h);
+}
+
+bool
+psp2sgx_ptla_copy_batch(struct psp2sgx_context *ctx,
+                        struct psp2sgx_bo *dst_bo,
+                        struct psp2sgx_bo *src_bo,
+                        const struct psp2sgx_ptla_blit *blits,
+                        unsigned count)
+{
+   const unsigned max_per_job = PSP2SGX_MAX_TRANSFER_WORDS / 9u;
+   uint32_t words[PSP2SGX_MAX_TRANSFER_WORDS];
+   struct drm_psp2sgx_submit_bo bos[2] = {
+      { dst_bo->handle, PSP2SGX_SUBMIT_BO_WRITE },
+      { src_bo->handle, 0 },
+   };
+
+   if (!count)
+      return true;
+   if (ctx->job && (psp2sgx_job_uses_bo(ctx->job, dst_bo, false) ||
+                    psp2sgx_job_uses_bo(ctx->job, src_bo, true)))
+      psp2sgx_flush(ctx, NULL);
+
+   for (unsigned base = 0; base < count; base += max_per_job) {
+      const unsigned n = MIN2(count - base, max_per_job);
+      uint32_t nw = 0;
+
+      for (unsigned i = 0; i < n; i++) {
+         const struct psp2sgx_ptla_blit *b = &blits[base + i];
+         const struct psp2sgx_ptla_surface ds = {
+            dst_bo, b->dst_offset, b->dst_stride, b->dst_layout,
+         };
+         const struct psp2sgx_ptla_surface ss = {
+            src_bo, b->src_offset, b->src_stride, b->src_layout,
+         };
+         const unsigned fmt = ptla_format[b->cpp];
+
+         assert(psp2sgx_ptla_copies(b->cpp));
+         assert(twiddle_ok(&ds, b->cpp, b->dx, b->dy, b->w, b->h) &&
+                twiddle_ok(&ss, b->cpp, b->sx, b->sy, b->w, b->h));
+         assert(ds.layout == PSP2SGX_PTLA_STRIDED || ss.layout == PSP2SGX_PTLA_STRIDED);
+         assert(b->dx + b->w <= 8192 && b->dy + b->h <= 8192 &&
+                b->sx + b->w <= 8192 && b->sy + b->h <= 8192);
+         assert(b->src_stride < 65536 && b->dst_stride < 65536);
+         assert(!((src_bo->gpu_va + b->src_offset) & 3) &&
+                !((dst_bo->gpu_va + b->dst_offset) & 3));
+
+         words[nw++] = surf(PTLA_SRC_SURF, &ss, fmt);
+         words[nw++] = src_bo->gpu_va + b->src_offset;
+         words[nw++] = PTLA_SRCOFF | xy(b->sx, b->sy);
+         words[nw++] = xy(b->w, b->h);
+         words[nw++] = surf(PTLA_DST_SURF, &ds, fmt);
+         words[nw++] = dst_bo->gpu_va + b->dst_offset;
+         words[nw++] = PTLA_BLIT;
+         words[nw++] = xy(b->dx, b->dy);
+         words[nw++] = xy(b->w, b->h);
+      }
+      uint32_t out_sync = psp2sgx_next_syncobj(ctx);
+      struct drm_psp2sgx_submit submit;
+      memset(&submit, 0, sizeof(submit));
+      submit.bos = (uintptr_t)bos;
+      submit.nr_bos = dst_bo == src_bo ? 1 : 2;
+      submit.cmds = (uintptr_t)words;
+      submit.nr_cmds = nw;
+      submit.type = PSP2SGX_JOB_TRANSFER;
+      submit.flags = out_sync ? 0 : PSP2SGX_SUBMIT_FENCE_FD_OUT;
+      submit.out_sync = out_sync;
+      submit.fence_fd = -1;
+      if (psp2sgx_ioctl(ctx->screen, DRM_IOCTL_PSP2SGX_SUBMIT, &submit)) {
+         mesa_loge("psp2sgx: batched 2D blit (%u ops) refused: %s", n, strerror(errno));
+         return false;
+      }
+      ctx->submit_seq++;
+      if (out_sync)
+         ctx->syncobj_next++;
+      dst_bo->gpu_written = true;
+      if (out_sync)
+         psp2sgx_last_syncobj(ctx, out_sync);
+      else
+         psp2sgx_last_fence(ctx, submit.fence_fd);
+   }
+   return true;
 }
 
 bool

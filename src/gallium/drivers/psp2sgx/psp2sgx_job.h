@@ -200,7 +200,6 @@ struct psp2sgx_job {
    uint32_t last_vs_sa, last_vs_num_sa, last_vs_sec_va, last_vs_sec, last_vs_sec_units;
    bool has_last_state;
    uint32_t last_state[24];
-   struct psp2sgx_variant *last_state_vs, *last_state_fs;
    uint32_t last_state_fs_sec, last_state_fs_prim;
    unsigned last_state_fs_sec_units, last_state_fs_prim_units;
    uint32_t last_copy_pds, last_copy_units;

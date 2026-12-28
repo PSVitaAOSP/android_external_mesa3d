@@ -48,6 +48,24 @@ bool psp2sgx_ptla_copy(struct psp2sgx_context *ctx, unsigned cpp,
                        unsigned dy, const struct psp2sgx_ptla_surface *src,
                        unsigned sx, unsigned sy, unsigned w, unsigned h);
 
+struct psp2sgx_ptla_blit {
+   uint32_t dst_offset, dst_stride;
+   uint8_t dst_layout;
+   unsigned dx, dy;
+   uint32_t src_offset, src_stride;
+   uint8_t src_layout;
+   unsigned sx, sy;
+   unsigned w, h;
+   unsigned cpp;
+};
+
+/* Submit multiple PTLA copies between dst_bo and src_bo in batched TRANSFER jobs */
+bool psp2sgx_ptla_copy_batch(struct psp2sgx_context *ctx,
+                             struct psp2sgx_bo *dst_bo,
+                             struct psp2sgx_bo *src_bo,
+                             const struct psp2sgx_ptla_blit *blits,
+                             unsigned count);
+
 /* The unit's format with format's channels, which a downscale averages
  * one by one; -1 when it has none */
 int psp2sgx_ptla_format(enum pipe_format format);
