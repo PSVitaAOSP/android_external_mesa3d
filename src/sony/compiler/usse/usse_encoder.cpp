@@ -2267,8 +2267,9 @@ void Encoder::Sample2DLodState(Reg dst, Reg coord, Reg state, Reg lod, uint8_t d
 }
 
 void Encoder::SampleCube(Reg dst, Reg coord, uint8_t sampler_sa, uint8_t drc, const Reg* bias,
-                         uint8_t fconv) {
-    Sample(dst, coord, 3, Reg::Sa(sampler_sa), bias, drc, fconv, false, nullptr, bias != nullptr);
+                         uint8_t fconv, bool point) {
+    Sample(dst, coord, 3, Reg::Sa(sampler_sa), bias, drc, fconv, point && bias == nullptr,
+           nullptr, bias != nullptr);
 }
 
 void Encoder::SampleCubeLod(Reg dst, Reg coord, uint8_t sampler_sa, Reg lod, uint8_t drc,

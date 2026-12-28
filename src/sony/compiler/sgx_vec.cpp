@@ -6560,12 +6560,16 @@ Tx::Tex(nir_tex_instr *tex)
       r = Fresh(fconv == 2 ? 2 : 4);
       if (fconv == 2)
          r.f16 = true;
-      if (replace)
+      if (replace) {
          e.SampleCubeLod(r.reg, copy.reg, static_cast<uint8_t>(SaSampler(tex->texture_index, tex->backend_flags & SGX_TEX_FETCH)),
                          level.reg, 0, fconv);
-      else
+      } else {
+         const bool nolod_cube =
+            key->stage == SGX_STAGE_FRAGMENT && tex->texture_index < SGX_MAX_SAMPLERS &&
+            (key->fs.nolod_tex_mask & (1u << tex->texture_index)) && tex->op == nir_texop_tex;
          e.SampleCube(r.reg, copy.reg, static_cast<uint8_t>(SaSampler(tex->texture_index, tex->backend_flags & SGX_TEX_FETCH)), 0,
-                      tex->op == nir_texop_txb ? &level.reg : nullptr, fconv);
+                      tex->op == nir_texop_txb ? &level.reg : nullptr, fconv, nolod_cube);
+      }
       wait_pending = true;
       if (tex->op == nir_texop_txb || replace)
          Unref(level);
@@ -6709,8 +6713,12 @@ Tx::Tex(nir_tex_instr *tex)
       hi.swz = {Ch::X, Ch::Y, Ch::X, Ch::Y};
       StoreOperand(r.reg, 0xc, hi);
       Unref(hi);
-   } else if (tex->is_array && replace) {
-      /* a named level with the layer's state: LOD replace, no gradients */
+   } else if (tex->is_array &&
+              (replace ||
+               (key->stage == SGX_STAGE_FRAGMENT && tex->texture_index < SGX_MAX_SAMPLERS &&
+                (key->fs.nolod_tex_mask & (1u << tex->texture_index)) &&
+                tex->op == nir_texop_tex))) {
+      /* a named level (or single-level nolod array at LOD 0) with the layer's state: no gradients */
       Operand st = PointState(tex, ArrayState(tex, layered));
       Operand lod = ExplicitLevel(tex);
 
@@ -6770,6 +6778,13 @@ Tx::Tex(nir_tex_instr *tex)
       e.Sample2DGrad(r.reg, at, static_cast<uint8_t>(SaSampler(tex->texture_index, tex->backend_flags & SGX_TEX_FETCH)),
                      grad.reg, 0, fconv);
       Unref(grad);
+   } else if (key->stage == SGX_STAGE_FRAGMENT && tex->texture_index < SGX_MAX_SAMPLERS &&
+              (key->fs.nolod_tex_mask & (1u << tex->texture_index)) &&
+              tex->sampler_dim == GLSL_SAMPLER_DIM_2D && !tex->is_array &&
+              tex->op == nir_texop_tex) {
+      e.Sample2DPoint(r.reg, at,
+                      static_cast<uint8_t>(SaSampler(tex->texture_index, tex->backend_flags & SGX_TEX_FETCH)),
+                      0, fconv == 2 ? 2 : 4, fconv);
    } else if (divergent) {
       /* Instances that run on their own reach a read at different times,
        * and the hardware's own level waits for the 2x2 block (a read like
@@ -6795,12 +6810,6 @@ Tx::Tex(nir_tex_instr *tex)
       e.Sample2D(r.reg, at, static_cast<uint8_t>(SaSampler(tex->texture_index, tex->backend_flags & SGX_TEX_FETCH)), &bias.reg, 0,
                  false, fconv, true);
       Unref(bias);
-   } else if (key->stage == SGX_STAGE_FRAGMENT && tex->texture_index < SGX_MAX_SAMPLERS &&
-              (key->fs.nolod_tex_mask & (1u << tex->texture_index)) &&
-              tex->sampler_dim == GLSL_SAMPLER_DIM_2D && !tex->is_array) {
-      e.Sample2DPoint(r.reg, at,
-                      static_cast<uint8_t>(SaSampler(tex->texture_index, tex->backend_flags & SGX_TEX_FETCH)),
-                      0, fconv == 2 ? 2 : 4, fconv);
    } else {
       e.Sample2D(r.reg, at, static_cast<uint8_t>(SaSampler(tex->texture_index, tex->backend_flags & SGX_TEX_FETCH)), nullptr, 0,
                  false, fconv);
@@ -7168,6 +7177,20 @@ Tx::HoistGradients()
       }
       if (!pick)
          return;
+      if (pick->type == nir_instr_type_tex) {
+         nir_tex_instr *tex = nir_instr_as_tex(pick);
+         if (key->stage == SGX_STAGE_FRAGMENT && tex->op == nir_texop_tex &&
+             tex->texture_index < SGX_MAX_SAMPLERS &&
+             (key->fs.nolod_tex_mask & (1u << tex->texture_index)) &&
+             (tex->sampler_dim == GLSL_SAMPLER_DIM_2D ||
+              tex->sampler_dim == GLSL_SAMPLER_DIM_CUBE)) {
+            nir_builder b = nir_builder_at(nir_before_instr(pick));
+            nir_tex_instr_add_src(tex, nir_tex_src_lod, nir_imm_float(&b, 0.0f));
+            tex->op = nir_texop_txl;
+            nir_progress(true, impl, nir_metadata_control_flow);
+            continue;
+         }
+      }
       tried.push_back(pick);
       if (!Hoist(pick, before) && in_if) {
          if (key->gxp_mode && pick->type == nir_instr_type_tex) {
@@ -7252,18 +7275,26 @@ Tx::CubeLevels()
               tex->op != nir_texop_txd))
             continue;
          nir_builder b = nir_builder_at(nir_before_instr(instr));
-         nir_def *dx, *dy;
+         nir_def *lod;
 
-         if (tex->op == nir_texop_txd) {
-            dx = nir_steal_tex_src(tex, nir_tex_src_ddx);
-            dy = nir_steal_tex_src(tex, nir_tex_src_ddy);
+         if (key->stage == SGX_STAGE_FRAGMENT && tex->op == nir_texop_tex &&
+             tex->texture_index < SGX_MAX_SAMPLERS &&
+             (key->fs.nolod_tex_mask & (1u << tex->texture_index))) {
+            lod = nir_imm_float(&b, 0.0f);
          } else {
-            nir_def *p = tex->src[nir_tex_instr_src_index(tex, nir_tex_src_coord)].src.ssa;
+            nir_def *dx, *dy;
 
-            dx = nir_ddx(&b, p);
-            dy = nir_ddy(&b, p);
+            if (tex->op == nir_texop_txd) {
+               dx = nir_steal_tex_src(tex, nir_tex_src_ddx);
+               dy = nir_steal_tex_src(tex, nir_tex_src_ddy);
+            } else {
+               nir_def *p = tex->src[nir_tex_instr_src_index(tex, nir_tex_src_coord)].src.ssa;
+
+               dx = nir_ddx(&b, p);
+               dy = nir_ddy(&b, p);
+            }
+            lod = sgx_nir_cube_lod(&b, tex, dx, dy, key);
          }
-         nir_def *lod = sgx_nir_cube_lod(&b, tex, dx, dy, key);
 
          nir_steal_tex_src(tex, nir_tex_src_bias);
          nir_tex_instr_add_src(tex, nir_tex_src_lod, lod);
@@ -7286,6 +7317,7 @@ Tx::SyncIn(struct exec_list *list) const
          nir_foreach_instr(instr, block) {
             if (instr->type == nir_instr_type_tex && !Issued(nir_instr_as_tex(instr)) &&
                 nir_instr_as_tex(instr)->op != nir_texop_txd &&
+                nir_instr_as_tex(instr)->op != nir_texop_txl &&
                 !nir_tex_instr_is_query(nir_instr_as_tex(instr)))
                return true;
             if (instr->type != nir_instr_type_intrinsic)

@@ -591,9 +591,10 @@ void Builder::Test(Cond cond, uint8_t pred_n, Src src1, uint8_t chan, Src src2, 
 }
 
 void Builder::SampleCube(Reg dst, Reg coord, uint8_t sampler_sa, uint8_t drc, const Reg* bias,
-                         uint8_t fconv) {
+                         uint8_t fconv, bool point) {
     Sample2D(dst, coord, sampler_sa, bias, drc, false, fconv, bias != nullptr);
     insts.back().u[2] = 3;
+    insts.back().b[1] = point && bias == nullptr;
 }
 
 void Builder::SampleCubeLod(Reg dst, Reg coord, uint8_t sampler_sa, Reg lod, uint8_t drc,
@@ -10142,7 +10143,7 @@ void Lowering::Encode(Encoder& e, LowerResult& result) {
             }
             if (i.u[2] == 3) {
                 e.SampleCube(Map(i.reg[0]), Map(i.reg[1]), i.u[0], i.u[1],
-                             i.b[0] ? &lod : nullptr, static_cast<uint8_t>(i.ctl));
+                             i.b[0] ? &lod : nullptr, static_cast<uint8_t>(i.ctl), i.b[1]);
                 break;
             }
             if (i.grad && i.reg_state) {

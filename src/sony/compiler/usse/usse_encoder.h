@@ -376,7 +376,7 @@ public:
     /// The same for a cube texture: the direction at coord.xyz, three 32-bit registers from a
     /// pair boundary (CDIM 2, as psp2cgc encodes a dependent texCUBE), the hardware's level.
     void SampleCube(Reg dst, Reg coord, uint8_t sampler_sa, uint8_t drc,
-                    const Reg* bias = nullptr, uint8_t fconv = 3);
+                    const Reg* bias = nullptr, uint8_t fconv = 3, bool point = false);
     /// The same in LOD replace: the level from the temporary `lod` (an F32), no 2x2 block.
     void SampleCubeLod(Reg dst, Reg coord, uint8_t sampler_sa, Reg lod, uint8_t drc,
                        uint8_t fconv = 3);

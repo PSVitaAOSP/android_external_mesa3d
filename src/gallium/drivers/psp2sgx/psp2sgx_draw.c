@@ -147,7 +147,9 @@ tex_key(struct psp2sgx_context *ctx, const struct psp2sgx_program *prog, unsigne
          const unsigned bh = u_minify(v->texture->height0, v->u.tex.first_level);
          const bool npot_dim = !util_is_power_of_two_nonzero(bw) ||
                                !util_is_power_of_two_nonzero(bh);
-         const bool has_mips = so->use_mips && v->u.tex.last_level > v->u.tex.first_level;
+         const bool has_mips =
+            so->use_mips &&
+            MIN2(v->u.tex.last_level, v->texture->last_level) > v->u.tex.first_level;
          const bool npot_mip = npot_dim && has_mips;
 
          if ((prog->txl_units & (1u << unit)) && !has_mips &&
@@ -445,7 +447,10 @@ fs_key(struct psp2sgx_context *ctx, struct sgx_key *key)
       const struct pipe_sampler_view *v = ctx->views[1][unit];
       const struct psp2sgx_sampler_state *so = ctx->samplers[1][unit];
 
-      if (v && so && v->target == PIPE_TEXTURE_2D && v->texture->nr_samples <= 1 &&
+      if (v && so &&
+          (v->target == PIPE_TEXTURE_2D || v->target == PIPE_TEXTURE_2D_ARRAY ||
+           v->target == PIPE_TEXTURE_CUBE) &&
+          v->texture->nr_samples <= 1 &&
           !(so->use_mips &&
             MIN2(v->u.tex.last_level, v->texture->last_level) > v->u.tex.first_level) &&
           so->same_filter && !so->has_lod_bias && so->lod_lo == 0)
