@@ -590,6 +590,9 @@ struct sgx_shader {
 
    struct sgx_sa_word *sa;      /* num_sa of them */
    unsigned num_sa;
+   uint8_t *sa_dyn_idx;         /* non-SGX_SA_LITERAL indices in sa[] (when num_sa <= 128) */
+   uint32_t *sa_template;       /* pre-filled literal values (0 for dynamic slots) */
+   uint16_t num_sa_dyn;
    /* SGX_SA_UNIFORM_BASE: the slots of constant buffer 0 the copy in
     * memory must hold (a load reaches no further) */
    unsigned uniform_mem_slots;
@@ -739,6 +742,14 @@ unsigned sgx_nir_compute_phases(struct nir_shader *s, unsigned mem_slot,
                                 struct nir_shader **out, unsigned max, unsigned *spill_words);
 /* `slot`: the dispatch's vec4 uniform, the images' after it */
 void sgx_nir_unpack_attribs(struct nir_shader *s, const struct sgx_key *key);
+void sgx_shader_init_sa_dyn(struct sgx_shader *sh);
+
+static inline bool
+sgx_vs_hw_unpack_ok(const struct sgx_key *key)
+{
+   return !key->gxp_mode && !key->vs.flat_prim && !key->vs.gs_id &&
+          !key->vs.tcs_id && !key->vs.tes && !(key->vs.xfb && key->vs.flat_index);
+}
 void sgx_nir_inf_compares(struct nir_shader *s);
 bool sgx_nir_widen_bool_phis(struct nir_shader *s);
 void sgx_nir_compute_to_vertex(struct nir_shader *s, unsigned slot, unsigned faces,

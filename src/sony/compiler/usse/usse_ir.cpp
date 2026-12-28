@@ -9509,6 +9509,7 @@ void Lowering::Encode(Encoder& e, LowerResult& result) {
                     return false;
                 }
                 const uint16_t tn = dt.dst.reg.n;
+                const Bank tb = dt.dst.reg.bank;
                 const uint8_t tm = dt.dst.mask & (is_f16 ? 0x3u : 0xfu);
                 if (tm == 0) {
                     return false;
@@ -9529,7 +9530,7 @@ void Lowering::Encode(Encoder& e, LowerResult& result) {
                 bool c_uses_tn = false;
                 for (unsigned k = 0; k < c_nsrc; k++) {
                     const Reg sr = Map(c.src[k].reg);
-                    if (sr.bank != Bank::Temp) {
+                    if (sr.bank != tb) {
                         continue;
                     }
                     if (sr.n == tn) {
@@ -9588,9 +9589,9 @@ void Lowering::Encode(Encoder& e, LowerResult& result) {
                     return false;
                 }
                 uint8_t alive = tm;
-                if (Map(c.dst.reg).bank == Bank::Temp && !(c.op == Op::Vec16 && c.u[1] != 0)) {
+                if (Map(c.dst.reg).bank == tb && !(c.op == Op::Vec16 && c.u[1] != 0)) {
                     const uint16_t cd = Map(c.dst.reg).n;
-                    const uint8_t cwm = WriteLanes(c, Reg{Bank::Temp, 0});
+                    const uint8_t cwm = WriteLanes(c, Reg{tb, 0});
                     for (unsigned l = 0; l < 4; l++) {
                         if ((alive >> l & 1) && tn + l >= cd && tn + l < cd + 4 &&
                             (cwm >> (tn + l - cd) & 1)) {
@@ -9613,7 +9614,7 @@ void Lowering::Encode(Encoder& e, LowerResult& result) {
                     bool read_hit = false;
                     PreciseReads(const_cast<Inst&>(f), r2, [&](const Reg& reg, uint8_t mask) {
                         const Reg mr = Map(reg);
-                        if (mr.bank != Bank::Temp) {
+                        if (mr.bank != tb) {
                             return;
                         }
                         for (unsigned l = 0; l < 4; l++) {
@@ -9638,10 +9639,10 @@ void Lowering::Encode(Encoder& e, LowerResult& result) {
                                 continue;
                             }
                             const Reg mr = Map(*x.reg);
-                            if (mr.bank != Bank::Temp) {
+                            if (mr.bank != tb) {
                                 continue;
                             }
-                            const uint8_t wm = WriteLanes(f, Reg{Bank::Temp, 0});
+                            const uint8_t wm = WriteLanes(f, Reg{tb, 0});
                             for (unsigned l = 0; l < 4; l++) {
                                 if ((alive >> l & 1) && tn + l >= mr.n && tn + l < mr.n + 4 &&
                                     (wm >> (tn + l - mr.n) & 1)) {
@@ -9675,16 +9676,18 @@ void Lowering::Encode(Encoder& e, LowerResult& result) {
                     continue;
                 }
                 DualOp d0;
-                if (!dual_of(insts[n], d0) || d0.dst.reg.bank != Bank::Temp) {
+                if (!dual_of(insts[n], d0) ||
+                    (d0.dst.reg.bank != Bank::Temp && d0.dst.reg.bank != Bank::PrimAttr)) {
                     continue;
                 }
                 bool done = false;
-                // Case A: adjacent [n, n+1] Temp-writing pair with sole consumer at n+2.
+                // Case A: adjacent [n, n+1] Temp/PrimAttr-writing pair with sole consumer at n+2.
                 DualOp d1;
                 if ((!skip_paired || !(*skip_paired)[n + 2]) &&
                     !is_sched_barrier(insts[n + 2]) && (!skip_auto || skip[n] == skip[n + 2]) &&
                     internal_live_after[n + 2] == 0 && dual_of(insts[n + 1], d1) &&
-                    d0.f16 == d1.f16 && d1.dst.reg.bank == Bank::Temp &&
+                    d0.f16 == d1.f16 &&
+                    (d1.dst.reg.bank == Bank::Temp || d1.dst.reg.bank == Bank::PrimAttr) &&
                     dual_apart(d0, d1) && dual_apart(d1, d0) && !e.CanDual(d0, d1)) {
                     const uint16_t busy_live = static_cast<uint16_t>(internal_live_after[n] |
                                                                      internal_live_after[n + 1]);
@@ -9714,10 +9717,11 @@ void Lowering::Encode(Encoder& e, LowerResult& result) {
                                 continue;
                             }
                             const uint16_t tn = dt.dst.reg.n;
+                            const Bank tb = dt.dst.reg.bank;
                             t.dst.reg = Reg::I(free_ireg);
                             for (unsigned k = 0; k < c_nsrc; k++) {
                                 const Reg sr = Map(c.src[k].reg);
-                                if (sr.bank == Bank::Temp && sr.n == tn) {
+                                if (sr.bank == tb && sr.n == tn) {
                                     c.src[k].reg = Reg::I(free_ireg);
                                 }
                             }
@@ -9755,7 +9759,7 @@ void Lowering::Encode(Encoder& e, LowerResult& result) {
                 if (free_ireg == 0xff) {
                     continue;
                 }
-                const std::size_t j_lim = std::min(insts.size(), n + 7);
+                const std::size_t j_lim = std::min(insts.size(), n + 11);
                 for (std::size_t j = n + 2; j < j_lim; j++) {
                     if (is_sched_barrier(insts[j])) {
                         break;
@@ -9813,10 +9817,11 @@ void Lowering::Encode(Encoder& e, LowerResult& result) {
                         : (c.op == Op::Vec || c.op == Op::Vec16 || c.op == Op::Dot) ? 2u
                                                                                     : 1u;
                     const uint16_t tn = d0.dst.reg.n;
+                    const Bank tb = d0.dst.reg.bank;
                     insts[n].dst.reg = Reg::I(free_ireg);
                     for (unsigned k = 0; k < c_nsrc; k++) {
                         const Reg sr = Map(c.src[k].reg);
-                        if (sr.bank == Bank::Temp && sr.n == tn) {
+                        if (sr.bank == tb && sr.n == tn) {
                             c.src[k].reg = Reg::I(free_ireg);
                         }
                     }

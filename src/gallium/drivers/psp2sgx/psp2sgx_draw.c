@@ -791,6 +791,10 @@ build_sa(struct psp2sgx_context *ctx, struct psp2sgx_job *job,
       }
    }
    const bool can_dedup = stage < 2 && sh->num_sa <= 128 && !sh->num_mem_tex;
+   const bool fast_dyn = can_dedup && sh->sa_dyn_idx && sh->sa_template;
+   const bool reuse_lit = fast_dyn && job->last_sa_sh[stage] == sh &&
+                          job->last_sa_len[stage] == sh->num_sa &&
+                          job->last_sa_va[stage] != 0;
    const bool per_draw = (stage == 0 && d->vs && d->vs->sa_per_draw) ||
                          (stage == 1 && d->fs && d->fs->sa_per_draw);
    if (can_dedup && !per_draw && !ctx->dirty_sa[stage] && !sh->num_images &&
@@ -799,10 +803,13 @@ build_sa(struct psp2sgx_context *ctx, struct psp2sgx_job *job,
       return job->last_sa_va[stage];
    uint32_t img_buf[128];
    bool same = can_dedup && job->last_sa_va[stage] &&
-               job->last_sa_len[stage] == sh->num_sa;
+               job->last_sa_len[stage] == sh->num_sa &&
+               (!fast_dyn || reuse_lit);
    if (can_dedup) {
       img = img_buf;
       va = 0;
+      if (fast_dyn && !reuse_lit)
+         memcpy(img_buf, sh->sa_template, sh->num_sa * 4);
    } else {
       img = psp2sgx_job_alloc(job, false, sh->num_sa * 4, 16, &va);
       if (!img)
@@ -821,10 +828,13 @@ build_sa(struct psp2sgx_context *ctx, struct psp2sgx_job *job,
    uint32_t ubo_cached_mask = 0;
    uniforms_va = literals_va = 0;
    /* the textures' words in memory (SGX_SA_TEX_MEM's block) first, then the image, each word
-    * as its kind's */
-   for (i = 0; i < sh->num_mem_tex + sh->num_sa; i++) {
-      const bool mem = i < sh->num_mem_tex;
-      const struct sgx_sa_word *w = mem ? &sh->mem_tex[i] : &sh->sa[i - sh->num_mem_tex];
+    * as its kind's; when fast_dyn is set, skip immutable SGX_SA_LITERAL slots entirely */
+   const unsigned loop_end = fast_dyn ? sh->num_sa_dyn : (sh->num_mem_tex + sh->num_sa);
+   for (unsigned iter = 0; iter < loop_end; iter++) {
+      i = fast_dyn ? sh->sa_dyn_idx[iter] : iter;
+      const bool mem = !fast_dyn && i < sh->num_mem_tex;
+      const struct sgx_sa_word *w = mem ? &sh->mem_tex[i] :
+                                          &sh->sa[fast_dyn ? i : (i - sh->num_mem_tex)];
       union { float f; uint32_t u; } v = { .u = 0 };
 
       switch (w->kind) {
@@ -1267,8 +1277,18 @@ build_sa(struct psp2sgx_context *ctx, struct psp2sgx_job *job,
       }
       if (mem) {
          texmem[i] = v.u;
+      } else if (reuse_lit) {
+         if (same) {
+            if (v.u != job->last_sa_img[stage][i]) {
+               same = false;
+               memcpy(img_buf, job->last_sa_img[stage], sh->num_sa * 4);
+               img[i] = v.u;
+            }
+         } else {
+            img[i] = v.u;
+         }
       } else {
-         const unsigned idx = i - sh->num_mem_tex;
+         const unsigned idx = fast_dyn ? i : (i - sh->num_mem_tex);
 
          img[idx] = v.u;
          if (same && v.u != job->last_sa_img[stage][idx])

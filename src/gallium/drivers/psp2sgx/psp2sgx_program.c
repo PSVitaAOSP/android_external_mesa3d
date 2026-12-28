@@ -584,8 +584,8 @@ dump_variant(const struct psp2sgx_program *prog, const struct nir_shader *nir,
    if (!f)
       return;
    nir_print_shader((struct nir_shader *)nir, f);
-   fprintf(f, "\n%u instructions, %u temps, %u SAs\n%s", v->shader->num_instrs,
-           v->shader->num_temps, v->shader->num_sa,
+   fprintf(f, "\n%u instructions, %u secondary, %u temps, %u SAs\n%s", v->shader->num_instrs,
+           v->shader->num_sec_instrs, v->shader->num_temps, v->shader->num_sa,
            v->shader->disasm ? v->shader->disasm : "");
    for (i = 0; i < v->shader->num_instrs; i++)
       fprintf(f, "  %016llx\n", (unsigned long long)v->shader->code[i]);
@@ -596,7 +596,7 @@ dump_variant(const struct psp2sgx_program *prog, const struct nir_shader *nir,
 
 /* A compiled variant's flat form: everything the draws and the upload read,
  * without the debug listing. Bump the version when the layout changes. */
-#define SHADER_CACHE_VERSION 14
+#define SHADER_CACHE_VERSION 15
 
 static void
 shader_serialize(struct blob *b, const struct sgx_shader *sh)
@@ -756,6 +756,7 @@ shader_deserialize(const void *data, size_t size)
    sh->gxp_sec_regs = blob_read_uint32(&reader);
    if (reader.overrun || sh->num_varyings > SGX_MAX_VARYINGS)
       goto fail;
+   sgx_shader_init_sa_dyn(sh);
    return sh;
 
 fail:

@@ -1917,10 +1917,18 @@ sgx_nir_unpack_attribs(nir_shader *s, const struct sgx_key *key)
 
          b.cursor = nir_before_instr(instr);
          if (ints & (1u << loc)) {
-            nir_def *v = unpack_small_attrib(&b, in, loc,
-                                             key->vs.attrib_int8 & (1u << loc) ? 8 : 16, sgn,
-                                             key->vs.attrib_float & (1u << loc), norm,
-                                             key->vs.attrib_half & (1u << loc),
+            const bool is_int8 = (key->vs.attrib_int8 & (1u << loc)) != 0;
+            const bool is_half = (key->vs.attrib_half & (1u << loc)) != 0;
+            const bool is_flt = (key->vs.attrib_float & (1u << loc)) != 0;
+            const bool is_unorm8 = is_int8 && !sgn && is_flt && norm;
+
+            /* Leave F16 and UNORM8 vertex attributes packed for hardware
+             * VPCK pack.f32.f16 / UnpackU8 in sgx_vec.cpp load_input. */
+            if (sgx_vs_hw_unpack_ok(key) && in->def.bit_size == 32 &&
+                (is_half || is_unorm8))
+               continue;
+            nir_def *v = unpack_small_attrib(&b, in, loc, is_int8 ? 8 : 16, sgn,
+                                             is_flt, norm, is_half,
                                              key->vs.attrib_bgra & (1u << loc),
                                              key->vs.attrib_components[loc]);
 
