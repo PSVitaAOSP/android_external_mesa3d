@@ -175,8 +175,10 @@ _mesa_uniform_attach_driver_storage(struct gl_uniform_storage *uni,
        format == uniform_native &&
        !((uintptr_t)data & 3)) {
       uni->fast_float_comps = uni->type->vector_elements;
+      uni->fast_driver_data = (uint32_t *)data;
    } else {
       uni->fast_float_comps = 0;
+      uni->fast_driver_data = NULL;
    }
 }
 
@@ -194,36 +196,57 @@ _mesa_uniform_detach_all_driver_storage(struct gl_uniform_storage *uni)
    uni->driver_storage = NULL;
    uni->num_driver_storage = 0;
    uni->fast_float_comps = 0;
+   uni->fast_driver_data = NULL;
+}
+
+void
+_mesa_update_uniform_leaf_cache(struct gl_context *ctx)
+{
+   if (ctx && ctx->Shared && ctx->Shared->RefCount == 1 &&
+       _mesa_is_no_error_enabled(ctx) &&
+       !ctx->Const.PackedDriverUniformStorage &&
+       ctx->_Shader && ctx->_Shader->ActiveProgram) {
+      const struct range_remap *r = ctx->_Shader->ActiveProgram->UniformRemapTable;
+      if (r && r->sorted_array && r->sorted_array_length > 0) {
+         ctx->UniformLeafArray = r->sorted_array;
+         ctx->UniformLeafLen = r->sorted_array_length;
+         return;
+      }
+   }
+   if (ctx) {
+      ctx->UniformLeafArray = NULL;
+      ctx->UniformLeafLen = 0;
+   }
+}
+
+static ALWAYS_INLINE uint32_t
+fui_gpr(GLfloat f)
+{
+   uint32_t u;
+   memcpy(&u, &f, sizeof(u));
+#if defined(__arm__) && !defined(__aarch64__)
+   /* Keep softfp GLfloat bits in integer GPRs so Clang does not hoist
+    * ARM->VFP vmov.32 stalls onto every glUniform*f entry for vstr. */
+   __asm__("" : "+r"(u));
+#endif
+   return u;
 }
 
 static ALWAYS_INLINE struct gl_uniform_storage *
 uniform_leaf_lookup(struct gl_context *ctx, GLint location,
                     unsigned comps, bool *noop)
 {
-   struct gl_shader_program *shProg = ctx->_Shader->ActiveProgram;
+   const unsigned loc = (unsigned)location;
 
    *noop = false;
-   if (unlikely(!_mesa_is_no_error_enabled(ctx) ||
-                ctx->Const.PackedDriverUniformStorage ||
-                !shProg ||
-                (ctx->Driver.NeedFlush & FLUSH_STORED_VERTICES) ||
-                (MESA_VERBOSE & VERBOSE_STATE)))
-      return NULL;
-   if (unlikely(location < 0)) {
-      if (location == -1)
-         *noop = true;
-      return NULL;
-   }
-
-   const struct range_remap *r_remap = shProg->UniformRemapTable;
-   const unsigned loc = (unsigned)location;
-   if (unlikely(!r_remap->sorted_array ||
-                loc >= r_remap->sorted_array_length ||
-                r_remap->sorted_array[loc].start != loc))
+   if (unlikely(ctx->Shared->RefCount != 1 || loc >= ctx->UniformLeafLen))
       return NULL;
 
-   struct gl_uniform_storage *uni =
-      (struct gl_uniform_storage *)r_remap->sorted_array[loc].ptr;
+   const struct range_entry *e = &ctx->UniformLeafArray[loc];
+   if (unlikely(e->start != loc))
+      return NULL;
+
+   struct gl_uniform_storage *uni = (struct gl_uniform_storage *)e->ptr;
    if (unlikely(!uni || uni == INACTIVE_UNIFORM_EXPLICIT_LOCATION)) {
       *noop = true;
       return NULL;
@@ -236,6 +259,10 @@ uniform_leaf_lookup(struct gl_context *ctx, GLint location,
 static ALWAYS_INLINE bool
 uniform_leaf_mark_dirty(struct gl_context *ctx, struct gl_uniform_storage *uni)
 {
+   if (unlikely((ctx->Driver.NeedFlush & FLUSH_STORED_VERTICES) ||
+                (MESA_VERBOSE & VERBOSE_STATE)))
+      return false;
+
    const unsigned mask = uni->active_shader_mask;
    if (mask == (1u << MESA_SHADER_VERTEX)) {
       ST_SET_STATE(ctx->NewDriverState, ST_NEW_VS_CONSTANTS);
@@ -287,7 +314,7 @@ void GLAPIENTRY
 _mesa_Uniform1f(GLint location, GLfloat v0)
 {
    GET_CURRENT_CONTEXT(ctx);
-   const uint32_t u0 = fui(v0);
+   const uint32_t u0 = fui_gpr(v0);
    bool noop;
    struct gl_uniform_storage *uni = uniform_leaf_lookup(ctx, location, 1, &noop);
 
@@ -296,7 +323,7 @@ _mesa_Uniform1f(GLint location, GLfloat v0)
       if (wdst[0] == u0)
          return;
       if (likely(uniform_leaf_mark_dirty(ctx, uni))) {
-         uint32_t *ddst = (uint32_t *)uni->driver_storage[0].data;
+         uint32_t *ddst = uni->fast_driver_data;
          wdst[0] = u0;
          ddst[0] = u0;
          return;
@@ -311,8 +338,8 @@ void GLAPIENTRY
 _mesa_Uniform2f(GLint location, GLfloat v0, GLfloat v1)
 {
    GET_CURRENT_CONTEXT(ctx);
-   const uint32_t u0 = fui(v0);
-   const uint32_t u1 = fui(v1);
+   const uint32_t u0 = fui_gpr(v0);
+   const uint32_t u1 = fui_gpr(v1);
    bool noop;
    struct gl_uniform_storage *uni = uniform_leaf_lookup(ctx, location, 2, &noop);
 
@@ -321,7 +348,7 @@ _mesa_Uniform2f(GLint location, GLfloat v0, GLfloat v1)
       if (wdst[0] == u0 && wdst[1] == u1)
          return;
       if (likely(uniform_leaf_mark_dirty(ctx, uni))) {
-         uint32_t *ddst = (uint32_t *)uni->driver_storage[0].data;
+         uint32_t *ddst = uni->fast_driver_data;
          wdst[0] = u0;
          wdst[1] = u1;
          ddst[0] = u0;
@@ -338,9 +365,9 @@ void GLAPIENTRY
 _mesa_Uniform3f(GLint location, GLfloat v0, GLfloat v1, GLfloat v2)
 {
    GET_CURRENT_CONTEXT(ctx);
-   const uint32_t u0 = fui(v0);
-   const uint32_t u1 = fui(v1);
-   const uint32_t u2 = fui(v2);
+   const uint32_t u0 = fui_gpr(v0);
+   const uint32_t u1 = fui_gpr(v1);
+   const uint32_t u2 = fui_gpr(v2);
    bool noop;
    struct gl_uniform_storage *uni = uniform_leaf_lookup(ctx, location, 3, &noop);
 
@@ -349,7 +376,7 @@ _mesa_Uniform3f(GLint location, GLfloat v0, GLfloat v1, GLfloat v2)
       if (wdst[0] == u0 && wdst[1] == u1 && wdst[2] == u2)
          return;
       if (likely(uniform_leaf_mark_dirty(ctx, uni))) {
-         uint32_t *ddst = (uint32_t *)uni->driver_storage[0].data;
+         uint32_t *ddst = uni->fast_driver_data;
          wdst[0] = u0;
          wdst[1] = u1;
          wdst[2] = u2;
@@ -369,10 +396,10 @@ _mesa_Uniform4f(GLint location, GLfloat v0, GLfloat v1, GLfloat v2,
                    GLfloat v3)
 {
    GET_CURRENT_CONTEXT(ctx);
-   const uint32_t u0 = fui(v0);
-   const uint32_t u1 = fui(v1);
-   const uint32_t u2 = fui(v2);
-   const uint32_t u3 = fui(v3);
+   const uint32_t u0 = fui_gpr(v0);
+   const uint32_t u1 = fui_gpr(v1);
+   const uint32_t u2 = fui_gpr(v2);
+   const uint32_t u3 = fui_gpr(v3);
    bool noop;
    struct gl_uniform_storage *uni = uniform_leaf_lookup(ctx, location, 4, &noop);
 
@@ -381,7 +408,7 @@ _mesa_Uniform4f(GLint location, GLfloat v0, GLfloat v1, GLfloat v2,
       if (wdst[0] == u0 && wdst[1] == u1 && wdst[2] == u2 && wdst[3] == u3)
          return;
       if (likely(uniform_leaf_mark_dirty(ctx, uni))) {
-         uint32_t *ddst = (uint32_t *)uni->driver_storage[0].data;
+         uint32_t *ddst = uni->fast_driver_data;
          wdst[0] = u0;
          wdst[1] = u1;
          wdst[2] = u2;

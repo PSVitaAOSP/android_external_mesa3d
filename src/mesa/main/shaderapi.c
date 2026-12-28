@@ -247,6 +247,8 @@ _mesa_free_shader_state(struct gl_context *ctx)
 
    /* Extended for ARB_separate_shader_objects */
    _mesa_reference_pipeline_object(ctx, &ctx->_Shader, NULL);
+   ctx->UniformLeafArray = NULL;
+   ctx->UniformLeafLen = 0;
 
    assert(ctx->Shader.RefCount == 1);
 }
@@ -1462,6 +1464,7 @@ link_program(struct gl_context *ctx, struct gl_shader_program *shProg,
 
    _mesa_update_vertex_processing_mode(ctx);
    _mesa_update_valid_to_render_state(ctx);
+   _mesa_update_uniform_leaf_cache(ctx);
 
    shProg->BinaryRetrievableHint = shProg->BinaryRetrievableHintPending;
 
@@ -1552,6 +1555,7 @@ _mesa_active_program(struct gl_context *ctx, struct gl_shader_program *shProg,
       _mesa_reference_shader_program(ctx, &ctx->Shader.ActiveProgram, shProg);
       _mesa_update_valid_to_render_state(ctx);
    }
+   _mesa_update_uniform_leaf_cache(ctx);
 }
 
 
@@ -2277,6 +2281,7 @@ use_program(GLuint program, bool no_error)
             _mesa_BindProgramPipeline(ctx->Pipeline.Current->Name);
       }
    }
+   _mesa_update_uniform_leaf_cache(ctx);
 
    _mesa_update_vertex_processing_mode(ctx);
 }

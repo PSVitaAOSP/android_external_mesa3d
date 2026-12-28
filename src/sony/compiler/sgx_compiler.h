@@ -590,6 +590,12 @@ struct sgx_fs_pds_tex {
    uint8_t pa_base;       /* first PA word of the returned texel */
 };
 
+struct sgx_sa_span {
+   uint8_t dst;
+   uint8_t len;
+   uint16_t src;
+};
+
 struct sgx_shader {
    enum sgx_stage stage;
    uint64_t *code;
@@ -608,10 +614,12 @@ struct sgx_shader {
    unsigned num_sa;
    uint8_t *sa_dyn_idx;         /* non-SGX_SA_LITERAL indices in sa[] (when num_sa <= 128) */
    uint32_t *sa_dyn_slot;       /* sa[sa_dyn_idx[k]].value when sa_dyn_all_uniform */
+   struct sgx_sa_span *sa_dyn_spans; /* coalesced (dst, len, src) uniform spans */
    uint32_t *sa_template;       /* pre-filled literal values (0 for dynamic slots) */
    uint32_t max_sa_dyn_slot;    /* max entry of sa_dyn_slot[] */
    uint32_t sa_dyn_slot_base;   /* sa_dyn_slot[0] when sa_dyn_contig */
    uint16_t num_sa_dyn;
+   uint16_t num_sa_spans;
    uint8_t sa_dyn_base;         /* sa_dyn_idx[0] when sa_dyn_contig */
    bool sa_dyn_all_uniform;     /* every dynamic slot in sa_dyn_idx is SGX_SA_UNIFORM */
    bool sa_dyn_contig;          /* sa_dyn_idx[k] == base+k && sa_dyn_slot[k] == slot_base+k */

@@ -13632,6 +13632,7 @@ sgx_compile(struct nir_shader *s, const struct sgx_key *key,
       free(sh->mem_tex);
       free(sh->sa_dyn_idx);
       free(sh->sa_dyn_slot);
+      free(sh->sa_dyn_spans);
       free(sh->sa_template);
       free(sh->sa);
       free(sh);
@@ -13665,6 +13666,8 @@ sgx_shader_init_sa_dyn(struct sgx_shader *sh)
       }
    }
    uint32_t *slots = NULL;
+   struct sgx_sa_span *spans = NULL;
+   uint16_t num_spans = 0;
    uint32_t max_slot = 0;
    bool contig = false;
    uint8_t dyn_base = 0;
@@ -13683,14 +13686,38 @@ sgx_shader_init_sa_dyn(struct sgx_shader *sh)
             if (dyn[iter] != dyn_base + iter || slot != slot_base + iter)
                contig = false;
          }
+         if (max_slot <= UINT16_MAX) {
+            spans = static_cast<struct sgx_sa_span *>(malloc(n * sizeof(*spans)));
+            if (spans) {
+               for (uint16_t iter = 0; iter < n; iter++) {
+                  const uint8_t d = dyn[iter];
+                  const uint16_t s = static_cast<uint16_t>(slots[iter]);
+                  if (num_spans > 0) {
+                     struct sgx_sa_span *prev = &spans[num_spans - 1];
+                     if (d == prev->dst + prev->len &&
+                         s == prev->src + prev->len &&
+                         prev->len < UINT8_MAX) {
+                        prev->len++;
+                        continue;
+                     }
+                  }
+                  spans[num_spans].dst = d;
+                  spans[num_spans].len = 1;
+                  spans[num_spans].src = s;
+                  num_spans++;
+               }
+            }
+         }
       }
    }
    sh->sa_dyn_idx = dyn;
    sh->sa_dyn_slot = slots;
+   sh->sa_dyn_spans = spans;
    sh->sa_template = tmpl;
    sh->max_sa_dyn_slot = max_slot;
    sh->sa_dyn_slot_base = slot_base;
    sh->num_sa_dyn = n;
+   sh->num_sa_spans = num_spans;
    sh->sa_dyn_base = dyn_base;
    sh->sa_dyn_all_uniform = all_uniform;
    sh->sa_dyn_contig = contig;
@@ -13734,6 +13761,7 @@ sgx_shader_free(struct sgx_shader *sh)
    free(sh->disasm);
    free(sh->sa_dyn_idx);
    free(sh->sa_dyn_slot);
+   free(sh->sa_dyn_spans);
    free(sh->sa_template);
    free(sh->sa);
    free(sh);

@@ -1526,13 +1526,32 @@ _mesa_buffer_unmap_all_mappings(struct gl_context *ctx,
 /* API Functions                                                      */
 /**********************************************************************/
 
+static void __attribute__((noinline))
+bind_buffer_no_error_slow(struct gl_context *ctx, GLenum target, GLuint buffer)
+{
+   struct gl_buffer_object **bindTarget = get_buffer_target(ctx, target, true);
+   bind_buffer_object(ctx, bindTarget, buffer, true);
+}
+
 void GLAPIENTRY
 _mesa_BindBuffer_no_error(GLenum target, GLuint buffer)
 {
    GET_CURRENT_CONTEXT(ctx);
+   struct gl_buffer_object *cur;
 
-   struct gl_buffer_object **bindTarget = get_buffer_target(ctx, target, true);
-   bind_buffer_object(ctx, bindTarget, buffer, true);
+   if (likely(target == GL_ARRAY_BUFFER_ARB)) {
+      cur = ctx->Array.ArrayBufferObj;
+   } else if (likely(target == GL_ELEMENT_ARRAY_BUFFER_ARB)) {
+      cur = ctx->Array.VAO->IndexBufferObj;
+   } else {
+      bind_buffer_no_error_slow(ctx, target, buffer);
+      return;
+   }
+
+   if (buffer == 0 ? cur == NULL : _mesa_is_same_buffer_object(cur, buffer))
+      return;
+
+   bind_buffer_no_error_slow(ctx, target, buffer);
 }
 
 

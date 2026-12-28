@@ -66,6 +66,10 @@ _mesa_delete_pipeline_object(struct gl_context *ctx,
    }
 
    _mesa_reference_shader_program(ctx, &obj->ActiveProgram, NULL);
+   if (ctx && obj == ctx->_Shader) {
+      ctx->UniformLeafArray = NULL;
+      ctx->UniformLeafLen = 0;
+   }
    free(obj->Label);
    ralloc_free(obj);
 }
@@ -100,6 +104,8 @@ _mesa_init_pipeline(struct gl_context *ctx)
    /* Install a default Pipeline */
    ctx->Pipeline.Default = _mesa_new_pipeline_object(ctx, 0);
    _mesa_reference_pipeline_object(ctx, &ctx->_Shader, ctx->Pipeline.Default);
+   ctx->UniformLeafArray = NULL;
+   ctx->UniformLeafLen = 0;
 }
 
 
@@ -122,6 +128,8 @@ void
 _mesa_free_pipeline_data(struct gl_context *ctx)
 {
    _mesa_reference_pipeline_object(ctx, &ctx->_Shader, NULL);
+   ctx->UniformLeafArray = NULL;
+   ctx->UniformLeafLen = 0;
    _mesa_DeinitHashTable(&ctx->Pipeline.Objects, delete_pipelineobj_cb, ctx);
    _mesa_delete_pipeline_object(ctx, ctx->Pipeline.Default);
 }
@@ -412,8 +420,10 @@ active_shader_program(struct gl_context *ctx, GLuint pipeline, GLuint program,
    }
 
    _mesa_reference_shader_program(ctx, &pipe->ActiveProgram, shProg);
-   if (pipe == ctx->_Shader)
+   if (pipe == ctx->_Shader) {
       _mesa_update_valid_to_render_state(ctx);
+      _mesa_update_uniform_leaf_cache(ctx);
+   }
 }
 
 void GLAPIENTRY
@@ -533,6 +543,7 @@ _mesa_bind_pipeline(struct gl_context *ctx,
             _mesa_program_init_subroutine_defaults(ctx, prog);
          }
       }
+      _mesa_update_uniform_leaf_cache(ctx);
 
       _mesa_update_vertex_processing_mode(ctx);
       _mesa_update_allow_draw_out_of_order(ctx);

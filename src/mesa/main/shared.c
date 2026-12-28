@@ -465,6 +465,16 @@ _mesa_reference_shared_state(struct gl_context *ctx,
       /* reference new state */
       simple_mtx_lock(&state->Mutex);
       state->RefCount++;
+      if (state->RefCount > 1) {
+         list_for_each_entry(struct gl_context, shared_ctx, &state->Contexts, SharedLink) {
+            shared_ctx->UniformLeafArray = NULL;
+            shared_ctx->UniformLeafLen = 0;
+         }
+         if (ctx) {
+            ctx->UniformLeafArray = NULL;
+            ctx->UniformLeafLen = 0;
+         }
+      }
       *ptr = state;
       simple_mtx_unlock(&state->Mutex);
    }

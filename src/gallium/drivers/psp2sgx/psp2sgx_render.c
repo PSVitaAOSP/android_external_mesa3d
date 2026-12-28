@@ -37,6 +37,9 @@
 #include <stdio.h>
 #include <string.h>
 #include <unistd.h>
+#ifdef __ARM_NEON
+#include <arm_neon.h>
+#endif
 
 #include "util/log.h"
 #include "util/simple_mtx.h"
@@ -795,12 +798,20 @@ psp2sgx_job_draw(struct psp2sgx_job *job, const struct psp2sgx_draw *d)
             const uint32_t *b = &d->pds_tex[0][0];
             const unsigned words = num_pds_tex * 4u;
 
+#ifdef __ARM_NEON
+            uint32x4_t diff = vdupq_n_u32(0);
+            for (i = 0; i < words; i += 4)
+               diff = vorrq_u32(diff, veorq_u32(vld1q_u32(a + i), vld1q_u32(b + i)));
+            uint32x2_t d2 = vorr_u32(vget_low_u32(diff), vget_high_u32(diff));
+            pds_tex_eq = (vget_lane_u64(vreinterpret_u64_u32(d2), 0) == 0);
+#else
             for (i = 0; i < words; i++) {
                if (a[i] != b[i]) {
                   pds_tex_eq = false;
                   break;
                }
             }
+#endif
          }
          fs_prim_hit = pds_tex_eq;
       }
@@ -1161,19 +1172,28 @@ psp2sgx_job_draw(struct psp2sgx_job *job, const struct psp2sgx_draw *d)
             continue;
          bool fetch_eq = true;
          if (d->num_fetch) {
-            if (job->vs_pds_cache[c].fetch[0].address != d->fetch[0].address)
+            if (job->vs_pds_cache[c].fetch[0].address != d->fetch[0].address ||
+                job->vs_pds_cache[c].fetch[0].stride != d->fetch[0].stride)
                continue;
-            STATIC_ASSERT(sizeof(d->fetch[0]) % 4 == 0);
+            STATIC_ASSERT(sizeof(d->fetch[0]) == 16);
             const uint32_t *a = (const uint32_t *)job->vs_pds_cache[c].fetch;
             const uint32_t *b = (const uint32_t *)d->fetch;
-            const unsigned words = d->num_fetch * (sizeof(d->fetch[0]) / 4u);
+            const unsigned words = d->num_fetch * 4u;
 
-            for (unsigned wi = 1; wi < words; wi++) {
+#ifdef __ARM_NEON
+            uint32x4_t diff = vdupq_n_u32(0);
+            for (unsigned wi = 0; wi < words; wi += 4)
+               diff = vorrq_u32(diff, veorq_u32(vld1q_u32(a + wi), vld1q_u32(b + wi)));
+            uint32x2_t d2 = vorr_u32(vget_low_u32(diff), vget_high_u32(diff));
+            fetch_eq = (vget_lane_u64(vreinterpret_u64_u32(d2), 0) == 0);
+#else
+            for (unsigned wi = 2; wi < words; wi++) {
                if (a[wi] != b[wi]) {
                   fetch_eq = false;
                   break;
                }
             }
+#endif
          }
          if (fetch_eq) {
             vs_pds = job->vs_pds_cache[c].vs_pds;

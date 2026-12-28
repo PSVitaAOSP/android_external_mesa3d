@@ -480,8 +480,8 @@ _mesa_set_framebuffer_srgb(struct gl_context *ctx, GLboolean state)
  * are effectivly present before updating. Notifies the driver via
  * dd_function_table::Enable.
  */
-void
-_mesa_set_enable(struct gl_context *ctx, GLenum cap, GLboolean state)
+static void __attribute__((noinline))
+set_enable_slow(struct gl_context *ctx, GLenum cap, GLboolean state)
 {
    /* Fast-path the hottest GLES draw-state toggles ahead of the large switch. */
    if (cap == GL_BLEND) {
@@ -1481,6 +1481,16 @@ invalid_enum_error:
 
 
 /**
+ * Perform glEnable and glDisable calls.
+ */
+void
+_mesa_set_enable(struct gl_context *ctx, GLenum cap, GLboolean state)
+{
+   set_enable_slow(ctx, cap, state);
+}
+
+
+/**
  * Enable GL capability.  Called by glEnable()
  * \param cap  state to enable.
  */
@@ -1489,7 +1499,23 @@ _mesa_Enable( GLenum cap )
 {
    GET_CURRENT_CONTEXT(ctx);
 
-   _mesa_set_enable( ctx, cap, GL_TRUE );
+   if (cap == GL_BLEND) {
+      if (ctx->Color.BlendEnabled ==
+          (GLbitfield)((1u << ctx->Const.MaxDrawBuffers) - 1u))
+         return;
+   } else if (cap == GL_DEPTH_TEST) {
+      if (ctx->Depth.Test)
+         return;
+   } else if (cap == GL_CULL_FACE) {
+      if (ctx->Polygon.CullFlag)
+         return;
+   } else if (cap == GL_SCISSOR_TEST) {
+      if (ctx->Scissor.EnableFlags ==
+          (GLbitfield)((1u << ctx->Const.MaxViewports) - 1u))
+         return;
+   }
+
+   set_enable_slow(ctx, cap, GL_TRUE);
 }
 
 
@@ -1502,7 +1528,21 @@ _mesa_Disable( GLenum cap )
 {
    GET_CURRENT_CONTEXT(ctx);
 
-   _mesa_set_enable( ctx, cap, GL_FALSE );
+   if (cap == GL_BLEND) {
+      if (ctx->Color.BlendEnabled == 0)
+         return;
+   } else if (cap == GL_DEPTH_TEST) {
+      if (!ctx->Depth.Test)
+         return;
+   } else if (cap == GL_CULL_FACE) {
+      if (!ctx->Polygon.CullFlag)
+         return;
+   } else if (cap == GL_SCISSOR_TEST) {
+      if (ctx->Scissor.EnableFlags == 0)
+         return;
+   }
+
+   set_enable_slow(ctx, cap, GL_FALSE);
 }
 
 

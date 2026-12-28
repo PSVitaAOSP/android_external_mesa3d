@@ -892,6 +892,7 @@ struct gl_uniform_storage {
     * with a single aligned uniform_native driver storage slot.
     */
    uint8_t fast_float_comps;
+   uint32_t *fast_driver_data;
 
    /**
     * Index within gl_shader_program::AtomicBuffers[] of the atomic

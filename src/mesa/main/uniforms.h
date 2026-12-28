@@ -93,6 +93,9 @@ extern void
 _mesa_flush_vertices_for_uniforms(struct gl_context *ctx,
                                   struct gl_uniform_storage *uni);
 
+extern void
+_mesa_update_uniform_leaf_cache(struct gl_context *ctx);
+
 extern GLint
 _mesa_GetUniformLocation_impl(GLuint programObj, const GLcharARB *name,
                               bool glthread);

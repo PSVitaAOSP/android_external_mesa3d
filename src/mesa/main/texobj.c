@@ -1812,12 +1812,27 @@ bind_texture(struct gl_context *ctx, GLenum target, GLuint texName,
    bind_texture_slow(ctx, target, texName, texunit, no_error, caller);
 }
 
+static void __attribute__((noinline))
+bind_texture_no_error_slow(struct gl_context *ctx, GLenum target, GLuint texName)
+{
+   bind_texture_slow(ctx, target, texName, ctx->Texture.CurrentUnit, true,
+                     "glBindTexture");
+}
+
 void GLAPIENTRY
 _mesa_BindTexture_no_error(GLenum target, GLuint texName)
 {
    GET_CURRENT_CONTEXT(ctx);
-   bind_texture(ctx, target, texName, ctx->Texture.CurrentUnit, true,
-                "glBindTexture");
+   if (likely(target == GL_TEXTURE_2D && texName != 0 &&
+              ctx->Shared->RefCount == 1)) {
+      struct gl_texture_object *cur =
+         ctx->Texture.Unit[ctx->Texture.CurrentUnit].CurrentTex[TEXTURE_2D_INDEX];
+      if (likely(cur && cur->Name == texName && !cur->DeletePending &&
+                 cur->Target == GL_TEXTURE_2D))
+         return;
+   }
+
+   bind_texture_no_error_slow(ctx, target, texName);
 }
 
 

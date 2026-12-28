@@ -3260,10 +3260,15 @@ struct gl_dispatch
  * Think of this as a base class from which device drivers will derive
  * sub classes.
  */
+struct range_entry;
+
 struct gl_context
 {
    /** State possibly shared with other contexts in the address space */
    struct gl_shared_state *Shared;
+   /** Cached active UniformRemapTable->sorted_array for single-context leaf glUniform*f */
+   const struct range_entry *UniformLeafArray;
+   unsigned UniformLeafLen;
    struct list_head SharedLink;
 
    /** Only accessible while Shared->Mutex is held */

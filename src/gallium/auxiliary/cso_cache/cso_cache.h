@@ -75,6 +75,9 @@
 
 #include <stdint.h>
 #include <string.h>
+#if defined(__ARM_NEON) && !defined(__cplusplus)
+#include <arm_neon.h>
+#endif
 
 #include "pipe/p_context.h"
 #include "pipe/p_state.h"
@@ -200,8 +203,19 @@ cso_mem_eq(const void *a, const void *b, size_t size)
       const uint32_t *wa = (const uint32_t *)a;
       const uint32_t *wb = (const uint32_t *)b;
       size_t words = size >> 2;
+      size_t i = 0;
 
-      for (size_t i = 0; i < words; i++) {
+#if defined(__ARM_NEON) && !defined(__cplusplus)
+      if (words >= 4) {
+         uint32x4_t diff = vdupq_n_u32(0);
+         for (; i + 4 <= words; i += 4)
+            diff = vorrq_u32(diff, veorq_u32(vld1q_u32(wa + i), vld1q_u32(wb + i)));
+         uint32x2_t d = vorr_u32(vget_low_u32(diff), vget_high_u32(diff));
+         if (vget_lane_u64(vreinterpret_u64_u32(d), 0) != 0)
+            return false;
+      }
+#endif
+      for (; i < words; i++) {
          if (wa[i] != wb[i])
             return false;
       }
@@ -210,8 +224,8 @@ cso_mem_eq(const void *a, const void *b, size_t size)
          const uint8_t *ba = (const uint8_t *)(wa + words);
          const uint8_t *bb = (const uint8_t *)(wb + words);
 
-         for (size_t i = 0; i < rem; i++) {
-            if (ba[i] != bb[i])
+         for (size_t j = 0; j < rem; j++) {
+            if (ba[j] != bb[j])
                return false;
          }
       }

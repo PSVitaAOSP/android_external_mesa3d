@@ -329,6 +329,10 @@ _mesa_clear_shader_program_data(struct gl_context *ctx,
       }
    }
 
+   if (ctx) {
+      ctx->UniformLeafArray = NULL;
+      ctx->UniformLeafLen = 0;
+   }
    shProg->UniformRemapTable =
       util_reset_range_remap(shProg->UniformRemapTable);
    ir_exec_list_make_empty(&shProg->EmptyUniformLocations);
@@ -355,6 +359,10 @@ _mesa_free_shader_program_data(struct gl_context *ctx,
 
    _mesa_clear_shader_program_data(ctx, shProg);
 
+   if (ctx) {
+      ctx->UniformLeafArray = NULL;
+      ctx->UniformLeafLen = 0;
+   }
    if (shProg->UniformRemapTable) {
       ralloc_free(shProg->UniformRemapTable);
       shProg->UniformRemapTable = NULL;

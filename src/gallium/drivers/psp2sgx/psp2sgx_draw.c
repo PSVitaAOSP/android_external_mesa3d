@@ -726,6 +726,32 @@ build_sa(struct psp2sgx_context *ctx, struct psp2sgx_job *job,
 /* A vertex or fragment program's: with images, its uniforms and then the units' parameters
  * (the slots sgx_nir_lower_images gave them) as constant buffer 0, the images' buffers in
  * the job */
+static ALWAYS_INLINE void
+copy_sa_span(uint32_t *dst, const uint32_t *src, unsigned len)
+{
+   if (len == 2) {
+      dst[0] = src[0];
+      dst[1] = src[1];
+   } else if (len == 4) {
+#ifdef __ARM_NEON
+      vst1q_u32(dst, vld1q_u32(src));
+#else
+      dst[0] = src[0];
+      dst[1] = src[1];
+      dst[2] = src[2];
+      dst[3] = src[3];
+#endif
+   } else {
+      unsigned k = 0;
+#ifdef __ARM_NEON
+      for (; k + 4 <= len; k += 4)
+         vst1q_u32(dst + k, vld1q_u32(src + k));
+#endif
+      for (; k < len; k++)
+         dst[k] = src[k];
+   }
+}
+
 static uint32_t
 build_sa_images(struct psp2sgx_context *ctx, struct psp2sgx_job *job,
                 const struct sgx_shader *sh, unsigned stage, const struct psp2sgx_draw *d,
@@ -858,6 +884,63 @@ build_sa(struct psp2sgx_context *ctx, struct psp2sgx_job *job,
                   break;
                }
             }
+         } else if (direct_consts && sh->sa_dyn_spans) {
+            const uint32_t *uconsts = (const uint32_t *)consts;
+            const struct sgx_sa_span *spans = sh->sa_dyn_spans;
+            const unsigned nspans = sh->num_sa_spans;
+
+            for (unsigned s = 0; s < nspans; s++) {
+               const struct sgx_sa_span sp = spans[s];
+               const uint32_t *src = uconsts + sp.src;
+               uint32_t *dst = prev + sp.dst;
+
+               if (sp.len == 2) {
+                  const uint32_t v0 = src[0], v1 = src[1];
+                  if (v0 != dst[0] || v1 != dst[1]) {
+                     same = false;
+                     in_place = true;
+                     dst[0] = v0;
+                     dst[1] = v1;
+                     for (s++; s < nspans; s++)
+                        copy_sa_span(prev + spans[s].dst, uconsts + spans[s].src,
+                                     spans[s].len);
+                     break;
+                  }
+               } else if (sp.len == 4) {
+                  const uint32_t v0 = src[0], v1 = src[1], v2 = src[2], v3 = src[3];
+                  if (v0 != dst[0] || v1 != dst[1] || v2 != dst[2] || v3 != dst[3]) {
+                     same = false;
+                     in_place = true;
+                     dst[0] = v0;
+                     dst[1] = v1;
+                     dst[2] = v2;
+                     dst[3] = v3;
+                     for (s++; s < nspans; s++)
+                        copy_sa_span(prev + spans[s].dst, uconsts + spans[s].src,
+                                     spans[s].len);
+                     break;
+                  }
+               } else {
+                  bool diff = false;
+                  for (unsigned k = 0; k < sp.len; k++) {
+                     if (src[k] != dst[k]) {
+                        diff = true;
+                        dst[k] = src[k];
+                        for (k++; k < sp.len; k++)
+                           dst[k] = src[k];
+                        break;
+                     }
+                  }
+                  if (diff) {
+                     same = false;
+                     in_place = true;
+                     for (s++; s < nspans; s++)
+                        copy_sa_span(prev + spans[s].dst, uconsts + spans[s].src,
+                                     spans[s].len);
+                     break;
+                  }
+               }
+            }
          } else if (direct_consts) {
             const uint32_t *uconsts = (const uint32_t *)consts;
             const uint32_t *slots = sh->sa_dyn_slot;
@@ -906,6 +989,13 @@ build_sa(struct psp2sgx_context *ctx, struct psp2sgx_job *job,
 
          for (unsigned iter = 0; iter < sh->num_sa_dyn; iter++)
             p[iter] = uconsts[iter];
+      } else if (direct_consts && sh->sa_dyn_spans) {
+         const uint32_t *uconsts = (const uint32_t *)consts;
+         const struct sgx_sa_span *spans = sh->sa_dyn_spans;
+         const unsigned nspans = sh->num_sa_spans;
+
+         for (unsigned s = 0; s < nspans; s++)
+            copy_sa_span(img_buf + spans[s].dst, uconsts + spans[s].src, spans[s].len);
       } else if (direct_consts) {
          const uint32_t *uconsts = (const uint32_t *)consts;
          const uint32_t *slots = sh->sa_dyn_slot;
