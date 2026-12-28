@@ -108,8 +108,8 @@ psp2sgx_job_create(struct psp2sgx_context *ctx)
    }
    util_dynarray_init(&job->bos, NULL);
    util_dynarray_init(&job->bo_flags, NULL);
-   util_dynarray_init(&job->vdm, NULL);
-   util_dynarray_init(&job->indirect, NULL);
+   util_dynarray_ensure_cap(&job->bos, 64 * sizeof(struct psp2sgx_bo *));
+   util_dynarray_ensure_cap(&job->bo_flags, 64 * sizeof(uint8_t));
    util_dynarray_init(&job->chunks[0], NULL);
    util_dynarray_init(&job->chunks[1], NULL);
    job->data.heap = PSP2SGX_BO_HEAP_GENERAL;
@@ -140,8 +140,6 @@ psp2sgx_job_destroy(struct psp2sgx_job *job)
       psp2sgx_bo_unreference(bo);
    util_dynarray_fini(&job->bos);
    util_dynarray_fini(&job->bo_flags);
-   util_dynarray_fini(&job->vdm);
-   util_dynarray_fini(&job->indirect);
    psp2sgx_bo_unreference(&job->data.bo);
    psp2sgx_bo_unreference(&job->pds.bo);
    pipe_resource_reference(&job->cbuf.texture, NULL);
@@ -250,13 +248,18 @@ psp2sgx_job_alloc_slow(struct psp2sgx_job *job, bool pds, uint32_t size,
       psp2sgx_job_add_bo(job, bo, false);
       psp2sgx_bo_unreference(&a->bo);
       a->bo = bo;
+      a->map = NULL;
+      a->size = 0;
       offset = 0;
    }
    map = psp2sgx_bo_map(a->bo);
    if (!map)
       return NULL;
+   a->map = map;
+   a->gpu_va = a->bo->gpu_va;
+   a->size = a->bo->size;
    a->offset = offset + size;
-   *va = a->bo->gpu_va + offset;
+   *va = a->gpu_va + offset;
    return map + offset;
 }
 

@@ -51,54 +51,48 @@
 static GLuint
 translate_blend(GLenum blend)
 {
-   switch (blend) {
-   /* blend functions */
-   case GL_FUNC_ADD:
-      return PIPE_BLEND_ADD;
-   case GL_FUNC_SUBTRACT:
-      return PIPE_BLEND_SUBTRACT;
-   case GL_FUNC_REVERSE_SUBTRACT:
-      return PIPE_BLEND_REVERSE_SUBTRACT;
-   case GL_MIN:
-      return PIPE_BLEND_MIN;
-   case GL_MAX:
-      return PIPE_BLEND_MAX;
+   if (blend <= GL_ONE)
+      return blend == GL_ZERO ? PIPE_BLENDFACTOR_ZERO : PIPE_BLENDFACTOR_ONE;
 
-   /* blend factors */
-   case GL_ONE:
-      return PIPE_BLENDFACTOR_ONE;
-   case GL_SRC_COLOR:
-      return PIPE_BLENDFACTOR_SRC_COLOR;
-   case GL_SRC_ALPHA:
-      return PIPE_BLENDFACTOR_SRC_ALPHA;
-   case GL_DST_ALPHA:
-      return PIPE_BLENDFACTOR_DST_ALPHA;
-   case GL_DST_COLOR:
-      return PIPE_BLENDFACTOR_DST_COLOR;
-   case GL_SRC_ALPHA_SATURATE:
-      return PIPE_BLENDFACTOR_SRC_ALPHA_SATURATE;
-   case GL_CONSTANT_COLOR:
-      return PIPE_BLENDFACTOR_CONST_COLOR;
-   case GL_CONSTANT_ALPHA:
-      return PIPE_BLENDFACTOR_CONST_ALPHA;
+   if (blend >= GL_SRC_COLOR && blend <= GL_SRC_ALPHA_SATURATE) {
+      static const uint8_t lut_0300[9] = {
+         PIPE_BLENDFACTOR_SRC_COLOR,           /* 0x0300 GL_SRC_COLOR */
+         PIPE_BLENDFACTOR_INV_SRC_COLOR,       /* 0x0301 GL_ONE_MINUS_SRC_COLOR */
+         PIPE_BLENDFACTOR_SRC_ALPHA,           /* 0x0302 GL_SRC_ALPHA */
+         PIPE_BLENDFACTOR_INV_SRC_ALPHA,       /* 0x0303 GL_ONE_MINUS_SRC_ALPHA */
+         PIPE_BLENDFACTOR_DST_ALPHA,           /* 0x0304 GL_DST_ALPHA */
+         PIPE_BLENDFACTOR_INV_DST_ALPHA,       /* 0x0305 GL_ONE_MINUS_DST_ALPHA */
+         PIPE_BLENDFACTOR_DST_COLOR,           /* 0x0306 GL_DST_COLOR */
+         PIPE_BLENDFACTOR_INV_DST_COLOR,       /* 0x0307 GL_ONE_MINUS_DST_COLOR */
+         PIPE_BLENDFACTOR_SRC_ALPHA_SATURATE,  /* 0x0308 GL_SRC_ALPHA_SATURATE */
+      };
+      return lut_0300[blend - GL_SRC_COLOR];
+   }
+
+   if (blend >= GL_CONSTANT_COLOR && blend <= GL_FUNC_REVERSE_SUBTRACT) {
+      static const uint8_t lut_8001[11] = {
+         PIPE_BLENDFACTOR_CONST_COLOR,         /* 0x8001 GL_CONSTANT_COLOR */
+         PIPE_BLENDFACTOR_INV_CONST_COLOR,     /* 0x8002 GL_ONE_MINUS_CONSTANT_COLOR */
+         PIPE_BLENDFACTOR_CONST_ALPHA,         /* 0x8003 GL_CONSTANT_ALPHA */
+         PIPE_BLENDFACTOR_INV_CONST_ALPHA,     /* 0x8004 GL_ONE_MINUS_CONSTANT_ALPHA */
+         0xff,                                 /* 0x8005 unused */
+         PIPE_BLEND_ADD,                       /* 0x8006 GL_FUNC_ADD */
+         PIPE_BLEND_MIN,                       /* 0x8007 GL_MIN */
+         PIPE_BLEND_MAX,                       /* 0x8008 GL_MAX */
+         0xff,                                 /* 0x8009 unused */
+         PIPE_BLEND_SUBTRACT,                  /* 0x800A GL_FUNC_SUBTRACT */
+         PIPE_BLEND_REVERSE_SUBTRACT,          /* 0x800B GL_FUNC_REVERSE_SUBTRACT */
+      };
+      uint8_t v = lut_8001[blend - GL_CONSTANT_COLOR];
+      if (likely(v != 0xff))
+         return v;
+   }
+
+   switch (blend) {
    case GL_SRC1_COLOR:
       return PIPE_BLENDFACTOR_SRC1_COLOR;
    case GL_SRC1_ALPHA:
       return PIPE_BLENDFACTOR_SRC1_ALPHA;
-   case GL_ZERO:
-      return PIPE_BLENDFACTOR_ZERO;
-   case GL_ONE_MINUS_SRC_COLOR:
-      return PIPE_BLENDFACTOR_INV_SRC_COLOR;
-   case GL_ONE_MINUS_SRC_ALPHA:
-      return PIPE_BLENDFACTOR_INV_SRC_ALPHA;
-   case GL_ONE_MINUS_DST_COLOR:
-      return PIPE_BLENDFACTOR_INV_DST_COLOR;
-   case GL_ONE_MINUS_DST_ALPHA:
-      return PIPE_BLENDFACTOR_INV_DST_ALPHA;
-   case GL_ONE_MINUS_CONSTANT_COLOR:
-      return PIPE_BLENDFACTOR_INV_CONST_COLOR;
-   case GL_ONE_MINUS_CONSTANT_ALPHA:
-      return PIPE_BLENDFACTOR_INV_CONST_ALPHA;
    case GL_ONE_MINUS_SRC1_COLOR:
       return PIPE_BLENDFACTOR_INV_SRC1_COLOR;
    case GL_ONE_MINUS_SRC1_ALPHA:

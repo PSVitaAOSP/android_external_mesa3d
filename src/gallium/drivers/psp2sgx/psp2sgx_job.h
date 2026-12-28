@@ -22,6 +22,9 @@
 struct psp2sgx_arena {
    uint32_t heap;
    struct psp2sgx_bo *bo;
+   char *map;
+   uint32_t gpu_va;
+   uint32_t size;
    uint32_t offset;
 };
 
@@ -50,16 +53,10 @@ struct psp2sgx_fetch {
 /*
  * An indirect draw's index lists (ES 3.1): its count, instances and first vertex or index
  * are in GPU memory, so a patch dispatch (psp2sgx_indirect_patch) writes the lists in the
- * job's data, which the control stream links to at `word`; the lists' last word, at
- * `back`, links back to the word after it, written when the flush places the stream
- * (psp2sgx_render.c). Until the patch runs the lists are the draw's state block three
- * times over each: nothing drawn.
+ * job's data, which the control stream links to; the lists' last word links directly back
+ * to the word after that link in the VDM GPU chunk (psp2sgx_render.c). Until the patch
+ * runs the lists are the draw's state block three times over each: nothing drawn.
  */
-struct psp2sgx_indirect {
-   unsigned word;
-   uint32_t *back;
-};
-
 /* What psp2sgx_job_draw leaves for an indirect draw's patch */
 struct psp2sgx_indirect_words {
    /* in: the index lists the draw takes, a block of the sequential list each (a
@@ -166,8 +163,11 @@ struct psp2sgx_job {
    struct psp2sgx_arena pds;            /* PDS heap */
    /* the context's chunks the job took: struct psp2sgx_bo *, by arena */
    struct util_dynarray chunks[2];
-   struct util_dynarray vdm;            /* control stream words, copied at flush */
-   struct util_dynarray indirect;       /* struct psp2sgx_indirect */
+   /* VDM control stream written directly into VDM_LINK-chained WC GPU chunks */
+   uint32_t *vdm_base, *vdm_cur;
+   uint32_t vdm_rem;
+   uint32_t vdm_first_va, vdm_cur_va;
+   bool vdm_oom;
    unsigned num_draws;
    unsigned clear_draws;                /* of them, a colour clear's quad */
 
@@ -287,13 +287,13 @@ psp2sgx_job_alloc(struct psp2sgx_job *job, bool pds, uint32_t size,
 {
    struct psp2sgx_arena *a = pds ? &job->pds : &job->data;
 
-   if (a->bo && a->bo->map) {
+   if (likely(a->map != NULL)) {
       const uint32_t offset = (a->offset + align - 1) & ~(align - 1);
 
-      if (size <= a->bo->size && offset <= a->bo->size - size) {
+      if (likely(size <= a->size && offset <= a->size - size)) {
          a->offset = offset + size;
-         *va = a->bo->gpu_va + offset;
-         return (char *)a->bo->map + offset;
+         *va = a->gpu_va + offset;
+         return a->map + offset;
       }
    }
    return psp2sgx_job_alloc_slow(job, pds, size, align, va);

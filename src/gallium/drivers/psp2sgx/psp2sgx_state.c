@@ -637,10 +637,53 @@ set_vertex_buffers(struct pipe_context *pctx, unsigned count,
                    const struct pipe_vertex_buffer *vb)
 {
    struct psp2sgx_context *ctx = psp2sgx_context(pctx);
+   struct pipe_vertex_buffer *dst = ctx->vertex_buffers;
+   const unsigned old_count = ctx->num_vertex_buffers;
+   unsigned last_nonnull = 0;
+   unsigned i = 0;
 
-   /* takes over the caller's references */
-   util_set_vertex_buffers_count(ctx->vertex_buffers,
-                                 &ctx->num_vertex_buffers, vb, count);
+   if (vb) {
+      for (; i < count; i++) {
+         const struct pipe_vertex_buffer *s = &vb[i];
+         struct pipe_vertex_buffer *d = &dst[i];
+
+         if (s->buffer.resource)
+            last_nonnull = i + 1;
+
+         if (d->is_user_buffer == s->is_user_buffer &&
+             d->buffer.resource == s->buffer.resource) {
+            d->buffer_offset = s->buffer_offset;
+            continue;
+         }
+
+         if (!d->is_user_buffer && !s->is_user_buffer) {
+            pipe_resource_reference(&d->buffer.resource, s->buffer.resource);
+            d->buffer_offset = s->buffer_offset;
+         } else {
+            if (!d->is_user_buffer)
+               pipe_resource_reference(&d->buffer.resource, NULL);
+            d->is_user_buffer = s->is_user_buffer;
+            d->buffer_offset = s->buffer_offset;
+            if (s->is_user_buffer) {
+               d->buffer.user = s->buffer.user;
+            } else {
+               d->buffer.resource = NULL;
+               pipe_resource_reference(&d->buffer.resource, s->buffer.resource);
+            }
+         }
+      }
+   }
+
+   for (; i < old_count; i++) {
+      if (dst[i].is_user_buffer)
+         dst[i].buffer.user = NULL;
+      else
+         pipe_resource_reference(&dst[i].buffer.resource, NULL);
+      dst[i].is_user_buffer = false;
+      dst[i].buffer_offset = 0;
+   }
+
+   ctx->num_vertex_buffers = last_nonnull;
 }
 
 /* ---- the rest of the bound state ---- */

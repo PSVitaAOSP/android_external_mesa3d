@@ -87,6 +87,13 @@ scissor(struct gl_context *ctx, GLint x, GLint y, GLsizei width, GLsizei height)
       set_scissor_no_notify(ctx, i, x, y, width, height);
 }
 
+static void __attribute__((noinline))
+scissor_no_error_slow(GLint x, GLint y, GLsizei width, GLsizei height)
+{
+   GET_CURRENT_CONTEXT(ctx);
+   scissor(ctx, x, y, width, height);
+}
+
 /**
  * Called via glScissor
  */
@@ -94,7 +101,13 @@ void GLAPIENTRY
 _mesa_Scissor_no_error(GLint x, GLint y, GLsizei width, GLsizei height)
 {
    GET_CURRENT_CONTEXT(ctx);
-   scissor(ctx, x, y, width, height);
+   if (likely(ctx->Const.MaxViewports == 1) &&
+       x == ctx->Scissor.ScissorArray[0].X &&
+       y == ctx->Scissor.ScissorArray[0].Y &&
+       width == ctx->Scissor.ScissorArray[0].Width &&
+       height == ctx->Scissor.ScissorArray[0].Height)
+      return;
+   scissor_no_error_slow(x, y, width, height);
 }
 
 void GLAPIENTRY

@@ -310,6 +310,36 @@ uniform_4f_slow(struct gl_context *ctx, GLint location,
    _mesa_uniform(location, 1, v, ctx, ctx->_Shader->ActiveProgram, GLSL_TYPE_FLOAT, 4);
 }
 
+static void __attribute__((noinline))
+uniform_1f_update(struct gl_context *ctx, struct gl_uniform_storage *uni,
+                  uint32_t u0)
+{
+   if (likely(uniform_leaf_mark_dirty(ctx, uni))) {
+      uint32_t *wdst = (uint32_t *)uni->storage;
+      uint32_t *ddst = uni->fast_driver_data;
+      wdst[0] = u0;
+      ddst[0] = u0;
+      return;
+   }
+   uniform_1f_slow(ctx, (GLint)uni->remap_location, u0);
+}
+
+static void __attribute__((noinline))
+uniform_2f_update(struct gl_context *ctx, struct gl_uniform_storage *uni,
+                  uint32_t u0, uint32_t u1)
+{
+   if (likely(uniform_leaf_mark_dirty(ctx, uni))) {
+      uint32_t *wdst = (uint32_t *)uni->storage;
+      uint32_t *ddst = uni->fast_driver_data;
+      wdst[0] = u0;
+      wdst[1] = u1;
+      ddst[0] = u0;
+      ddst[1] = u1;
+      return;
+   }
+   uniform_2f_slow(ctx, (GLint)uni->remap_location, u0, u1);
+}
+
 void GLAPIENTRY
 _mesa_Uniform1f(GLint location, GLfloat v0)
 {
@@ -322,12 +352,8 @@ _mesa_Uniform1f(GLint location, GLfloat v0)
       uint32_t *wdst = (uint32_t *)uni->storage;
       if (wdst[0] == u0)
          return;
-      if (likely(uniform_leaf_mark_dirty(ctx, uni))) {
-         uint32_t *ddst = uni->fast_driver_data;
-         wdst[0] = u0;
-         ddst[0] = u0;
-         return;
-      }
+      uniform_1f_update(ctx, uni, u0);
+      return;
    } else if (noop) {
       return;
    }
@@ -347,14 +373,8 @@ _mesa_Uniform2f(GLint location, GLfloat v0, GLfloat v1)
       uint32_t *wdst = (uint32_t *)uni->storage;
       if (wdst[0] == u0 && wdst[1] == u1)
          return;
-      if (likely(uniform_leaf_mark_dirty(ctx, uni))) {
-         uint32_t *ddst = uni->fast_driver_data;
-         wdst[0] = u0;
-         wdst[1] = u1;
-         ddst[0] = u0;
-         ddst[1] = u1;
-         return;
-      }
+      uniform_2f_update(ctx, uni, u0, u1);
+      return;
    } else if (noop) {
       return;
    }

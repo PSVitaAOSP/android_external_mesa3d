@@ -202,7 +202,7 @@ num_buffers(const struct gl_context *ctx)
 
 
 /* Returns true if there was no change */
-static bool
+static ALWAYS_INLINE bool
 skip_blend_state_update(const struct gl_context *ctx,
                         GLenum sfactorRGB, GLenum dfactorRGB,
                         GLenum sfactorA, GLenum dfactorA)
@@ -235,7 +235,7 @@ skip_blend_state_update(const struct gl_context *ctx,
 }
 
 
-static void
+static void __attribute__((noinline))
 blend_func_separate(struct gl_context *ctx,
                     GLenum sfactorRGB, GLenum dfactorRGB,
                     GLenum sfactorA, GLenum dfactorA)

@@ -58,12 +58,9 @@ _mesa_ClearDepthf( GLclampf depth )
 }
 
 
-static ALWAYS_INLINE void
-depth_func(struct gl_context *ctx, GLenum func, bool no_error)
+static void __attribute__((noinline))
+depth_func_slow(struct gl_context *ctx, GLenum func, bool no_error)
 {
-   if (ctx->Depth.Func == func)
-      return;
-
    if (!no_error) {
       switch (func) {
       case GL_LESS:    /* (default) pass if incoming z < stored z */
@@ -87,12 +84,29 @@ depth_func(struct gl_context *ctx, GLenum func, bool no_error)
    _mesa_update_allow_draw_out_of_order(ctx);
 }
 
+static ALWAYS_INLINE void
+depth_func(struct gl_context *ctx, GLenum func, bool no_error)
+{
+   if (ctx->Depth.Func == func)
+      return;
+
+   depth_func_slow(ctx, func, no_error);
+}
+
+static void __attribute__((noinline))
+depth_func_no_error_slow(struct gl_context *ctx, GLenum func)
+{
+   depth_func_slow(ctx, func, true);
+}
 
 void GLAPIENTRY
 _mesa_DepthFunc_no_error(GLenum func)
 {
    GET_CURRENT_CONTEXT(ctx);
-   depth_func(ctx, func, true);
+   if (ctx->Depth.Func == func)
+      return;
+
+   depth_func_no_error_slow(ctx, func);
 }
 
 

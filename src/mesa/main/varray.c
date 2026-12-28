@@ -1824,10 +1824,10 @@ _mesa_PointSizePointerOES(GLenum type, GLsizei stride, const GLvoid *ptr)
 }
 
 
-void GLAPIENTRY
-_mesa_VertexAttribPointer_no_error(GLuint index, GLint size, GLenum type,
-                                   GLboolean normalized,
-                                   GLsizei stride, const GLvoid *ptr)
+static void __attribute__((noinline))
+vertex_attrib_pointer_no_error_slow(GLuint index, GLint size, GLenum type,
+                                    GLboolean normalized,
+                                    GLsizei stride, const GLvoid *ptr)
 {
    GET_CURRENT_CONTEXT(ctx);
 
@@ -1835,6 +1835,42 @@ _mesa_VertexAttribPointer_no_error(GLuint index, GLint size, GLenum type,
    update_array(ctx, ctx->Array.VAO, ctx->Array.ArrayBufferObj,
                 VERT_ATTRIB_GENERIC(index), format, BGRA_OR_4,
                 size, type, stride, normalized, GL_FALSE, GL_FALSE, ptr);
+}
+
+void GLAPIENTRY
+_mesa_VertexAttribPointer_no_error(GLuint index, GLint size, GLenum type,
+                                   GLboolean normalized,
+                                   GLsizei stride, const GLvoid *ptr)
+{
+   GET_CURRENT_CONTEXT(ctx);
+
+   if (likely(size != GL_BGRA)) {
+      struct gl_vertex_array_object *vao = ctx->Array.VAO;
+      struct gl_buffer_object *vbo = ctx->Array.ArrayBufferObj;
+      const gl_vert_attrib attrib = VERT_ATTRIB_GENERIC(index);
+      const struct gl_array_attributes *array = &vao->VertexAttrib[attrib];
+      const struct gl_vertex_buffer_binding *binding = &vao->BufferBinding[attrib];
+
+      if (likely(!(ctx->Const.VertexBufferOffsetIsInt32 &&
+                   (int)(GLintptr)ptr < 0 && vbo))) {
+         union gl_vertex_format_user new_format;
+         set_vertex_format_user(&new_format, size, type, GL_RGBA,
+                                normalized, GL_FALSE, GL_FALSE);
+         const GLsizei effectiveStride =
+            stride != 0 ? stride : array->Format._ElementSize;
+         if (array->RelativeOffset == 0 &&
+             array->Format.User.All == new_format.All &&
+             array->BufferBindingIndex == attrib &&
+             array->Stride == stride &&
+             array->Ptr == ptr &&
+             binding->BufferObj == vbo &&
+             binding->Offset == (GLintptr)ptr &&
+             binding->Stride == effectiveStride)
+            return;
+      }
+   }
+
+   vertex_attrib_pointer_no_error_slow(index, size, type, normalized, stride, ptr);
 }
 
 

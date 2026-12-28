@@ -161,6 +161,7 @@
 #define ZLS_STORE_BITS          0x070e0004u
 #define ZLS_LOAD_BITS           0x00e0e002u
 #define VDM_GUARD_BYTES         256     /* VDM read-ahead (b: buffers.c) */
+#define VDM_CHUNK_BYTES         16384   /* direct WC GPU chunk per VDM_LINK */
 #define MAX_STRIDES             7       /* DS1 temporaries 50..62 */
 #define PDS_TEMP_START          48      /* a bank's first temporary word */
 /* MUL source 1 input register halves (the DDK's EURASIA_PDS_MUL_SRC1_*) */
@@ -639,22 +640,50 @@ pds_msbs(uint32_t sec, uint32_t prim)
           (prim & 0x80000000u ? PDS_PTR_MSB_PRIM : 0);
 }
 
-static void
+static bool __attribute__((noinline))
+vdm_grow(struct psp2sgx_job *job)
+{
+   if (unlikely(job->vdm_oom))
+      return false;
+
+   uint32_t new_va = 0;
+   uint32_t *chunk = psp2sgx_job_alloc(job, false, VDM_CHUNK_BYTES, 16, &new_va);
+   if (unlikely(!chunk)) {
+      job->vdm_oom = true;
+      job->vdm_rem = 0;
+      return false;
+   }
+   if (job->vdm_cur) {
+      *job->vdm_cur = VDM_LINK | (new_va >> 2);
+      memset(job->vdm_cur + 1, 0, VDM_GUARD_BYTES);
+   } else {
+      job->vdm_first_va = new_va;
+   }
+   job->vdm_base = chunk;
+   job->vdm_cur = chunk;
+   job->vdm_rem = (VDM_CHUNK_BYTES - 4u - VDM_GUARD_BYTES) / 4u;
+   job->vdm_cur_va = new_va;
+   return true;
+}
+
+static ALWAYS_INLINE bool
+vdm_ensure(struct psp2sgx_job *job, unsigned n)
+{
+   if (likely(job->vdm_rem >= n))
+      return true;
+   return vdm_grow(job);
+}
+
+static ALWAYS_INLINE void
 vdm_put(struct psp2sgx_job *job, const uint32_t *w, unsigned n)
 {
-   const unsigned bytes = n * sizeof(uint32_t);
-   uint32_t *dst;
-
-   if (likely(job->vdm.size + bytes <= job->vdm.capacity)) {
-      dst = (uint32_t *)((char *)job->vdm.data + job->vdm.size);
-      job->vdm.size += bytes;
-   } else {
-      dst = util_dynarray_grow_bytes(&job->vdm, n, sizeof(uint32_t));
-      if (!dst)
-         return;
-   }
+   if (unlikely(!vdm_ensure(job, n)))
+      return;
+   uint32_t *dst = job->vdm_cur;
    for (unsigned i = 0; i < n; i++)
       dst[i] = w[i];
+   job->vdm_cur = dst + n;
+   job->vdm_rem -= n;
 }
 
 /* Winding the hardware culls, gallium's: CULLMODE 1 culls clockwise and 2
@@ -1378,7 +1407,6 @@ psp2sgx_job_draw(struct psp2sgx_job *job, const struct psp2sgx_draw *d)
        * in the SLC, which writes them back whole over what the CPU wrote since (docs/sgx
        * memory.md); up to it, the state block again, which the VDM reads past harmlessly */
       const unsigned words = ALIGN_POT(6 * d->indirect->blocks, INDIRECT_LINE / 4);
-      struct psp2sgx_indirect rec;
       uint32_t *lists;
 
       blk[0] = VDM_INDEXLIST | vdm_type << 26 | VDMI_PRES2 | VDMI_PRES3 | VDMI_PRES45;
@@ -1398,10 +1426,17 @@ psp2sgx_job_draw(struct psp2sgx_job *job, const struct psp2sgx_draw *d)
       for (i = 0; i < words; i++)
          lists[i] = d->indirect->state[i & 1];
       memset(lists + words, 0, 4 + VDM_GUARD_BYTES);
-      rec.word = util_dynarray_num_elements(&job->vdm, uint32_t);
-      rec.back = lists + words;
-      util_dynarray_append_typed(&job->indirect, struct psp2sgx_indirect, rec);
-      vdm_put(job, (uint32_t[]){ VDM_LINK | d->indirect->va >> 2 }, 1);
+      /* Ensure room for the link plus up to 5 words (e.g. submit tail) so
+       * the return VDM_LINK lands directly on the next stream word. */
+      if (unlikely(!vdm_ensure(job, 6)))
+         return false;
+      *job->vdm_cur++ = VDM_LINK | (d->indirect->va >> 2);
+      job->vdm_rem--;
+      {
+         const uint32_t next_va = job->vdm_cur_va +
+            (uint32_t)(job->vdm_cur - job->vdm_base) * 4u;
+         lists[words] = VDM_LINK | (next_va >> 2);
+      }
    } else {
       uint32_t size = d->count, step = d->count, off = 0;
 
@@ -1430,6 +1465,8 @@ psp2sgx_job_draw(struct psp2sgx_job *job, const struct psp2sgx_draw *d)
       }
    }
 
+   if (unlikely(job->vdm_oom))
+      return false;
    job->num_draws++;
    return true;
 }
@@ -1894,7 +1931,7 @@ psp2sgx_render_emit(struct psp2sgx_job *job, struct util_dynarray *ops)
    uint32_t pbe[6], eot, term_pds, dummy_pds, ev_va;
    struct psp2sgx_bo *eot_chunk = NULL;
    uint32_t zls_ctl, zls_base, stencil_base, zls_load = 0, zls_store = 0;
-   uint32_t stream_va, *stream, region, bg_tag, reload_tag;
+   uint32_t stream_va, region, bg_tag, reload_tag;
    unsigned term_units, dummy_units, n, i, k;
    uint32_t tex[4];
    bool load, readable;
@@ -1987,16 +2024,10 @@ psp2sgx_render_emit(struct psp2sgx_job *job, struct util_dynarray *ops)
 
       vdm_put(job, tail, 5);
    }
-   n = util_dynarray_num_elements(&job->vdm, uint32_t);
-   stream = psp2sgx_job_alloc(job, false, n * 4 + VDM_GUARD_BYTES, 16,
-                              &stream_va);
-   if (!stream)
+   if (unlikely(job->vdm_oom || !job->vdm_cur))
       return false;
-   memcpy(stream, job->vdm.data, n * 4);
-   memset(stream + n, 0, VDM_GUARD_BYTES);
-   /* the indirect draws' lists link back to the stream after their links */
-   util_dynarray_foreach(&job->indirect, struct psp2sgx_indirect, r)
-      *r->back = VDM_LINK | (stream_va + (r->word + 1) * 4) >> 2;
+   memset(job->vdm_cur, 0, VDM_GUARD_BYTES);
+   stream_va = job->vdm_first_va;
 
    /* ---- the pixel event program (b: the DDK template, patched) ---- */
    {
