@@ -54,6 +54,8 @@
 static void
 st_unbind_unused_cb0(struct st_context *st, mesa_shader_stage shader_type)
 {
+   if (shader_type == MESA_SHADER_VERTEX || shader_type == MESA_SHADER_FRAGMENT)
+      st->fast_cb0_prog[shader_type == MESA_SHADER_FRAGMENT] = NULL;
    if (st->state.constbuf0_enabled_shader_mask & (1 << shader_type)) {
       struct pipe_context *pipe = st->pipe;
 
@@ -69,6 +71,20 @@ st_unbind_unused_cb0(struct st_context *st, mesa_shader_stage shader_type)
 void
 st_upload_constants(struct st_context *st, struct gl_program *prog, mesa_shader_stage stage)
 {
+   if (likely((stage == MESA_SHADER_VERTEX || stage == MESA_SHADER_FRAGMENT) &&
+              prog && prog == st->fast_cb0_prog[stage == MESA_SHADER_FRAGMENT])) {
+      const unsigned s = stage == MESA_SHADER_FRAGMENT;
+      struct pipe_constant_buffer cb;
+
+      cb.buffer = NULL;
+      cb.user_buffer = st->fast_cb0_ptr[s];
+      cb.buffer_offset = 0;
+      cb.buffer_size = st->fast_cb0_size[s];
+      st->pipe->set_constant_buffer(st->pipe, stage, 0, &cb);
+      st->state.constbuf0_enabled_shader_mask |= 1 << stage;
+      return;
+   }
+
    if (likely(prog && !st->screen->caps.prefer_real_buffer_in_constbuf0 &&
               !st->ctx->Extensions.ARB_bindless_texture &&
               !(stage == MESA_SHADER_FRAGMENT && prog->ati_fs))) {
@@ -84,6 +100,14 @@ st_upload_constants(struct st_context *st, struct gl_program *prog, mesa_shader_
          cb.user_buffer = params->ParameterValues;
          cb.buffer_offset = 0;
          cb.buffer_size = params->NumParameterValues * sizeof(GLfloat);
+         if (stage == MESA_SHADER_VERTEX || stage == MESA_SHADER_FRAGMENT) {
+            const unsigned s = stage == MESA_SHADER_FRAGMENT;
+            if (prog == cur && prog == (s ? st->fp : st->vp)) {
+               st->fast_cb0_prog[s] = prog;
+               st->fast_cb0_ptr[s] = cb.user_buffer;
+               st->fast_cb0_size[s] = cb.buffer_size;
+            }
+         }
          st->pipe->set_constant_buffer(st->pipe, stage, 0, &cb);
          st->state.constbuf0_enabled_shader_mask |= 1 << stage;
          return;

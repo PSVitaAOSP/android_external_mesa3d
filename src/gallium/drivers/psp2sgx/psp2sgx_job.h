@@ -13,6 +13,7 @@
 #include <stdint.h>
 
 #include "pipe/p_state.h"
+#include "util/u_atomic.h"
 #include "util/u_dynarray.h"
 
 #include "psp2sgx_bo.h"
@@ -133,6 +134,8 @@ struct psp2sgx_draw {
 
 struct psp2sgx_job {
    struct psp2sgx_context *ctx;
+   uint32_t tag;                /* monotonic (seq << 4) for bo->last_job_tag */
+   uint8_t ta_flag;             /* 0 on Vulkan, PSP2SGX_SUBMIT_BO_TA on GL */
    /* a draw's program wrote memory: a memory barrier submits the job (psp2sgx_compute.c) */
    bool stores;
    /* the code chunks last added to bos, vertex and fragment: a draw adds its
@@ -250,15 +253,11 @@ static inline void
 psp2sgx_job_add_bo_flags(struct psp2sgx_job *job, struct psp2sgx_bo *bo,
                          uint8_t flags)
 {
-   unsigned n = util_dynarray_num_elements(&job->bos, struct psp2sgx_bo *);
-   struct psp2sgx_bo **bos = (struct psp2sgx_bo **)job->bos.data;
+   STATIC_ASSERT((PSP2SGX_SUBMIT_BO_WRITE | PSP2SGX_SUBMIT_BO_TA) <= 0xfu);
+   const uint32_t tag = p_atomic_read(&bo->last_job_tag);
 
-   if (bo->last_job == job && bo->last_job_idx < n && bos[bo->last_job_idx] == bo) {
-      if (flags & PSP2SGX_SUBMIT_BO_WRITE)
-         bo->gpu_written = true;
-      ((uint8_t *)job->bo_flags.data)[bo->last_job_idx] |= flags;
+   if (likely((tag & ~0xfu) == job->tag && (tag & flags) == flags))
       return;
-   }
    psp2sgx_job_add_bo_flags_slow(job, bo, flags);
 }
 
@@ -272,8 +271,7 @@ static inline void
 psp2sgx_job_add_bo_ta(struct psp2sgx_job *job, struct psp2sgx_bo *bo, bool write)
 {
    psp2sgx_job_add_bo_flags(job, bo,
-                            (write ? PSP2SGX_SUBMIT_BO_WRITE : 0) |
-                            (job->ctx->is_vulkan ? 0 : PSP2SGX_SUBMIT_BO_TA));
+                            (write ? PSP2SGX_SUBMIT_BO_WRITE : 0) | job->ta_flag);
 }
 bool psp2sgx_job_uses_bo(struct psp2sgx_job *job, struct psp2sgx_bo *bo,
                          bool write_only);

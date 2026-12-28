@@ -89,6 +89,25 @@ st_prepare_draw(struct gl_context *ctx, const st_state_bitset state_mask)
    st_context_add_work(st);
 }
 
+void __attribute__((noinline))
+st_validate_render_state_slow(struct st_context *st,
+                              uint32_t d0, uint32_t d1, uint32_t d2)
+{
+   while (d0)
+      st->update_functions[u_bit_scan(&d0)](st);
+   while (d1) {
+      unsigned bit = u_bit_scan(&d1);
+      if (bit == (ST_NEW_VS_CONSTANTS - 32))
+         st_update_vs_constants(st);
+      else if (bit == (ST_NEW_FS_CONSTANTS - 32))
+         st_update_fs_constants(st);
+      else
+         st->update_functions[32 + bit](st);
+   }
+   while (d2)
+      st->update_functions[64 + u_bit_scan(&d2)](st);
+}
+
 void
 st_prepare_draw_render(struct gl_context *ctx)
 {

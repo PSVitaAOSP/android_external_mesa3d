@@ -138,6 +138,10 @@ st_validate_state(struct st_context *st, const st_state_bitset pipeline_state_ma
    }
 }
 
+void
+st_validate_render_state_slow(struct st_context *st,
+                              uint32_t d0, uint32_t d1, uint32_t d2);
+
 static inline void
 st_validate_render_state(struct st_context *st)
 {
@@ -152,35 +156,21 @@ st_validate_render_state(struct st_context *st)
    uint32_t d2 = st->active_render_states[2] & ctx->NewDriverState[2];
 
    if (unlikely(d0 | d1 | d2)) {
+      const uint32_t vs_c_bit = 1u << (ST_NEW_VS_CONSTANTS - 32);
+      const uint32_t fs_c_bit = 1u << (ST_NEW_FS_CONSTANTS - 32);
+
       ctx->NewDriverState[0] &= ~d0;
       ctx->NewDriverState[1] &= ~d1;
       ctx->NewDriverState[2] &= ~d2;
 
-      while (d0)
-         st->update_functions[u_bit_scan(&d0)](st);
-      if (d1) {
-         const uint32_t vs_c_bit = 1u << (ST_NEW_VS_CONSTANTS - 32);
-         const uint32_t fs_c_bit = 1u << (ST_NEW_FS_CONSTANTS - 32);
-
-         if (likely((d1 & ~(vs_c_bit | fs_c_bit)) == 0)) {
-            if (d1 & vs_c_bit)
-               st_update_vs_constants(st);
-            if (d1 & fs_c_bit)
-               st_update_fs_constants(st);
-         } else {
-            while (d1) {
-               unsigned bit = u_bit_scan(&d1);
-               if (bit == (ST_NEW_VS_CONSTANTS - 32))
-                  st_update_vs_constants(st);
-               else if (bit == (ST_NEW_FS_CONSTANTS - 32))
-                  st_update_fs_constants(st);
-               else
-                  st->update_functions[32 + bit](st);
-            }
-         }
+      if (likely((d0 | d2 | (d1 & ~(vs_c_bit | fs_c_bit))) == 0)) {
+         if (d1 & vs_c_bit)
+            st_update_vs_constants(st);
+         if (d1 & fs_c_bit)
+            st_update_fs_constants(st);
+      } else {
+         st_validate_render_state_slow(st, d0, d1, d2);
       }
-      while (d2)
-         st->update_functions[64 + u_bit_scan(&d2)](st);
    }
 }
 

@@ -277,8 +277,11 @@ struct psp2sgx_render_statics {
    uint32_t dummy_vs;
    uint32_t copy_state;         /* MTE state copy of STATE_WORDS words */
    uint32_t copy_terminate;     /* of the 2 terminate words */
+   uint32_t dummy_vs_doutu0;
+   uint32_t copy_state_doutu0;
    /* fragment code base */
    uint32_t dummy_fs;           /* the BRN31988 dummy */
+   uint32_t dummy_fs_doutu0;
    uint32_t bg_fs;              /* mov o0, sa0 */
    uint32_t bg_load_fs;         /* mov o0, pa0 */
    uint32_t eor, ptoff;
@@ -289,6 +292,17 @@ struct psp2sgx_render_statics {
    unsigned num_eot;
    simple_mtx_t lock;
 };
+
+/* DOUTU word 0 of a program at `va` in the stage's code window */
+static uint32_t
+doutu0(struct psp2sgx_screen *screen, unsigned stage, uint32_t va,
+       unsigned temps)
+{
+   uint32_t base = stage ? screen->code_fragment_base :
+                           screen->code_vertex_base;
+
+   return pds_doutu0(stage, (va - base) >> 3, DIV_ROUND_UP(temps, 4));
+}
 
 static uint32_t
 upload(struct psp2sgx_screen *screen, unsigned stage, const uint64_t *code,
@@ -391,6 +405,13 @@ psp2sgx_render_screen_init(struct psp2sgx_screen *screen)
    code[0] = USSE_PHAS_END;
    s->ptoff = upload_static(screen, 1, code, 1);
 
+   if (s->dummy_vs)
+      s->dummy_vs_doutu0 = doutu0(screen, 0, s->dummy_vs, 0);
+   if (s->dummy_fs)
+      s->dummy_fs_doutu0 = doutu0(screen, 1, s->dummy_fs, 0);
+   if (s->copy_state)
+      s->copy_state_doutu0 = doutu0(screen, 0, s->copy_state, 0);
+
    return s->dummy_vs && s->dummy_fs && s->copy_state && s->copy_terminate &&
           s->bg_fs && s->bg_load_fs && s->eor && s->ptoff;
 }
@@ -455,17 +476,6 @@ eot_program(struct psp2sgx_screen *screen, const uint32_t pbe[6], bool scale_aa,
 out:
    simple_mtx_unlock(&s->lock);
    return va;
-}
-
-/* DOUTU word 0 of a program at `va` in the stage's code window */
-static uint32_t
-doutu0(struct psp2sgx_screen *screen, unsigned stage, uint32_t va,
-       unsigned temps)
-{
-   uint32_t base = stage ? screen->code_fragment_base :
-                           screen->code_vertex_base;
-
-   return pds_doutu0(stage, (va - base) >> 3, DIV_ROUND_UP(temps, 4));
 }
 
 /* ------------------------------------------------------------ DMS words */
@@ -774,7 +784,7 @@ psp2sgx_job_draw(struct psp2sgx_job *job, const struct psp2sgx_draw *d)
       }
       if (!fs_sec_hit) {
          fs_sec = secondary_pds(job, d->fs_sa_address, fs->num_sa,
-                                doutu0(screen, 1, fs_sec_va, 0),
+                                d->fs->sec_va ? d->fs->sec_doutu0 : st->dummy_fs_doutu0,
                                 d->fs->sec_va ? DOUTU1_SDSOFT : 0, &fs_sec_units);
          if (fs_sec) {
             unsigned slot = job->fs_sec_next++ % PSP2SGX_SEC_PDS_CACHE;
@@ -807,7 +817,7 @@ psp2sgx_job_draw(struct psp2sgx_job *job, const struct psp2sgx_draw *d)
     *    program takes it */
    const unsigned num_pds_tex = fs->num_pds_tex;
    const uint32_t used_mask = fs->pds_varying_used_mask;
-   const unsigned uses = util_bitcount(used_mask);
+   const unsigned uses = d->fs->fs_uses;
    bool fs_prim_hit = false;
 
    if (job->last_fs_variant == d->fs && job->last_fs_prim) {
@@ -851,7 +861,7 @@ psp2sgx_job_draw(struct psp2sgx_job *job, const struct psp2sgx_draw *d)
       fs_prim_units = job->last_fs_prim_units;
    } else {
       pds_init(&b);
-      k = pds_pair(&b, 0, doutu0(screen, 1, d->fs->code_va, fs->num_temps),
+      k = pds_pair(&b, 0, d->fs->code_doutu0,
                    DOUTU1_SDSOFT | (uses ? DOUTU1_ITERATORSDEP : 0) |
                    (num_pds_tex ? DOUTU1_TEXTUREDEP : 0) |
                    (fs->per_instance ? DOUTU1_PERINSTANCE : 0));
@@ -946,27 +956,10 @@ psp2sgx_job_draw(struct psp2sgx_job *job, const struct psp2sgx_draw *d)
     * drawn) */
    /* a program writing memory runs for every fragment its depth test passes, in order:
     * translucent too (an opaque one hidden by a later primitive is never shaded) */
-   bool direct_rt = false;
-   for (unsigned rt = 0; rt < SGX_MAX_RTS; rt++) {
-      if (d->fs->key.fs.rt[rt] != SGX_RT_PBE)
-         direct_rt = true;
-   }
-   const bool depth_only = !direct_rt &&
-                           (!job->cbuf.texture || (d->fs->key.fs.colormask & 0xf) == 0) &&
-                           !fs->uses_kill && !d->fs->key.fs.sample_drop &&
-                           !fs->writes_depth && !fs->stores_memory &&
-                           !d->mask_update && !d->vis;
-   if (depth_only)
-      pass = 0;
-   else if (d->fs->key.fs.blend_enable || d->fs->key.fs.colormask != 0xf || fs->stores_memory ||
-            fs->reads_target)
-      pass = fs->uses_kill ? 2 : 1;
-   else
-      pass = fs->uses_kill ? (d->vis ? 2 : 4) : 0;
-   /* a program that writes its depth: DEPTHFEEDBACK (5), libgxm's DEPTH_REPLACE, its
-    * discard in the same `depthf` (docs/sgx/isp.md) */
-   if (fs->writes_depth)
-      pass = 5;
+   const bool depth_only = !d->mask_update && !d->vis &&
+                           (job->cbuf.texture ? d->fs->fs_can_depth_only_cb
+                                              : d->fs->fs_can_depth_only_nocb);
+   pass = depth_only ? 0 : (d->vis ? d->fs->fs_pass_vis : d->fs->fs_pass_novis);
    job->stores |= fs->stores_memory;
    isp_a = ISPA_PASSTYPE(pass) | ISPA_DCMP(d->depth_test ? d->depth_func : 7) |
            (d->depth_write ? 0 : ISPA_DWRITEDIS) | ISPA_OBJTYPE(obj) |
@@ -1105,7 +1098,7 @@ psp2sgx_job_draw(struct psp2sgx_job *job, const struct psp2sgx_draw *d)
        *    program; 32 bytes of data as Sony's (a)) */
       pds_init(&b);
       k = pds_pair(&b, 0, state_va, pds_doutd1(0, STATE_WORDS));
-      i = pds_pair(&b, 0, doutu0(screen, 0, st->copy_state, 0), 0);
+      i = pds_pair(&b, 0, st->copy_state_doutu0, 0);
       pds_word(&b, 1, 0);
       pds_emit(&b, pds_doutd(k));
       pds_emit(&b, pds_doutu(i, 0));
@@ -1162,7 +1155,7 @@ psp2sgx_job_draw(struct psp2sgx_job *job, const struct psp2sgx_draw *d)
       }
       if (!vs_sec_hit) {
          vs_sec = secondary_pds(job, d->vs_sa_address, vs->num_sa,
-                                doutu0(screen, 0, vs_sec_va, 0),
+                                d->vs->sec_va ? d->vs->sec_doutu0 : st->dummy_vs_doutu0,
                                 d->vs->sec_va ? DOUTU1_SDSOFT : 0,
                                 &vs_sec_units);
          if (!vs_sec)
@@ -1274,8 +1267,7 @@ psp2sgx_job_draw(struct psp2sgx_job *job, const struct psp2sgx_draw *d)
                pairs[i] = pds_pair(&b, 0, f->address, pds_doutd1(f->pa, f->words));
                vs_pa = MAX2(vs_pa, f->pa + f->words);
             }
-            kick = pds_pair(&b, 0, doutu0(screen, 0, d->vs->code_va,
-                                          vs->num_temps),
+            kick = pds_pair(&b, 0, d->vs->code_doutu0,
                             vs->per_instance ? DOUTU1_PERINSTANCE : 0);
             /* data words are a bank's first 48, temporaries the rest (the DDK's
              * EURASIA_PDS_DATASTORE_TEMPSTART); a product written to a data word

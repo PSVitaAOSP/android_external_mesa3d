@@ -35,6 +35,7 @@
 #include "util/u_memory.h"
 
 #include "psp2sgx_context.h"
+#include "psp2sgx_pds.h"
 #include "psp2sgx_screen.h"
 #include "sgx_compiler.h"
 
@@ -1041,13 +1042,50 @@ upload:
       if (!v->code_va) {
          sgx_shader_free(v->shader);
          v->shader = NULL;
+      } else {
+         const unsigned stage = prog->stage == SGX_STAGE_FRAGMENT ? 1u : 0u;
+         const uint32_t base = stage ? screen->code_fragment_base :
+                                       screen->code_vertex_base;
+
+         v->code_doutu0 = pds_doutu0(stage, (v->code_va - base) >> 3,
+                                     DIV_ROUND_UP(v->shader->num_temps, 4));
+         if (v->sec_va)
+            v->sec_doutu0 = pds_doutu0(stage, (v->sec_va - base) >> 3, 0);
+         if (prog->stage == SGX_STAGE_FRAGMENT) {
+            bool direct_rt = false;
+            for (unsigned rt = 0; rt < SGX_MAX_RTS; rt++) {
+               if (v->key.fs.rt[rt] != SGX_RT_PBE)
+                  direct_rt = true;
+            }
+            const bool base_depth_only = !direct_rt &&
+                                         !v->shader->uses_kill && !v->key.fs.sample_drop &&
+                                         !v->shader->writes_depth && !v->shader->stores_memory;
+            v->fs_can_depth_only_nocb = base_depth_only;
+            v->fs_can_depth_only_cb = base_depth_only && ((v->key.fs.colormask & 0xf) == 0);
+            if (v->shader->writes_depth) {
+               v->fs_pass_novis = 5;
+               v->fs_pass_vis = 5;
+            } else if (v->key.fs.blend_enable || v->key.fs.colormask != 0xf ||
+                       v->shader->stores_memory || v->shader->reads_target) {
+               const uint8_t p = v->shader->uses_kill ? 2 : 1;
+               v->fs_pass_novis = p;
+               v->fs_pass_vis = p;
+            } else {
+               v->fs_pass_novis = v->shader->uses_kill ? 4 : 0;
+               v->fs_pass_vis = v->shader->uses_kill ? 2 : 0;
+            }
+            v->fs_uses = (uint8_t)util_bitcount(v->shader->pds_varying_used_mask);
+         }
       }
    }
    /* a failed compile is cached too, so it is reported once */
    _mesa_hash_table_insert(prog->variants, &v->key, v);
-   for (unsigned i = PSP2SGX_VARIANT_MRU - 1; i > 0; i--)
-      prog->last[i] = prog->last[i - 1];
-   prog->last[0] = v;
+   STATIC_ASSERT((PSP2SGX_VARIANT_MRU & (PSP2SGX_VARIANT_MRU - 1)) == 0);
+   {
+      const unsigned slot = prog->last_next++ & (PSP2SGX_VARIANT_MRU - 1);
+      prog->last[slot] = v;
+      prog->last_mru = (uint8_t)slot;
+   }
    return v;
 }
 
@@ -1056,28 +1094,24 @@ psp2sgx_get_variant(struct psp2sgx_context *ctx, struct psp2sgx_program *prog,
                     const struct sgx_key *key)
 {
    struct hash_entry *entry;
+   const unsigned mru = prog->last_mru;
 
-   for (unsigned i = 0; i < PSP2SGX_VARIANT_MRU; i++) {
-      struct psp2sgx_variant *v = prog->last[i];
+   for (unsigned off = 0; off < PSP2SGX_VARIANT_MRU; off++) {
+      const unsigned c = (mru + off) & (PSP2SGX_VARIANT_MRU - 1);
+      struct psp2sgx_variant *v = prog->last[c];
 
-      if (!v)
-         break;
-      if (key_equal(&v->key, key)) {
-         if (i > 0) {
-            for (unsigned j = i; j > 0; j--)
-               prog->last[j] = prog->last[j - 1];
-            prog->last[0] = v;
-         }
+      if (v && key_equal(&v->key, key)) {
+         prog->last_mru = (uint8_t)c;
          return v;
       }
    }
    entry = _mesa_hash_table_search(prog->variants, key);
    if (entry) {
       struct psp2sgx_variant *v = entry->data;
+      const unsigned slot = prog->last_next++ & (PSP2SGX_VARIANT_MRU - 1);
 
-      for (unsigned i = PSP2SGX_VARIANT_MRU - 1; i > 0; i--)
-         prog->last[i] = prog->last[i - 1];
-      prog->last[0] = v;
+      prog->last[slot] = v;
+      prog->last_mru = (uint8_t)slot;
       return v;
    }
    return psp2sgx_compile_variant(ctx, prog, key);

@@ -224,6 +224,11 @@ struct st_context
    /** Pre-masked active_states & ST_PIPELINE_RENDER_STATE_MASK. */
    st_state_bitset active_render_states;
 
+   /* Cached default CB0 user-buffer upload for VS (0) and FS (1). */
+   struct gl_program *fast_cb0_prog[2];
+   const void *fast_cb0_ptr[2];
+   unsigned fast_cb0_size[2];
+
    /**
     * The number of currently active queries (excluding timer queries).
     * This is used to know if we need to pause any queries for meta ops.

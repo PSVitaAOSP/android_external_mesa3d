@@ -90,6 +90,13 @@ psp2sgx_job_create(struct psp2sgx_context *ctx)
    if (!job)
       return NULL;
    job->ctx = ctx;
+   {
+      uint32_t seq = p_atomic_inc_return(&ctx->screen->job_seq) & 0x0fffffffu;
+      if (unlikely(!seq))
+         seq = p_atomic_inc_return(&ctx->screen->job_seq) & 0x0fffffffu;
+      job->tag = seq << 4;
+   }
+   job->ta_flag = ctx->is_vulkan ? 0 : PSP2SGX_SUBMIT_BO_TA;
    job->width = fb->width;
    job->height = fb->height;
    job->samples = fb->samples;
@@ -187,7 +194,8 @@ psp2sgx_job_add_bo_flags_slow(struct psp2sgx_job *job, struct psp2sgx_bo *bo,
    if (flags & PSP2SGX_SUBMIT_BO_WRITE)
       bo->gpu_written = true;
    if (i >= 0) {
-      ((uint8_t *)job->bo_flags.data)[i] |= flags;
+      uint8_t new_flags = (((uint8_t *)job->bo_flags.data)[i] |= flags);
+      p_atomic_set(&bo->last_job_tag, job->tag | new_flags);
       return;
    }
    bo->last_job = job;
@@ -195,6 +203,7 @@ psp2sgx_job_add_bo_flags_slow(struct psp2sgx_job *job, struct psp2sgx_bo *bo,
    util_dynarray_append_typed(&job->bos, struct psp2sgx_bo *,
                               psp2sgx_bo_reference(bo));
    util_dynarray_append_typed(&job->bo_flags, uint8_t, flags);
+   p_atomic_set(&bo->last_job_tag, job->tag | flags);
 }
 
 bool

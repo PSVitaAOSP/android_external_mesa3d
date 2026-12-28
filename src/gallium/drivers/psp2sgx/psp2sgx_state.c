@@ -416,7 +416,10 @@ psp2sgx_texture_words(struct pipe_sampler_view *pview,
 
    if (sv->cached_valid && sv->cached_sampler_id == sid && rsc->bo &&
        sv->cached_bo_handle == rsc->bo->handle && sv->cached_bo_va == rsc->bo->gpu_va) {
-      memcpy(words, sv->cached_words, sizeof(sv->cached_words));
+      words[0] = sv->cached_words[0];
+      words[1] = sv->cached_words[1];
+      words[2] = sv->cached_words[2];
+      words[3] = sv->cached_words[3];
       return true;
    }
    const struct psp2sgx_texture_format *fmt =

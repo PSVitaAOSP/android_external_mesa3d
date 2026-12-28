@@ -42,6 +42,14 @@ struct psp2sgx_variant {
    uint32_t vs_dms_w2, vs_dms_w4, vs_dms_w5;
    bool vs_texsize_valid;
    uint32_t vs_texsize;
+   /* Precomputed DOUTU word 0 and static fragment ISP pass/depth-only properties. */
+   uint32_t code_doutu0;
+   uint32_t sec_doutu0;
+   bool fs_can_depth_only_cb;
+   bool fs_can_depth_only_nocb;
+   uint8_t fs_pass_novis;
+   uint8_t fs_pass_vis;
+   uint8_t fs_uses;
 };
 
 struct psp2sgx_program {
@@ -57,6 +65,7 @@ struct psp2sgx_program {
     * key hashing on alternating state variants */
 #define PSP2SGX_VARIANT_MRU 4
    struct psp2sgx_variant *last[PSP2SGX_VARIANT_MRU];
+   uint8_t last_mru, last_next;
    uint16_t tex3d_units;        /* the sampler units it reads 3D textures from */
    uint16_t tex_units;          /* the sampler units it reads */
    uint16_t shadow_units;       /* those it reads with a comparison */
@@ -399,6 +408,8 @@ struct psp2sgx_context {
       uint8_t clip_dist_mask;
       bool face_swap, tint_unorm;
    } fs_vcache[PSP2SGX_VCACHE_SIZE];
+   uint8_t vs_vcache_mru, vs_vcache_next;
+   uint8_t fs_vcache_mru, fs_vcache_next;
 
    /* the render the draws go to, built until a flush */
    struct psp2sgx_job *job;
@@ -533,6 +544,8 @@ psp2sgx_inval_vs_vcache(struct psp2sgx_context *ctx)
 {
    for (unsigned i = 0; i < PSP2SGX_VCACHE_SIZE; i++)
       ctx->vs_vcache[i].prog = NULL;
+   ctx->vs_vcache_mru = 0;
+   ctx->vs_vcache_next = 0;
 }
 
 static inline void
@@ -540,6 +553,8 @@ psp2sgx_inval_fs_vcache(struct psp2sgx_context *ctx)
 {
    for (unsigned i = 0; i < PSP2SGX_VCACHE_SIZE; i++)
       ctx->fs_vcache[i].prog = NULL;
+   ctx->fs_vcache_mru = 0;
+   ctx->fs_vcache_next = 0;
 }
 
 static inline void

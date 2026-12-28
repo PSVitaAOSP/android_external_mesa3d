@@ -1851,22 +1851,24 @@ _mesa_VertexAttribPointer_no_error(GLuint index, GLint size, GLenum type,
       const struct gl_array_attributes *array = &vao->VertexAttrib[attrib];
       const struct gl_vertex_buffer_binding *binding = &vao->BufferBinding[attrib];
 
-      if (likely(!(ctx->Const.VertexBufferOffsetIsInt32 &&
-                   (int)(GLintptr)ptr < 0 && vbo))) {
-         union gl_vertex_format_user new_format;
-         set_vertex_format_user(&new_format, size, type, GL_RGBA,
-                                normalized, GL_FALSE, GL_FALSE);
+      if (likely(array->Ptr == ptr &&
+                 array->Stride == stride &&
+                 binding->BufferObj == vbo &&
+                 binding->Offset == (GLintptr)ptr &&
+                 array->RelativeOffset == 0 &&
+                 array->BufferBindingIndex == attrib &&
+                 (sizeof(GLintptr) == sizeof(int) ||
+                  !(ctx->Const.VertexBufferOffsetIsInt32 &&
+                    (int)(GLintptr)ptr < 0 && vbo)))) {
          const GLsizei effectiveStride =
             stride != 0 ? stride : array->Format._ElementSize;
-         if (array->RelativeOffset == 0 &&
-             array->Format.User.All == new_format.All &&
-             array->BufferBindingIndex == attrib &&
-             array->Stride == stride &&
-             array->Ptr == ptr &&
-             binding->BufferObj == vbo &&
-             binding->Offset == (GLintptr)ptr &&
-             binding->Stride == effectiveStride)
-            return;
+         if (likely(binding->Stride == effectiveStride)) {
+            union gl_vertex_format_user new_format;
+            set_vertex_format_user(&new_format, size, type, GL_RGBA,
+                                   normalized, GL_FALSE, GL_FALSE);
+            if (likely(array->Format.User.All == new_format.All))
+               return;
+         }
       }
    }
 

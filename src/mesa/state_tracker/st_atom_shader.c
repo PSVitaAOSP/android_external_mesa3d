@@ -187,6 +187,7 @@ st_update_fp( struct st_context *st )
       simple_mtx_unlock(&st->ctx->Shared->Mutex);
    }
 
+   st->fast_cb0_prog[1] = NULL;
    _mesa_reference_program(st->ctx, &st->fp, fp);
 
    cso_set_fragment_shader_handle(st->cso_context, shader);
@@ -205,6 +206,7 @@ st_update_vp( struct st_context *st )
     */
    struct gl_program *vp = st->ctx->VertexProgram._Current;
 
+   st->fast_cb0_prog[0] = NULL;
    if (!vp) {
       _mesa_reference_program(st->ctx, &st->vp, NULL);
       cso_set_vertex_shader_handle(st->cso_context, NULL);

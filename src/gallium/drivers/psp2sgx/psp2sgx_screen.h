@@ -86,6 +86,9 @@ struct psp2sgx_screen {
    /* cached pre-signalled sync_file fd for idle fence exports */
    int signalled_fd;
 
+   /* monotonic job tag sequence (upper 28 bits of bo->last_job_tag) */
+   uint32_t job_seq;
+
    /* parallel shader compilation queue (KHR_parallel_shader_compile) */
    struct util_queue compiler_queue;
 };

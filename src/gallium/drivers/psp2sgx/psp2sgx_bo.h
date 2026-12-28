@@ -40,9 +40,10 @@ struct psp2sgx_bo {
    struct list_head cache_link;
    struct list_head bucket_link;
    int64_t cache_time;
-   /* O(1) hint for psp2sgx_job find_bo() */
+   /* O(1) hint for psp2sgx_job find_bo() and single-word atomic job+flags tag */
    void *last_job;
    uint32_t last_job_idx;
+   uint32_t last_job_tag;
 };
 
 struct psp2sgx_bo *psp2sgx_bo_create(struct psp2sgx_screen *screen,

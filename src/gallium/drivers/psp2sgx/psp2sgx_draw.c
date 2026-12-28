@@ -3100,21 +3100,19 @@ draw_single(struct psp2sgx_context *ctx, const struct pipe_draw_info *info,
       ctx->vs->ubo_slots > 1 ? ubo_cpu_mask(ctx, 0, ctx->vs->ubo_slots) : 0;
    d.vs = NULL;
    if (likely(simple_vs)) {
-      for (unsigned i = 0; i < PSP2SGX_VCACHE_SIZE; i++) {
-         if (ctx->vs_vcache[i].prog == ctx->vs &&
-             ctx->vs_vcache[i].vtx == ctx->vtx &&
-             ctx->vs_vcache[i].flat_mask == vs_flat_mask &&
-             ctx->vs_vcache[i].flat_scalar_mask == vs_flat_scalar_mask &&
-             ctx->vs_vcache[i].depth_clamp == vs_depth_clamp &&
-             ctx->vs_vcache[i].clip_halfz == vs_clip_halfz &&
-             ctx->vs_vcache[i].ubo_cpu_mask == vs_ubo_mask) {
-            d.vs = ctx->vs_vcache[i].variant;
-            if (i > 0) {
-               const struct psp2sgx_vs_vcache_entry hit = ctx->vs_vcache[i];
-               for (unsigned j = i; j > 0; j--)
-                  ctx->vs_vcache[j] = ctx->vs_vcache[j - 1];
-               ctx->vs_vcache[0] = hit;
-            }
+      STATIC_ASSERT((PSP2SGX_VCACHE_SIZE & (PSP2SGX_VCACHE_SIZE - 1)) == 0);
+      const unsigned mru = ctx->vs_vcache_mru;
+      for (unsigned off = 0; off < PSP2SGX_VCACHE_SIZE; off++) {
+         const unsigned c = (mru + off) & (PSP2SGX_VCACHE_SIZE - 1);
+         if (ctx->vs_vcache[c].prog == ctx->vs &&
+             ctx->vs_vcache[c].vtx == ctx->vtx &&
+             ctx->vs_vcache[c].flat_mask == vs_flat_mask &&
+             ctx->vs_vcache[c].flat_scalar_mask == vs_flat_scalar_mask &&
+             ctx->vs_vcache[c].depth_clamp == vs_depth_clamp &&
+             ctx->vs_vcache[c].clip_halfz == vs_clip_halfz &&
+             ctx->vs_vcache[c].ubo_cpu_mask == vs_ubo_mask) {
+            d.vs = ctx->vs_vcache[c].variant;
+            ctx->vs_vcache_mru = (uint8_t)c;
             break;
          }
       }
@@ -3211,16 +3209,16 @@ draw_single(struct psp2sgx_context *ctx, const struct pipe_draw_info *info,
                            ctx->rasterizer->base.rasterizer_discard;
       d.vs = psp2sgx_get_variant(ctx, ctx->vs, &key);
       if (simple_vs && d.vs && d.vs->shader) {
-         for (unsigned j = PSP2SGX_VCACHE_SIZE - 1; j > 0; j--)
-            ctx->vs_vcache[j] = ctx->vs_vcache[j - 1];
-         ctx->vs_vcache[0].prog = ctx->vs;
-         ctx->vs_vcache[0].vtx = ctx->vtx;
-         ctx->vs_vcache[0].variant = d.vs;
-         ctx->vs_vcache[0].flat_mask = vs_flat_mask;
-         ctx->vs_vcache[0].flat_scalar_mask = vs_flat_scalar_mask;
-         ctx->vs_vcache[0].ubo_cpu_mask = vs_ubo_mask;
-         ctx->vs_vcache[0].depth_clamp = vs_depth_clamp;
-         ctx->vs_vcache[0].clip_halfz = vs_clip_halfz;
+         const unsigned slot = ctx->vs_vcache_next++ & (PSP2SGX_VCACHE_SIZE - 1);
+         ctx->vs_vcache[slot].prog = ctx->vs;
+         ctx->vs_vcache[slot].vtx = ctx->vtx;
+         ctx->vs_vcache[slot].variant = d.vs;
+         ctx->vs_vcache[slot].flat_mask = vs_flat_mask;
+         ctx->vs_vcache[slot].flat_scalar_mask = vs_flat_scalar_mask;
+         ctx->vs_vcache[slot].ubo_cpu_mask = vs_ubo_mask;
+         ctx->vs_vcache[slot].depth_clamp = vs_depth_clamp;
+         ctx->vs_vcache[slot].clip_halfz = vs_clip_halfz;
+         ctx->vs_vcache_mru = (uint8_t)slot;
       }
    }
 
@@ -3233,20 +3231,17 @@ draw_single(struct psp2sgx_context *ctx, const struct pipe_draw_info *info,
       ctx->fs->tint_uniform_slot >= 0 ? fs_tint_is_unorm(ctx) : false;
    d.fs = NULL;
    if (likely(simple_fs)) {
-      for (unsigned i = 0; i < PSP2SGX_VCACHE_SIZE; i++) {
-         if (ctx->fs_vcache[i].prog == ctx->fs &&
-             ctx->fs_vcache[i].blend == ctx->blend &&
-             ctx->fs_vcache[i].clip_dist_mask == fs_clip_dist &&
-             ctx->fs_vcache[i].face_swap == fs_face_swap &&
-             ctx->fs_vcache[i].ubo_cpu_mask == fs_ubo_mask &&
-             ctx->fs_vcache[i].tint_unorm == fs_tint_unorm) {
-            d.fs = ctx->fs_vcache[i].variant;
-            if (i > 0) {
-               const struct psp2sgx_fs_vcache_entry hit = ctx->fs_vcache[i];
-               for (unsigned j = i; j > 0; j--)
-                  ctx->fs_vcache[j] = ctx->fs_vcache[j - 1];
-               ctx->fs_vcache[0] = hit;
-            }
+      const unsigned mru = ctx->fs_vcache_mru;
+      for (unsigned off = 0; off < PSP2SGX_VCACHE_SIZE; off++) {
+         const unsigned c = (mru + off) & (PSP2SGX_VCACHE_SIZE - 1);
+         if (ctx->fs_vcache[c].prog == ctx->fs &&
+             ctx->fs_vcache[c].blend == ctx->blend &&
+             ctx->fs_vcache[c].clip_dist_mask == fs_clip_dist &&
+             ctx->fs_vcache[c].face_swap == fs_face_swap &&
+             ctx->fs_vcache[c].ubo_cpu_mask == fs_ubo_mask &&
+             ctx->fs_vcache[c].tint_unorm == fs_tint_unorm) {
+            d.fs = ctx->fs_vcache[c].variant;
+            ctx->fs_vcache_mru = (uint8_t)c;
             break;
          }
       }
@@ -3255,15 +3250,15 @@ draw_single(struct psp2sgx_context *ctx, const struct pipe_draw_info *info,
       fs_key(ctx, &key);
       d.fs = psp2sgx_get_variant(ctx, ctx->fs, &key);
       if (simple_fs && d.fs && d.fs->shader) {
-         for (unsigned j = PSP2SGX_VCACHE_SIZE - 1; j > 0; j--)
-            ctx->fs_vcache[j] = ctx->fs_vcache[j - 1];
-         ctx->fs_vcache[0].prog = ctx->fs;
-         ctx->fs_vcache[0].blend = ctx->blend;
-         ctx->fs_vcache[0].variant = d.fs;
-         ctx->fs_vcache[0].ubo_cpu_mask = fs_ubo_mask;
-         ctx->fs_vcache[0].clip_dist_mask = fs_clip_dist;
-         ctx->fs_vcache[0].face_swap = fs_face_swap;
-         ctx->fs_vcache[0].tint_unorm = fs_tint_unorm;
+         const unsigned slot = ctx->fs_vcache_next++ & (PSP2SGX_VCACHE_SIZE - 1);
+         ctx->fs_vcache[slot].prog = ctx->fs;
+         ctx->fs_vcache[slot].blend = ctx->blend;
+         ctx->fs_vcache[slot].variant = d.fs;
+         ctx->fs_vcache[slot].ubo_cpu_mask = fs_ubo_mask;
+         ctx->fs_vcache[slot].clip_dist_mask = fs_clip_dist;
+         ctx->fs_vcache[slot].face_swap = fs_face_swap;
+         ctx->fs_vcache[slot].tint_unorm = fs_tint_unorm;
+         ctx->fs_vcache_mru = (uint8_t)slot;
       }
    }
    ctx->dirty &= ~(PSP2SGX_DIRTY_PROGRAM | PSP2SGX_DIRTY_VERTEX |
