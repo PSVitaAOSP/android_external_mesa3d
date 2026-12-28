@@ -743,6 +743,7 @@ private:
    Operand FloatToInt(const Operand &o, unsigned comps, bool is_signed, bool narrow16 = false);
    bool IsSmallInt16(nir_def *d, bool is_signed) const;
    bool FloatRange(nir_def *d, uint8_t comp, float &lo, float &hi, int depth = 0) const;
+   bool IsExactIntFloat(nir_def *d, uint8_t comp, float &lo, float &hi, int depth = 0) const;
    bool Lo16OnlyUses(nir_def *d, int depth = 0) const;
    bool IntRange(nir_def *d, int64_t &lo, int64_t &hi, int depth = 0,
                  const nir_def *skip_reg = nullptr) const;
@@ -2839,6 +2840,39 @@ Tx::FloatRange(nir_def *d, uint8_t comp, float &lo, float &hi, int depth) const
       }
       return false;
    }
+   if (instr->type == nir_instr_type_intrinsic) {
+      const nir_intrinsic_instr *in = nir_instr_as_intrinsic(instr);
+      if (in->intrinsic == nir_intrinsic_load_input && key->stage == SGX_STAGE_VERTEX &&
+          sgx_vs_hw_unpack_ok(key) && nir_src_is_const(in->src[0])) {
+         const unsigned loc = static_cast<unsigned>(nir_intrinsic_base(in)) +
+                              nir_src_as_uint(in->src[0]);
+         if (loc < SGX_MAX_ATTRIBS) {
+            const bool is_int8 = (key->vs.attrib_int8 & (1u << loc)) != 0;
+            const bool is_int16 = (key->vs.attrib_int16 & (1u << loc)) != 0;
+            const bool is_flt = (key->vs.attrib_float & (1u << loc)) != 0;
+            const bool is_norm = (key->vs.attrib_norm & (1u << loc)) != 0;
+            const bool is_half = (key->vs.attrib_half & (1u << loc)) != 0;
+            const bool is_sgn = (key->vs.attrib_signed & (1u << loc)) != 0;
+            if ((is_int8 || is_int16) && is_flt && !is_half) {
+               const unsigned k = nir_intrinsic_component(in) + comp;
+               if (k >= key->vs.attrib_components[loc]) {
+                  lo = hi = (k == 3) ? 1.0f : 0.0f;
+               } else if (is_norm) {
+                  lo = is_sgn ? -1.0f : 0.0f;
+                  hi = 1.0f;
+               } else if (is_int8) {
+                  lo = is_sgn ? -128.0f : 0.0f;
+                  hi = is_sgn ? 127.0f : 255.0f;
+               } else {
+                  lo = is_sgn ? -32768.0f : 0.0f;
+                  hi = is_sgn ? 32767.0f : 65535.0f;
+               }
+               return true;
+            }
+         }
+      }
+      return false;
+   }
    if (instr->type != nir_instr_type_alu)
       return false;
    const nir_alu_instr *alu = nir_instr_as_alu(instr);
@@ -2917,6 +2951,69 @@ Tx::FloatRange(nir_def *d, uint8_t comp, float &lo, float &hi, int depth) const
       }
       return false;
    }
+   default:
+      return false;
+   }
+}
+
+/* True if lane `comp` of 32-bit float `d` is provably an exact integer within
+ * [-32768, 65535], so round-to-nearest PackU16/PackS16 matches truncation. */
+bool
+Tx::IsExactIntFloat(nir_def *d, uint8_t comp, float &lo, float &hi, int depth) const
+{
+   if (depth > 8 || d->bit_size != 32 || comp >= d->num_components)
+      return false;
+   nir_instr *instr = nir_def_instr(d);
+   if (instr->type == nir_instr_type_load_const) {
+      const float v = nir_instr_as_load_const(instr)->value[comp].f32;
+      if (!std::isfinite(v) || std::trunc(v) != v || v < -32768.0f || v > 65535.0f)
+         return false;
+      lo = hi = v;
+      return true;
+   }
+   if (instr->type == nir_instr_type_intrinsic) {
+      const nir_intrinsic_instr *in = nir_instr_as_intrinsic(instr);
+      if (in->intrinsic == nir_intrinsic_load_input && key->stage == SGX_STAGE_VERTEX &&
+          sgx_vs_hw_unpack_ok(key) && nir_src_is_const(in->src[0])) {
+         const unsigned loc = static_cast<unsigned>(nir_intrinsic_base(in)) +
+                              nir_src_as_uint(in->src[0]);
+         if (loc < SGX_MAX_ATTRIBS) {
+            const bool is_int8 = (key->vs.attrib_int8 & (1u << loc)) != 0;
+            const bool is_int16 = (key->vs.attrib_int16 & (1u << loc)) != 0;
+            const bool is_flt = (key->vs.attrib_float & (1u << loc)) != 0;
+            const bool is_norm = (key->vs.attrib_norm & (1u << loc)) != 0;
+            const bool is_half = (key->vs.attrib_half & (1u << loc)) != 0;
+            const bool is_sgn = (key->vs.attrib_signed & (1u << loc)) != 0;
+            if ((is_int8 || is_int16) && is_flt && !is_norm && !is_half) {
+               const unsigned k = nir_intrinsic_component(in) + comp;
+               if (k >= key->vs.attrib_components[loc]) {
+                  lo = hi = (k == 3) ? 1.0f : 0.0f;
+               } else if (is_int8) {
+                  lo = is_sgn ? -128.0f : 0.0f;
+                  hi = is_sgn ? 127.0f : 255.0f;
+               } else {
+                  lo = is_sgn ? -32768.0f : 0.0f;
+                  hi = is_sgn ? 32767.0f : 65535.0f;
+               }
+               return true;
+            }
+         }
+      }
+      return false;
+   }
+   if (instr->type != nir_instr_type_alu)
+      return false;
+   const nir_alu_instr *alu = nir_instr_as_alu(instr);
+   switch (alu->op) {
+   case nir_op_mov:
+      return IsExactIntFloat(alu->src[0].src.ssa, alu->src[0].swizzle[comp], lo, hi, depth + 1);
+   case nir_op_vec2:
+   case nir_op_vec3:
+   case nir_op_vec4:
+      if (comp < nir_op_infos[alu->op].num_inputs)
+         return IsExactIntFloat(alu->src[comp].src.ssa, alu->src[comp].swizzle[0], lo, hi,
+                                depth + 1);
+      return false;
    default:
       return false;
    }
@@ -3160,18 +3257,22 @@ Tx::IntRange(nir_def *d, int64_t &lo, int64_t &hi, int depth, const nir_def *ski
          hi = 255;
          return true;
       }
-      if (!key->gxp_fast_int && alu->op == nir_op_f2i32)
-         return false;
       int64_t rlo = 32767, rhi = -32768;
       bool all_ok = true;
       for (unsigned c = 0; c < d->num_components; c++) {
          float flo, fhi;
-         if (!FloatRange(alu->src[0].src.ssa, alu->src[0].swizzle[c], flo, fhi, 0)) {
+         if (!FloatRange(alu->src[0].src.ssa, alu->src[0].swizzle[c], flo, fhi, 0) ||
+             !std::isfinite(flo) || !std::isfinite(fhi)) {
             all_ok = false;
             break;
          }
-         const float clo = std::clamp(std::floor(flo), -32768.0f, 32767.0f);
-         const float chi = std::clamp(std::ceil(fhi), -32768.0f, 32767.0f);
+         if (!key->gxp_fast_int && alu->op == nir_op_f2i32 &&
+             (flo < -32768.0f || fhi > 32767.0f)) {
+            all_ok = false;
+            break;
+         }
+         const float clo = std::clamp(std::trunc(flo), -32768.0f, 32767.0f);
+         const float chi = std::clamp(std::trunc(fhi), -32768.0f, 32767.0f);
          rlo = std::min(rlo, static_cast<int64_t>(clo));
          rhi = std::max(rhi, static_cast<int64_t>(chi));
       }
@@ -3180,6 +3281,8 @@ Tx::IntRange(nir_def *d, int64_t &lo, int64_t &hi, int depth, const nir_def *ski
          hi = rhi;
          return true;
       }
+      if (!key->gxp_fast_int && alu->op == nir_op_f2i32)
+         return false;
       lo = -32768;
       hi = 32767;
       return true;
@@ -3193,18 +3296,22 @@ Tx::IntRange(nir_def *d, int64_t &lo, int64_t &hi, int depth, const nir_def *ski
          hi = 255;
          return true;
       }
-      if (!key->gxp_fast_int && alu->op == nir_op_f2u32)
-         return false;
       int64_t rlo = 65535, rhi = 0;
       bool all_ok = true;
       for (unsigned c = 0; c < d->num_components; c++) {
          float flo, fhi;
-         if (!FloatRange(alu->src[0].src.ssa, alu->src[0].swizzle[c], flo, fhi, 0)) {
+         if (!FloatRange(alu->src[0].src.ssa, alu->src[0].swizzle[c], flo, fhi, 0) ||
+             !std::isfinite(flo) || !std::isfinite(fhi)) {
             all_ok = false;
             break;
          }
-         const float clo = std::clamp(std::floor(std::max(0.0f, flo)), 0.0f, 65535.0f);
-         const float chi = std::clamp(std::ceil(std::max(0.0f, fhi)), 0.0f, 65535.0f);
+         if (!key->gxp_fast_int && alu->op == nir_op_f2u32 &&
+             (flo < 0.0f || fhi > 65535.0f)) {
+            all_ok = false;
+            break;
+         }
+         const float clo = std::clamp(std::trunc(std::max(0.0f, flo)), 0.0f, 65535.0f);
+         const float chi = std::clamp(std::trunc(std::max(0.0f, fhi)), 0.0f, 65535.0f);
          rlo = std::min(rlo, static_cast<int64_t>(clo));
          rhi = std::max(rhi, static_cast<int64_t>(chi));
       }
@@ -3213,6 +3320,8 @@ Tx::IntRange(nir_def *d, int64_t &lo, int64_t &hi, int depth, const nir_def *ski
          hi = rhi;
          return true;
       }
+      if (!key->gxp_fast_int && alu->op == nir_op_f2u32)
+         return false;
       lo = 0;
       hi = 65535;
       return true;
@@ -3950,7 +4059,29 @@ Tx::IntAlu(nir_alu_instr *alu)
             return true;
          }
       }
-      Define(&alu->def, FloatToInt(AluSrc(alu, 0, n), n, is_signed));
+      bool narrow16 = false;
+      if (!key->gxp_fast_int) {
+         float rlo = 65535.0f, rhi = -32768.0f;
+         bool exact = true;
+         for (unsigned c = 0; c < n; c++) {
+            float flo = 0.0f, fhi = 0.0f;
+            if (!IsExactIntFloat(alu->src[0].src.ssa, alu->src[0].swizzle[c], flo, fhi, 0)) {
+               exact = false;
+               break;
+            }
+            rlo = std::min(rlo, flo);
+            rhi = std::max(rhi, fhi);
+         }
+         if (exact) {
+            if (rlo >= 0.0f && rhi <= 65535.0f) {
+               narrow16 = true;
+               is_signed = false;
+            } else if (is_signed && rlo >= -32768.0f && rhi <= 32767.0f) {
+               narrow16 = true;
+            }
+         }
+      }
+      Define(&alu->def, FloatToInt(AluSrc(alu, 0, n), n, is_signed, narrow16));
       return true;
    }
    case nir_op_b2b32: {
@@ -5569,9 +5700,8 @@ Tx::UniformLoad(nir_intrinsic_instr *in)
 {
    const unsigned base = static_cast<unsigned>(nir_intrinsic_base(in));
    const unsigned range = nir_intrinsic_range(in);
-   const float lo = 0.0f, hi = static_cast<float>(range - 1), at = static_cast<float>(base);
    nir_const_value *cv = nir_src_as_const_value(in->src[0]);
-   Operand r, off, t0, t1, t2, idx;
+   Operand r, idx;
 
    if (cv) {
       const unsigned slot = base + cv[0].u32;
@@ -5579,12 +5709,12 @@ Tx::UniformLoad(nir_intrinsic_instr *in)
       sh->uniform_mem_slots = std::max(sh->uniform_mem_slots, slot + 1);
       return MemLoad(SaUniformBase(), slot * 16, in->num_components);
    }
-   FlushWait();
-   r = Fresh(4, false, true);
    if (!range || base + range > 256)
       Refuse("uniform array past slot 255");
    sh->uniform_mem_slots = std::max(sh->uniform_mem_slots, base + range);
    if (key->gxp_mode) {
+      FlushWait();
+      r = Fresh(4, false, true);
       std::vector<Operand> tmps;
       Reg idx_reg = IntWork(IntReg(Value(in->src[0].ssa), 0), tmps);
       idx = Fresh(1);
@@ -5614,23 +5744,67 @@ Tx::UniformLoad(nir_intrinsic_instr *in)
          r.swz[c] = static_cast<Ch>(c < in->num_components ? c : pad);
       return r;
    }
-   /* the integer index as a float for the clamp and the pack */
-   off = IntToFloat(Value(in->src[0].ssa), 1, true, key->gxp_mode);
-   t0 = Binary(VecOp::Max, off, ConstVec(&lo, 1), 1);
-   Unref(off);
-   t1 = Binary(VecOp::Min, t0, ConstVec(&hi, 1), 1);
-   Unref(t0);
-   t2 = base ? Binary(VecOp::Add, t1, ConstVec(&at, 1), 1) : t1;
-   if (base)
-      Unref(t1);
+   /* Integer-clamped dynamic uniform load (matching UboLoad's overflow-free
+    * ISub32 clamp), batched up to 4 Lda32s per WDF via pending_loads. */
+   bool need_flush = wait_pending && (wait_has_other || pending_loads >= 4);
+   if (!need_flush && wait_pending && !pending_load_quads.empty()) {
+      const int sq = V(in->src[0].ssa).op.quad;
+      if (sq >= 0 && std::find(pending_load_quads.begin(), pending_load_quads.end(), sq) !=
+                        pending_load_quads.end())
+         need_flush = true;
+   }
+   if (need_flush)
+      FlushWait();
+   r = Fresh(4, false, true);
+   std::vector<Operand> tmps;
+   const Reg off_r = IntWork(IntReg(Value(in->src[0].ssa), 0), tmps);
+   int64_t lo_i = -1, hi_i = 0;
+   const bool has_range = IntRange(in->src[0].ssa, lo_i, hi_i);
+   const bool non_neg31 = has_range && lo_i >= 0 && hi_i <= 0x7fffffffLL;
+   const bool in_upper = has_range && lo_i >= 0 && hi_i <= static_cast<int64_t>(range - 1);
+   Reg idx_reg = off_r;
+   Operand clamped;
+   const bool need_clamp = !(non_neg31 && in_upper);
+   if (need_clamp) {
+      const Reg lim_r = IntLit(range - 1);
+      clamped = Fresh(1);
+      e.Bitwise(BwOp::Or, clamped.reg, IOp::R(off_r), IOp::Imm(0));
+      if (!non_neg31) {
+         e.Test(Cond::Lt, 0, {off_r}, 0, {IntLit(0)}, false, Pred::None, TestAlu::ISub32);
+         e.Bitwise(BwOp::Or, clamped.reg, IOp::R(IntLit(0)), IOp::Imm(0), Pred::P0);
+      }
+      e.Test(Cond::Gt, 0, {clamped.reg}, 0, {lim_r}, false, Pred::None, TestAlu::ISub32);
+      e.Bitwise(BwOp::Or, clamped.reg, IOp::R(lim_r), IOp::Imm(0), Pred::P0);
+      idx_reg = clamped.reg;
+   }
    idx = Fresh(1);
-   PackLow16(idx.reg, t2.reg);
-   Unref(t2);
-   e.MadI32(idx.reg, idx.reg, 16, Reg::Sa(static_cast<uint8_t>(SaUniformBase())));
-   e.Lda32(r.reg, idx.reg, nullptr, 0, 4, 0);
+   uint8_t word_off = 0;
+   if (base * 4 <= 127) {
+      word_off = static_cast<uint8_t>(base * 4);
+      e.MadI32(idx.reg, idx_reg, 16, Reg::Sa(static_cast<uint8_t>(SaUniformBase())));
+   } else {
+      Operand sum = Fresh(1);
+      if (base <= 127)
+         e.Ima32(sum.reg, idx_reg, IOp::Imm(1), IOp::Imm(static_cast<uint8_t>(base)), 0, false, false);
+      else
+         e.Ima32(sum.reg, idx_reg, IOp::Imm(1), IOp::R(IntLit(base)), 0, false, false);
+      e.MadI32(idx.reg, sum.reg, 16, Reg::Sa(static_cast<uint8_t>(SaUniformBase())));
+      Unref(sum);
+   }
+   if (need_clamp)
+      Unref(clamped);
+   for (Operand &o : tmps)
+      Unref(o);
+   e.Lda32(r.reg, idx.reg, nullptr, word_off, 4, 0);
    Unref(idx);
    wait_pending = true;
-   wait_has_other = true;
+   if (r.quad >= 0) {
+      wait_has_other = false;
+      pending_loads++;
+      pending_load_quads.push_back(r.quad);
+   } else {
+      wait_has_other = true;
+   }
    for (unsigned c = 0; c < 4; c++)
       r.swz[c] = static_cast<Ch>(c < in->num_components ? c : 0);
    return r;

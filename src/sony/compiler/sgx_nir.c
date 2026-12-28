@@ -3309,6 +3309,7 @@ batch_independent_tex(nir_shader *s)
          unsigned batched = 1;
 
          nir_instr *scan = nir_instr_next(anchor);
+         unsigned non_tex_dist = 0;
          while (scan && batched < 4) {
             nir_instr *next = nir_instr_next(scan);
             if (scan->type == nir_instr_type_call || scan->type == nir_instr_type_jump ||
@@ -3317,6 +3318,12 @@ batch_independent_tex(nir_shader *s)
             if (scan->type == nir_instr_type_intrinsic &&
                 !is_pure_read_intrinsic(nir_instr_as_intrinsic(scan)))
                break;
+            if (scan->type != nir_instr_type_tex) {
+               if (++non_tex_dist > 24)
+                  break;
+               scan = next;
+               continue;
+            }
             if (scan->type == nir_instr_type_tex) {
                nir_tex_instr *cand = nir_instr_as_tex(scan);
                if (!is_batchable_tex(cand))
@@ -3353,23 +3360,187 @@ batch_independent_tex(nir_shader *s)
                   }
                   ok = false;
                }
-               if (ok) {
-                  if (scan != nir_instr_next(last_batched)) {
-                     for (unsigned m = 0; m < num_coord_moves; m++) {
-                        nir_instr_move(nir_before_instr(anchor), coord_moves[m]);
-                        coord_moves[m]->index = anchor_idx - 1;
-                     }
-                     nir_instr_move(nir_after_instr(last_batched), scan);
-                     progress = true;
+               if (!ok)
+                  break;
+               if (scan != nir_instr_next(last_batched)) {
+                  for (unsigned m = 0; m < num_coord_moves; m++) {
+                     nir_instr_move(nir_before_instr(anchor), coord_moves[m]);
+                     coord_moves[m]->index = anchor_idx - 1;
                   }
-                  last_batched = scan;
-                  batched++;
+                  nir_instr_move(nir_after_instr(last_batched), scan);
+                  progress = true;
                }
+               last_batched = scan;
+               batched++;
             }
             scan = next;
          }
          cur = nir_instr_next(last_batched);
       }
+   }
+   if (progress)
+      nir_progress(true, impl, nir_metadata_control_flow);
+   return progress;
+}
+
+static bool
+is_dynamic_load_uniform(const nir_instr *instr)
+{
+   if (instr->type != nir_instr_type_intrinsic)
+      return false;
+   const nir_intrinsic_instr *in = nir_instr_as_intrinsic(instr);
+   return in->intrinsic == nir_intrinsic_load_uniform && !nir_src_is_const(in->src[0]);
+}
+
+static bool
+is_uniform_addr_alu(const nir_instr *instr)
+{
+   if (instr->type != nir_instr_type_alu)
+      return false;
+   const nir_alu_instr *alu = nir_instr_as_alu(instr);
+   if (alu->def.bit_size != 32 || alu->def.num_components != 1)
+      return false;
+   switch (alu->op) {
+   case nir_op_iadd:
+   case nir_op_isub:
+   case nir_op_imul:
+   case nir_op_ishl:
+   case nir_op_ishr:
+   case nir_op_ushr:
+   case nir_op_iand:
+   case nir_op_ior:
+   case nir_op_mov:
+      return true;
+   default:
+      return false;
+   }
+}
+
+static nir_def *
+uniform_idx_root(nir_def *d)
+{
+   nir_instr *di = nir_def_instr(d);
+   if (di->type == nir_instr_type_alu) {
+      nir_alu_instr *alu = nir_instr_as_alu(di);
+      if (alu->op == nir_op_iadd || alu->op == nir_op_isub) {
+         if (nir_src_is_const(alu->src[1].src))
+            return alu->src[0].src.ssa;
+         if (alu->op == nir_op_iadd && nir_src_is_const(alu->src[0].src))
+            return alu->src[1].src.ssa;
+      }
+   }
+   return d;
+}
+
+/* Sink groups of up to 4 consecutive dynamic load_uniforms sharing an index
+ * root right before their earliest consumer in the same block, keeping their
+ * Lda32s back-to-back under one WDF while cutting live register pressure. */
+static bool
+sink_dynamic_uniform_loads(nir_shader *s)
+{
+   bool progress = false;
+   nir_function_impl *impl = nir_shader_get_entrypoint(s);
+   if (!impl)
+      return false;
+
+   struct uload_group {
+      nir_instr *loads[4];
+      unsigned n;
+      nir_instr *target;
+   };
+
+   nir_foreach_block(block, impl) {
+      unsigned idx = 1;
+      unsigned dyn_count = 0;
+      nir_foreach_instr(instr, block) {
+         instr->index = idx++;
+         if (is_dynamic_load_uniform(instr))
+            dyn_count++;
+      }
+      if (dyn_count <= 4)
+         continue;
+
+      struct uload_group *groups = calloc(dyn_count, sizeof(*groups));
+      if (!groups)
+         return progress;
+      unsigned ngroups = 0;
+
+      nir_instr *cur = nir_block_first_instr(block);
+      while (cur) {
+         if (!is_dynamic_load_uniform(cur)) {
+            cur = nir_instr_next(cur);
+            continue;
+         }
+         nir_intrinsic_instr *first = nir_instr_as_intrinsic(cur);
+         nir_def *root = uniform_idx_root(first->src[0].ssa);
+         const unsigned first_base = nir_intrinsic_base(first);
+         const unsigned first_range = nir_intrinsic_range(first);
+         struct uload_group g = { .n = 0, .target = NULL };
+         g.loads[g.n++] = cur;
+
+         nir_instr *scan = nir_instr_next(cur);
+         while (scan && g.n < 4) {
+            if (is_uniform_addr_alu(scan)) {
+               scan = nir_instr_next(scan);
+               continue;
+            }
+            if (!is_dynamic_load_uniform(scan))
+               break;
+            nir_intrinsic_instr *li = nir_instr_as_intrinsic(scan);
+            if (nir_intrinsic_base(li) != first_base ||
+                nir_intrinsic_range(li) != first_range ||
+                uniform_idx_root(li->src[0].ssa) != root)
+               break;
+            g.loads[g.n++] = scan;
+            scan = nir_instr_next(scan);
+         }
+
+         const unsigned last_idx = g.loads[g.n - 1]->index;
+         unsigned min_use_idx = UINT32_MAX;
+         nir_instr *target = NULL;
+         bool ok = true;
+         for (unsigned k = 0; k < g.n && ok; k++) {
+            nir_intrinsic_instr *li = nir_instr_as_intrinsic(g.loads[k]);
+            nir_foreach_use_including_if(u, &li->def) {
+               if (nir_src_is_if(u)) {
+                  ok = false;
+                  break;
+               }
+               nir_instr *ui = nir_src_use_instr(u);
+               if (ui->block != block)
+                  continue;
+               if (ui->type == nir_instr_type_phi) {
+                  ok = false;
+                  break;
+               }
+               if (ui->index < min_use_idx) {
+                  min_use_idx = ui->index;
+                  target = ui;
+               }
+            }
+         }
+         if (ok && target && min_use_idx > last_idx + 1) {
+            for (unsigned k = 0; k < g.n; k++) {
+               if (target == g.loads[k]) {
+                  ok = false;
+                  break;
+               }
+            }
+            if (ok) {
+               g.target = target;
+               groups[ngroups++] = g;
+            }
+         }
+         cur = nir_instr_next(g.loads[g.n - 1]);
+      }
+
+      for (unsigned gi = 0; gi < ngroups; gi++) {
+         struct uload_group *g = &groups[gi];
+         for (unsigned k = 0; k < g->n; k++)
+            nir_instr_move(nir_before_instr(g->target), g->loads[k]);
+         progress = true;
+      }
+      free(groups);
    }
    if (progress)
       nir_progress(true, impl, nir_metadata_control_flow);
@@ -4086,6 +4257,7 @@ prepare(nir_shader *s, bool outputs_at_end, bool gxp_mode)
    NIR_PASS(_, s, nir_opt_copy_prop);
    NIR_PASS(_, s, nir_opt_dce);
    NIR_PASS(_, s, batch_independent_tex);
+   NIR_PASS(_, s, sink_dynamic_uniform_loads);
    NIR_PASS(_, s, nir_remove_dead_variables, nir_var_function_temp, NULL);
    nir_sweep(s);
 }
