@@ -1870,16 +1870,24 @@ psp2sgx_render_emit(struct psp2sgx_job *job, struct util_dynarray *ops)
    if (!bg_tag)
       return false;
    /* After a partial render (the kernel's, when the binning runs out of the
-    * parameter buffer) every tile goes on from what it stored */
+    * parameter buffer) every tile goes on from what it stored. Non-PBE targets
+    * are written directly by the fragment shader so PBE never wipes them. */
    reload_tag = 0;
-   if (!load && job->cbuf.texture) {
-      if (readable) {
-         reload_tag = bg_object(job, sc, true, tex, &job->bg_slot2);
-         if (!reload_tag)
-            return false;
-      } else {
-         mesa_loge_once("psp2sgx: render target cannot be read back; a partial "
-                        "render of it starts from the clear colour again");
+   {
+      const struct psp2sgx_rt_format *rt_fmt =
+         job->cbuf.texture ? psp2sgx_rt_format(job->cbuf.format) : NULL;
+      const bool pbe_rt = rt_fmt && rt_fmt->pbe &&
+                          !psp2sgx_resource(job->cbuf.texture)->samples_kept;
+
+      if (!load && pbe_rt) {
+         if (readable) {
+            reload_tag = bg_object(job, sc, true, tex, &job->bg_slot2);
+            if (!reload_tag)
+               return false;
+         } else {
+            mesa_loge_once("psp2sgx: render target cannot be read back; a partial "
+                           "render of it starts from the clear colour again");
+         }
       }
    }
 
