@@ -371,6 +371,8 @@ public:
     /// if to_pa is true, also convert all Bank::SecAttr operands to Bank::PrimAttr
     /// (for lowering a secondary program before Encoder::secondary).
     void RemapSecAttr(uint16_t sym_base, uint16_t new_base, bool to_pa = false);
+    /// Number of IR instructions currently queued in the builder.
+    std::size_t InstCount() const { return insts.size(); }
     /// Runs the passes (level 2 adds the optimising ones), allocates, and encodes into `e`
     /// (the caller then patches kills and places the nosched bits). Throws
     /// std::runtime_error when the values do not fit.

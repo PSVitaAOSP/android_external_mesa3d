@@ -353,7 +353,7 @@ psp2sgx_texture_words(struct pipe_sampler_view *pview,
    const uint32_t sid = sampler ? sampler->id : 0u;
 
    if (sv->cached_valid && sv->cached_sampler_id == sid && rsc->bo &&
-       sv->cached_bo_va == rsc->bo->gpu_va) {
+       sv->cached_bo_handle == rsc->bo->handle && sv->cached_bo_va == rsc->bo->gpu_va) {
       memcpy(words, sv->cached_words, sizeof(sv->cached_words));
       return true;
    }
@@ -404,6 +404,7 @@ psp2sgx_texture_words(struct pipe_sampler_view *pview,
    }
    if (ok && rsc->bo) {
       sv->cached_sampler_id = sid;
+      sv->cached_bo_handle = rsc->bo->handle;
       sv->cached_bo_va = rsc->bo->gpu_va;
       memcpy(sv->cached_words, words, sizeof(sv->cached_words));
       sv->cached_valid = true;

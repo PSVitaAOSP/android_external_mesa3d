@@ -368,6 +368,11 @@ public:
     /// unguarded, so the caller pairs only where nothing internal is live there
     /// (Lowering::Encode). False, and nothing written, when no form holds the two.
     bool Dual(const DualOp& a, const DualOp& b);
+    /// True iff Dual(a, b) would succeed, without emitting any word.
+    bool CanDual(const DualOp& a, const DualOp& b) const;
+    /// True iff the most recently emitted word carries a NOSCHED bit (can guard the
+    /// boundary after the next emitted word).
+    bool LastCanGuardNext() const { return !meta.empty() && meta.back().bit != 0; }
     /// The same for a cube texture: the direction at coord.xyz, three 32-bit registers from a
     /// pair boundary (CDIM 2, as psp2cgc encodes a dependent texCUBE), the hardware's level.
     void SampleCube(Reg dst, Reg coord, uint8_t sampler_sa, uint8_t drc,
@@ -407,6 +412,8 @@ private:
     };
     /// A register as the current program addresses it (see `secondary`).
     Reg Map(Reg r) const;
+    bool EncodeDual(const DualOp& first, const DualOp& second, uint64_t& word_out,
+                    uint16_t& reads_out, uint16_t& writes_out) const;
     void Push(uint64_t word, uint8_t nosched_bit, uint16_t reads, uint16_t writes);
     static uint16_t Reads(const Src& src, uint8_t lanes);
     static uint16_t ReadsOne(Reg reg, uint8_t comp);

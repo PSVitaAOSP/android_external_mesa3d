@@ -2070,7 +2070,8 @@ bool DualFit(const Src& src, const DualForm& f, DualSlot slot, bool vec4, bool f
 
 } // Anonymous namespace
 
-bool Encoder::Dual(const DualOp& first, const DualOp& second) {
+bool Encoder::EncodeDual(const DualOp& first, const DualOp& second, uint64_t& word_out,
+                         uint16_t& reads_out, uint16_t& writes_out) const {
     using K = DualOp::Kind;
     DualOp ops[2] = {first, second};
     for (DualOp& op : ops) {
@@ -2178,7 +2179,9 @@ bool Encoder::Dual(const DualOp& first, const DualOp& second) {
                             if (uf.usd_bank == 0 && uf.usd >= 124 && uf.vector) {
                                 writes |= static_cast<uint16_t>(uf.lanes << ((uf.usd - 124) * 4));
                             }
-                            Push(hi << 32 | lo, 0, reads, writes);
+                            word_out = hi << 32 | lo;
+                            reads_out = reads;
+                            writes_out = writes;
                             return true;
                         }
                     }
@@ -2187,6 +2190,22 @@ bool Encoder::Dual(const DualOp& first, const DualOp& second) {
         }
     }
     return false;
+}
+
+bool Encoder::CanDual(const DualOp& first, const DualOp& second) const {
+    uint64_t w = 0;
+    uint16_t r = 0, wr = 0;
+    return EncodeDual(first, second, w, r, wr);
+}
+
+bool Encoder::Dual(const DualOp& first, const DualOp& second) {
+    uint64_t w = 0;
+    uint16_t r = 0, wr = 0;
+    if (!EncodeDual(first, second, w, r, wr)) {
+        return false;
+    }
+    Push(w, 0, r, wr);
+    return true;
 }
 
 void Encoder::Sample2D(Reg dst, Reg coord, uint8_t sampler_sa, const Reg* lod, uint8_t drc,

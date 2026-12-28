@@ -201,6 +201,7 @@ struct psp2sgx_sampler_state {
 struct psp2sgx_sampler_view {
    struct pipe_sampler_view base;
    uint32_t cached_sampler_id;
+   uint32_t cached_bo_handle;
    uint32_t cached_bo_va;
    bool cached_valid;
    uint32_t cached_words[4];
@@ -362,6 +363,8 @@ struct psp2sgx_context {
    bool is_vulkan;
    bool next_ta_wait_3d;
    bool dirty_sa[2];            /* per-stage (VS=0, FS=1) SA image dirty flag */
+   bool vk_ubo_cpu_mask_valid[2];
+   uint16_t vk_ubo_cpu_mask[2];
    /* parameter buffer and tiling memory of the renders (psp2sgx_render.c):
     * rotated across 4 slots so up to 3 in-flight TA/3D jobs never collide */
    struct psp2sgx_scene *scenes[4];

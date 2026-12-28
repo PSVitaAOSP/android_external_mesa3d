@@ -843,7 +843,8 @@ psp2sgx_job_draw(struct psp2sgx_job *job, const struct psp2sgx_draw *d)
    }
    const bool depth_only = !direct_rt &&
                            (!job->cbuf.texture || (d->fs->key.fs.colormask & 0xf) == 0) &&
-                           !fs->uses_kill && !fs->writes_depth && !fs->stores_memory &&
+                           !fs->uses_kill && !d->fs->key.fs.sample_drop &&
+                           !fs->writes_depth && !fs->stores_memory &&
                            !d->mask_update && !d->vis;
    if (depth_only)
       pass = 0;
@@ -1865,7 +1866,16 @@ psp2sgx_render_emit(struct psp2sgx_job *job, struct util_dynarray *ops)
     * (c). That keeps a skipped tile as a load would, but a clear may not
     * reach a tile without geometry: open until a DevKit probe renders a
     * target where some tiles have none. */
-   op_write(ops, R_ISP_IPFMISC, 0);
+   {
+      static int pe_env = -1;
+      if (pe_env < 0) {
+         const char *e = getenv("SGX_PROCESSEMPTY");
+         pe_env = (e && e[0] == '1') ? 1 : 0;
+      }
+      const bool pe = pe_env != 0 && job->clear_color && !job->clear_draws &&
+                      job->cbuf.texture != NULL;
+      op_write(ops, R_ISP_IPFMISC, pe ? 0x100u : 0u);
+   }
    op_write(ops, R_ISP_OGL_MODE, 1);
    op_write(ops, R_ISP_PERPENDICULAR, 0x1e3ce508);      /* 1e-20 */
    op_write(ops, R_ISP_CULLVALUE, 0x1e3ce508);

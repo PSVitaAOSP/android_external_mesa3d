@@ -248,19 +248,21 @@ split_packed_uv_varyings(nir_shader *prev, nir_shader *fs)
    if (prev->xfb_info)
       return;
    uint32_t used_var_mask = 0;
-   unsigned num_user_vars = 0;
+   unsigned num_tc_vars = 0;
    nir_foreach_shader_in_variable(in, fs) {
+      const unsigned slots = MAX2(glsl_count_attribute_slots(in->type, false), 1u);
+      if (in->data.location != VARYING_SLOT_PNTC &&
+          in->data.location != VARYING_SLOT_FACE)
+         num_tc_vars += slots;
       if (in->data.location < VARYING_SLOT_VAR0)
          continue;
-      const unsigned slots = MAX2(glsl_count_attribute_slots(in->type, false), 1u);
       for (unsigned s = 0; s < slots; s++) {
          const unsigned idx = in->data.location - VARYING_SLOT_VAR0 + s;
          if (idx < 32)
             used_var_mask |= 1u << idx;
       }
-      num_user_vars += slots;
    }
-   if (num_user_vars >= 8)
+   if (num_tc_vars >= 8)
       return;
 
    /* Collect fs input variables whose .zw lanes directly feed a 2D texop_tex coord. */
@@ -322,7 +324,8 @@ split_packed_uv_varyings(nir_shader *prev, nir_shader *fs)
       return;
 
    bool changed = false;
-   for (unsigned k = 0; k < ncands && num_user_vars < 8; k++) {
+   nir_function_impl *prev_impl = nir_shader_get_entrypoint(prev);
+   for (unsigned k = 0; k < ncands && num_tc_vars < 8; k++) {
       nir_variable *in = cands[k];
       nir_variable *out = NULL;
       nir_foreach_shader_out_variable(o, prev) {
@@ -336,7 +339,65 @@ split_packed_uv_varyings(nir_shader *prev, nir_shader *fs)
           glsl_get_base_type(out->type) != GLSL_TYPE_FLOAT)
          continue;
 
-      /* Find an unused VARYING_SLOT_VARn in both prev and fs. */
+      /* Verify all derefs of `in` in fs only feed load_deref (no interp_at/copy/child)
+       * and all derefs of `out` in prev only feed store_deref (no load/copy/child). */
+      bool safe = true;
+      nir_foreach_block(block, fs_impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_deref)
+               continue;
+            nir_deref_instr *d = nir_instr_as_deref(instr);
+            if (d->deref_type != nir_deref_type_var || d->var != in)
+               continue;
+            nir_foreach_use_including_if(src, &d->def) {
+               if (nir_src_is_if(src)) {
+                  safe = false;
+                  break;
+               }
+               nir_instr *ui = nir_src_use_instr(src);
+               if (ui->type != nir_instr_type_intrinsic ||
+                   nir_instr_as_intrinsic(ui)->intrinsic != nir_intrinsic_load_deref) {
+                  safe = false;
+                  break;
+               }
+            }
+            if (!safe)
+               break;
+         }
+         if (!safe)
+            break;
+      }
+      if (safe) {
+         nir_foreach_block(block, prev_impl) {
+            nir_foreach_instr(instr, block) {
+               if (instr->type != nir_instr_type_deref)
+                  continue;
+               nir_deref_instr *d = nir_instr_as_deref(instr);
+               if (d->deref_type != nir_deref_type_var || d->var != out)
+                  continue;
+               nir_foreach_use_including_if(src, &d->def) {
+                  if (nir_src_is_if(src)) {
+                     safe = false;
+                     break;
+                  }
+                  nir_instr *ui = nir_src_use_instr(src);
+                  if (ui->type != nir_instr_type_intrinsic ||
+                      nir_instr_as_intrinsic(ui)->intrinsic != nir_intrinsic_store_deref) {
+                     safe = false;
+                     break;
+                  }
+               }
+               if (!safe)
+                  break;
+            }
+            if (!safe)
+               break;
+         }
+      }
+      if (!safe)
+         continue;
+
+      /* Find an unused VARYING_SLOT_VARn in both prev and fs (cap at 10 HW TC slots). */
       uint32_t both_mask = used_var_mask;
       nir_foreach_shader_out_variable(o, prev) {
          if (o->data.location < VARYING_SLOT_VAR0)
@@ -349,7 +410,7 @@ split_packed_uv_varyings(nir_shader *prev, nir_shader *fs)
          }
       }
       int free_idx = -1;
-      for (int idx = 0; idx < 16; idx++) {
+      for (int idx = 0; idx < 10; idx++) {
          if (!(both_mask & (1u << idx))) {
             free_idx = idx;
             break;
@@ -401,7 +462,6 @@ split_packed_uv_varyings(nir_shader *prev, nir_shader *fs)
       nir_shader_add_variable(prev, out_zw);
       out->type = vec2_type;
 
-      nir_function_impl *prev_impl = nir_shader_get_entrypoint(prev);
       nir_builder pb = nir_builder_create(prev_impl);
       nir_foreach_block(block, prev_impl) {
          nir_foreach_instr_safe(instr, block) {
@@ -432,7 +492,7 @@ split_packed_uv_varyings(nir_shader *prev, nir_shader *fs)
       }
 
       used_var_mask |= 1u << (unsigned)free_idx;
-      num_user_vars++;
+      num_tc_vars++;
       changed = true;
    }
 

@@ -138,6 +138,7 @@ struct sgxv_buffer {
    struct vk_buffer vk;
    struct sgxv_device_memory *mem;
    VkDeviceSize offset;
+   bool gpu_written;
 };
 
 VK_DEFINE_NONDISP_HANDLE_CASTS(sgxv_buffer, vk.base, VkBuffer, VK_OBJECT_TYPE_BUFFER)

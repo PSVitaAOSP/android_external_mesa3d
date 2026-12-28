@@ -23,6 +23,7 @@
 
 #include "psp2sgx_bo.h"
 #include "psp2sgx_context.h"
+#include "psp2sgx_job.h"
 #include "psp2sgx_ptla.h"
 #include "psp2sgx_resource.h"
 #include "psp2sgx_screen.h"
@@ -82,6 +83,11 @@ struct exec {
         dirty_blend_color, dirty_stencil_ref, dirty_push;
    uint8_t dirty_sets[BIND_POINTS];
    unsigned bound_samplers[MESA_SHADER_STAGES];
+   unsigned bound_ssbos[MESA_SHADER_STAGES];
+   unsigned bound_images[MESA_SHADER_STAGES];
+   struct sgxv_buffer *bound_ubo[BIND_POINTS][SGX_MAX_UBOS];
+   struct sgxv_buffer *bound_ssbo[BIND_POINTS][SGX_MAX_SSBOS];
+   unsigned bound_ssbo_count[BIND_POINTS];
 
    struct pipe_framebuffer_state fb;
    bool has_depth, has_stencil;
@@ -632,6 +638,8 @@ bind_descriptors(struct exec *x, enum bind_point bp)
             case SGXV_SLOT_UBO: {
                struct pipe_constant_buffer cb = {0};
 
+               assert(at + 1 < SGX_MAX_UBOS);
+               x->bound_ubo[bp][at + 1] = d->buffer.buffer;
                if (!d->buffer.buffer)
                   break;
                cb.buffer = d->buffer.buffer->mem->buffer;
@@ -639,16 +647,17 @@ bind_descriptors(struct exec *x, enum bind_point bp)
                if (dynamic)
                   cb.buffer_offset += bs->dynamic_offsets[bl->dynamic_first + i];
                cb.buffer_size = (uint32_t)d->buffer.range;
-               assert(at + 1 < SGX_MAX_UBOS);
                for (unsigned s = 0; s < num_stages; s++)
                   x->pctx->set_constant_buffer(x->pctx, stages[s], at + 1, &cb);
                break;
             }
             case SGXV_SLOT_SSBO:
                assert(at < SGX_MAX_SSBOS);
+               x->bound_ssbo[bp][at] = d->buffer.buffer;
                if (!d->buffer.buffer)
                   break;
                any_ssbo = true;
+               d->buffer.buffer->gpu_written = true;
                ssbos[at].buffer = d->buffer.buffer->mem->buffer;
                ssbos[at].buffer_offset = (unsigned)(d->buffer.buffer->offset + d->buffer.offset);
                if (dynamic)
@@ -673,6 +682,8 @@ bind_descriptors(struct exec *x, enum bind_point bp)
          slot[kind] += bl->count;
       }
    }
+   if (need_ssbo)
+      x->bound_ssbo_count[bp] = any_ssbo ? slot[SGXV_SLOT_SSBO] : 0u;
    for (unsigned s = 0; s < num_stages; s++) {
       if (need_tex && (pipeline->units[stages[s]].count || x->bound_samplers[stages[s]])) {
          VkResult result = bind_textures(x, bp, stages[s], &pipeline->units[stages[s]]);
@@ -680,11 +691,22 @@ bind_descriptors(struct exec *x, enum bind_point bp)
          if (result != VK_SUCCESS)
             return result;
       }
-      if (any_ssbo && need_ssbo)
-         x->pctx->set_shader_buffers(x->pctx, stages[s], 0, slot[SGXV_SLOT_SSBO], ssbos,
-                                     BITFIELD_MASK(slot[SGXV_SLOT_SSBO]));
-      if (any_image && need_image)
-         x->pctx->set_shader_images(x->pctx, stages[s], 0, slot[SGXV_SLOT_IMAGE], 0, images);
+      if (need_ssbo && (any_ssbo || x->bound_ssbos[stages[s]])) {
+         const unsigned n_ssbo = any_ssbo ? slot[SGXV_SLOT_SSBO] : 0u;
+         const unsigned bind_n = MAX2(n_ssbo, x->bound_ssbos[stages[s]]);
+         if (bind_n)
+            x->pctx->set_shader_buffers(x->pctx, stages[s], 0, bind_n, ssbos,
+                                        BITFIELD_MASK(n_ssbo));
+         x->bound_ssbos[stages[s]] = n_ssbo;
+      }
+      if (need_image && (any_image || x->bound_images[stages[s]])) {
+         const unsigned n_img = any_image ? slot[SGXV_SLOT_IMAGE] : 0u;
+         const unsigned prev_img = x->bound_images[stages[s]];
+         const unsigned unbind_n = prev_img > n_img ? prev_img - n_img : 0u;
+         if (n_img || unbind_n)
+            x->pctx->set_shader_images(x->pctx, stages[s], 0, n_img, unbind_n, images);
+         x->bound_images[stages[s]] = n_img;
+      }
    }
    return VK_SUCCESS;
 }
@@ -789,7 +811,42 @@ prepare_draw(struct exec *x)
    x->dirty_vb = x->dirty_blend_color = x->dirty_stencil_ref = false;
    x->dirty_sets[BIND_GRAPHICS] = 0;
    x->dirty_push = false;
-   psp2sgx_context(pctx)->variant_cache_cookie = p->cache;
+   {
+      struct psp2sgx_context *sgx = psp2sgx_context(pctx);
+      uint16_t ubo_mask = 0;
+      const unsigned n_ssbo = x->bound_ssbo_count[BIND_GRAPHICS];
+
+      for (unsigned u = 1; u < SGX_MAX_UBOS; u++) {
+         struct sgxv_buffer *ub = x->bound_ubo[BIND_GRAPHICS][u];
+         if (!ub || !ub->mem || !ub->mem->bo || ub->mem->bo->shared)
+            continue;
+         bool aliased = false;
+         for (unsigned s = 0; s < n_ssbo; s++) {
+            struct sgxv_buffer *sb = x->bound_ssbo[BIND_GRAPHICS][s];
+            if (!sb)
+               continue;
+            if (sb == ub ||
+                (sb->mem == ub->mem &&
+                 sb->offset < ub->offset + ub->vk.size &&
+                 ub->offset < sb->offset + sb->vk.size)) {
+               aliased = true;
+               break;
+            }
+         }
+         if (aliased)
+            continue;
+         if (ub->gpu_written) {
+            if ((sgx->job && psp2sgx_job_uses_bo(sgx->job, ub->mem->bo, true)) ||
+                !psp2sgx_bo_wait(ub->mem->bo, PSP2SGX_BO_WAIT_WRITE, 0))
+               continue;
+            ub->gpu_written = false;
+         }
+         ubo_mask |= 1u << u;
+      }
+      sgx->vk_ubo_cpu_mask_valid[0] = sgx->vk_ubo_cpu_mask_valid[1] = true;
+      sgx->vk_ubo_cpu_mask[0] = sgx->vk_ubo_cpu_mask[1] = ubo_mask;
+      sgx->variant_cache_cookie = p->cache;
+   }
    return result;
 }
 
@@ -913,16 +970,6 @@ begin_rendering(struct exec *x, const VkRenderingInfo *ri)
       .maxx = (uint16_t)(area->offset.x + area->extent.width),
       .maxy = (uint16_t)(area->offset.y + area->extent.height),
    };
-   for (uint32_t i = 0; i < ri->colorAttachmentCount; i++) {
-      const VkRenderingAttachmentInfo *a = &ri->pColorAttachments[i];
-      union pipe_color_union color;
-
-      if (!a->imageView || a->loadOp != VK_ATTACHMENT_LOAD_OP_CLEAR)
-         continue;
-      memcpy(&color, &a->clearValue.color, sizeof(color));
-      x->pctx->clear(x->pctx, PIPE_CLEAR_COLOR0 << i, 0xffffffff, 0xff, whole ? NULL : &sc,
-                     &color, 0, 0);
-   }
    if (x->has_depth && ri->pDepthAttachment->loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR) {
       clear_zs |= PIPE_CLEAR_DEPTH;
       depth = ri->pDepthAttachment->clearValue.depthStencil.depth;
@@ -930,6 +977,22 @@ begin_rendering(struct exec *x, const VkRenderingInfo *ri)
    if (x->has_stencil && ri->pStencilAttachment->loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR) {
       clear_zs |= PIPE_CLEAR_STENCIL;
       stencil = ri->pStencilAttachment->clearValue.depthStencil.stencil;
+   }
+   for (uint32_t i = 0; i < ri->colorAttachmentCount; i++) {
+      const VkRenderingAttachmentInfo *a = &ri->pColorAttachments[i];
+      union pipe_color_union color;
+
+      if (!a->imageView || a->loadOp != VK_ATTACHMENT_LOAD_OP_CLEAR)
+         continue;
+      memcpy(&color, &a->clearValue.color, sizeof(color));
+      if (i == 0 && clear_zs) {
+         x->pctx->clear(x->pctx, PIPE_CLEAR_COLOR0 | clear_zs, 0xffffffff, 0xff,
+                        whole ? NULL : &sc, &color, depth, stencil);
+         clear_zs = 0;
+      } else {
+         x->pctx->clear(x->pctx, PIPE_CLEAR_COLOR0 << i, 0xffffffff, 0xff,
+                        whole ? NULL : &sc, &color, 0, 0);
+      }
    }
    if (clear_zs)
       x->pctx->clear(x->pctx, clear_zs, 0, 0xff, whole ? NULL : &sc, NULL, depth, stencil);
@@ -1148,10 +1211,22 @@ static VkResult
 update_buffer(struct exec *x, const struct vk_cmd_update_buffer *c)
 {
    VK_FROM_HANDLE(sgxv_buffer, buf, c->dst_buffer);
+   struct psp2sgx_context *sgx = psp2sgx_context(x->pctx);
+   struct psp2sgx_bo *bo = buf->mem ? buf->mem->bo : NULL;
+
+   if (bo && !(sgx->job && psp2sgx_job_uses_bo(sgx->job, bo, false)) &&
+       psp2sgx_bo_wait(bo, PSP2SGX_BO_WAIT_READ, 0)) {
+      uint8_t *map = psp2sgx_bo_map(bo);
+      if (map) {
+         memcpy(map + buf->offset + c->dst_offset, c->data, c->data_size);
+         return VK_SUCCESS;
+      }
+   }
    struct pipe_resource *src = staging(x, (uint32_t)c->data_size, c->data, 0);
 
    if (!src)
       return vk_error(x->dev, VK_ERROR_OUT_OF_DEVICE_MEMORY);
+   buf->gpu_written = true;
    copy_buffer(x, buf->mem->buffer, buf->offset + c->dst_offset, src, 0, c->data_size);
    pipe_resource_reference(&src, NULL);
    return VK_SUCCESS;
@@ -1172,6 +1247,7 @@ fill_buffer(struct exec *x, const struct vk_cmd_fill_buffer *c)
 
    if (!src)
       return vk_error(x->dev, VK_ERROR_OUT_OF_DEVICE_MEMORY);
+   buf->gpu_written = true;
    copy_buffer(x, buf->mem->buffer, at, src, 0, first);
    pipe_resource_reference(&src, NULL);
    while (done < size) {
@@ -2045,6 +2121,8 @@ unbind(struct exec *x)
    pctx->bind_vertex_elements_state(pctx, NULL);
    pctx->bind_rasterizer_state(pctx, NULL);
    pctx->bind_depth_stencil_alpha_state(pctx, NULL);
+   psp2sgx_context(pctx)->vk_ubo_cpu_mask_valid[0] = false;
+   psp2sgx_context(pctx)->vk_ubo_cpu_mask_valid[1] = false;
    psp2sgx_context(pctx)->variant_cache_cookie = NULL;
 }
 
@@ -2176,6 +2254,7 @@ replay(struct exec *x, struct sgxv_cmd_buffer *cmd)
          VK_FROM_HANDLE(sgxv_buffer, src, c->srcBuffer);
          VK_FROM_HANDLE(sgxv_buffer, dst, c->dstBuffer);
 
+         dst->gpu_written = true;
          for (uint32_t i = 0; i < c->regionCount; i++)
             copy_buffer(x, dst->mem->buffer, dst->offset + c->pRegions[i].dstOffset,
                         src->mem->buffer, src->offset + c->pRegions[i].srcOffset,
@@ -2194,6 +2273,7 @@ replay(struct exec *x, struct sgxv_cmd_buffer *cmd)
       case VK_CMD_COPY_IMAGE_TO_BUFFER2: {
          const VkCopyImageToBufferInfo2 *c = e->u.copy_image_to_buffer2.copy_image_to_buffer_info;
 
+         sgxv_buffer_from_handle(c->dstBuffer)->gpu_written = true;
          for (uint32_t i = 0; i < c->regionCount && result == VK_SUCCESS; i++)
             result = copy_buffer_image(x, sgxv_buffer_from_handle(c->dstBuffer),
                                        sgxv_image_from_handle(c->srcImage), &c->pRegions[i],
@@ -2296,9 +2376,11 @@ replay(struct exec *x, struct sgxv_cmd_buffer *cmd)
             VK_PIPELINE_STAGE_2_RESOLVE_BIT |
             VK_PIPELINE_STAGE_2_CLEAR_BIT |
             VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT |
+            VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT |
             VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT |
             VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
          const VkPipelineStageFlags2 dst_ta =
+            VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT |
             VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT |
             VK_PIPELINE_STAGE_2_VERTEX_INPUT_BIT |
             VK_PIPELINE_STAGE_2_VERTEX_ATTRIBUTE_INPUT_BIT |

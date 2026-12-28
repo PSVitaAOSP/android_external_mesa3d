@@ -1893,8 +1893,8 @@ Tx::TryAlu16(nir_alu_instr *alu)
       one.reg = Reg::C(0);
       one.swz = {Ch::One, Ch::One, Ch::One, Ch::One};
       one.f16 = true;
-      Operand lo = Binary16(VecOp::Max, a, zero, n, true);
-      Operand hi = Binary16(VecOp::Min, lo, one, n, true);
+      Operand lo = Binary16(VecOp::Max, a, zero, n, false);
+      Operand hi = Binary16(VecOp::Min, lo, one, n, false);
       Unref(lo);
       Define(d, hi);
       return true;
@@ -1909,10 +1909,10 @@ Tx::TryAlu16(nir_alu_instr *alu)
       zero.swz = {Ch::Zero, Ch::Zero, Ch::Zero, Ch::Zero};
       zero.f16 = true;
       Operand neg_flr = Binary16(VecOp::Frc, zero, abs_a, n);
-      Operand hi = Binary16(VecOp::Max, neg_flr, a, n, true);
+      Operand hi = Binary16(VecOp::Max, neg_flr, a, n, false);
       Operand pos_flr = neg_flr;
       pos_flr.mod = Mod::Neg;
-      Operand res = Binary16(VecOp::Min, pos_flr, hi, n, true);
+      Operand res = Binary16(VecOp::Min, pos_flr, hi, n, false);
       Unref(neg_flr);
       Unref(hi);
       Define(d, res);
@@ -4767,8 +4767,6 @@ Tx::Alu(nir_alu_instr *alu)
             Operand y = AluSrc(alu, y_sel_idx, 1);
             r = Fresh(1);
             MoveLane(r.reg, 1, y, 0, Pred::None);
-            CmpPrepare(p);
-            CmpTest(p, 2, 0);
             if (op_alu->op == nir_op_iadd || op_alu->op == nir_op_isub) {
                std::vector<Operand> tmps;
                nir_const_value *cv = nir_src_as_const_value(op_alu->src[op_k_idx].src);
@@ -4793,6 +4791,8 @@ Tx::Alu(nir_alu_instr *alu)
                } else {
                   k_iop = IOp::R(IntBits(AluSrc(op_alu, op_k_idx, 1), 0, tmps));
                }
+               CmpPrepare(p);
+               CmpTest(p, 2, 0);
                e.Ima32(r.reg, r.reg, IOp::Imm(1), k_iop, 0, neg2, false, Pred::P2);
                for (Operand &t : tmps)
                   Unref(t);
@@ -4813,6 +4813,7 @@ Tx::Alu(nir_alu_instr *alu)
                if (!can_mad2_s0(ma) && can_mad2_s0(mb))
                   std::swap(ma, mb);
                if (can_mad2_s0(ma) && can_mad2_s1(mb)) {
+                  CmpPrepare(p);
                   CmpTest(p, 0, 0);
                   const Ch ch0 = ma.swz[0], ch1 = mb.swz[0];
                   const Swizzle sw0 = (static_cast<unsigned>(ch0) & 1u) ? YYYY : XXXX;
@@ -4822,6 +4823,8 @@ Tx::Alu(nir_alu_instr *alu)
                          Pred::P0);
                } else {
                   Operand prod = Binary(VecOp::Mul, ma, mb, 1);
+                  CmpPrepare(p);
+                  CmpTest(p, 2, 0);
                   e.Vec(VecOp::Add, {r.reg, 0x1}, {r.reg, XXXX, Mod::None},
                         {prod.reg, XXXX, Mod::None}, Pred::P2);
                   Unref(prod);
@@ -4847,6 +4850,8 @@ Tx::Alu(nir_alu_instr *alu)
                   const Swizzle sw = (static_cast<unsigned>(ch) & 1u) ? YYYY : XXXX;
                   s_k = {PairOf(k.reg, ch), sw, k.mod};
                }
+               CmpPrepare(p);
+               CmpTest(p, 2, 0);
                if (s_k.mod != Mod::None && s_y.mod == Mod::None) {
                   e.Vec(vop, {r.reg, 0x1}, s_k, s_y, Pred::P2);
                } else if (s_k.mod != Mod::None) {
@@ -8395,7 +8400,10 @@ Tx::PlaceUniforms()
          return a.reads > b.reads;
       });
       const unsigned total_est = plan[3] + used;
-      const unsigned sa_cap = total_est < 96u ? std::min<unsigned>(48u, 96u - total_est) : 0u;
+      const unsigned sa_limit = key->stage == SGX_STAGE_FRAGMENT ? 112u : 96u;
+      const unsigned max_ubo_sa = key->stage == SGX_STAGE_FRAGMENT ? 64u : 48u;
+      const unsigned sa_cap =
+         total_est < sa_limit ? std::min<unsigned>(max_ubo_sa, sa_limit - total_est) : 0u;
       unsigned ubo_sa_used = 0;
 
       for (UboVec4 &u : ubo_vec4s) {
@@ -8407,7 +8415,7 @@ Tx::PlaceUniforms()
 
          if (ubo_sa_used + words > sa_cap)
             continue;
-         if (sh->num_sa + words + 1u > 96u)
+         if (sh->num_sa + words + 1u > sa_limit)
             break;
          const int base = SaAlloc(words, 2);
          u.sa_base = base;
@@ -9991,6 +9999,33 @@ Tx::FragmentEnd()
    SpillScratch();
    EmitSecondary();
    e.dual_issue = true;
+   if (e.InstCount() > 24 && !SampleBlend() && !SampleRate()) {
+      const unsigned sa_chunks = (sh->num_sa + 31u) / 32u;
+      const unsigned total_chunks = 0x900u / 32u;
+      const unsigned chunks = total_chunks > sa_chunks + 8u ? total_chunks - sa_chunks : 8u;
+      const unsigned use_regs = (chunks - 2u) / 3u * 32u;
+      const unsigned quarter = (chunks - 4u) / 4u * 32u;
+      const unsigned base_pa = pa ? pa : 2u;
+      e.occupancy = [base_pa, chunks, use_regs, quarter](uint32_t temps,
+                                                         uint32_t extra_pa) -> uint32_t {
+         unsigned p = std::max(base_pa, extra_pa);
+         unsigned sz = ((p + ((temps + 1u) & ~1u)) + 3u) & ~3u;
+         if (sz && sz % 16u == 0u && sz < 124u)
+            sz += 4u;
+         unsigned regs = sz * 4u;
+         if (!regs)
+            return 16u;
+         unsigned use = std::max(1u, std::min(use_regs / regs, 4u));
+         if (quarter < regs)
+            return 1u;
+         unsigned use_chunks = (regs * use + 31u) / 32u;
+         unsigned pds_chunks = chunks - 4u - 2u * (use_chunks - 1u);
+         unsigned full = pds_chunks / use_chunks;
+         unsigned limit = std::min(std::min(quarter / regs, 16u), 4u * use);
+         unsigned pds = use * full + (pds_chunks - use_chunks * full) * 32u / regs;
+         return std::min(pds, limit);
+      };
+   }
    Encoder enc;
    const Ir::LowerResult lowered = e.Lower(enc, 2);
 
@@ -10927,6 +10962,11 @@ Tx::PreAllocPhis(nir_function_impl *impl)
       case nir_op_fneg:
       case nir_op_fabs:
       case nir_op_ffract:
+      case nir_op_ffloor:
+      case nir_op_fceil:
+      case nir_op_fsat:
+      case nir_op_ftrunc:
+      case nir_op_fsign:
       case nir_op_frcp:
       case nir_op_frsq:
       case nir_op_fexp2:
@@ -10943,6 +10983,7 @@ Tx::PreAllocPhis(nir_function_impl *impl)
    auto is_f16_consumer_op = [&](nir_op op) {
       if (is_f16_alu_op(op) || op == nir_op_f2f32 || op == nir_op_mov ||
           op == nir_op_vec2 || op == nir_op_vec3 || op == nir_op_vec4 ||
+          op == nir_op_bcsel ||
           op == nir_op_flt || op == nir_op_fge || op == nir_op_feq || op == nir_op_fneu)
          return true;
       return false;
@@ -10962,6 +11003,9 @@ Tx::PreAllocPhis(nir_function_impl *impl)
          nir_alu_instr *alu = nir_instr_as_alu(in);
          if (is_f16_alu_op(alu->op))
             return true;
+         if (alu->op == nir_op_bcsel)
+            return is_f16_src(alu->src[1].src.ssa, depth + 1) &&
+                   is_f16_src(alu->src[2].src.ssa, depth + 1);
          if (alu->op == nir_op_mov)
             return is_f16_src(alu->src[0].src.ssa, depth + 1);
          if (alu->op == nir_op_vec2 || alu->op == nir_op_vec3 || alu->op == nir_op_vec4) {

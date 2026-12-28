@@ -215,11 +215,27 @@ tex_key(struct psp2sgx_context *ctx, const struct psp2sgx_program *prog, unsigne
    }
 }
 
+static bool
+sgx_processempty_enabled(void)
+{
+   static int cached = -1;
+   if (cached < 0) {
+      const char *e = getenv("SGX_PROCESSEMPTY");
+      cached = (e && e[0] == '1') ? 1 : 0;
+   }
+   return cached != 0;
+}
+
 static uint16_t
 ubo_cpu_mask(const struct psp2sgx_context *ctx, unsigned stage, uint8_t ubo_slots)
 {
-   uint16_t mask = 0;
    const unsigned limit = MIN2((unsigned)ubo_slots, (unsigned)SGX_MAX_UBOS);
+
+   if (ctx->vk_ubo_cpu_mask_valid[stage]) {
+      const uint16_t lim_mask = limit > 1 ? (uint16_t)(((1u << limit) - 1u) & ~1u) : 0u;
+      return ctx->vk_ubo_cpu_mask[stage] & lim_mask;
+   }
+   uint16_t mask = 0;
 
    for (unsigned slot = 1; slot < limit; slot++) {
       const struct psp2sgx_constbuf *cb = &ctx->constbuf[stage][slot];
@@ -231,8 +247,15 @@ ubo_cpu_mask(const struct psp2sgx_context *ctx, unsigned stage, uint8_t ubo_slot
       if (!cb->buffer)
          continue;
       struct psp2sgx_bo *bo = psp2sgx_resource(cb->buffer)->bo;
-      if (bo->gpu_written || bo->shared)
+      if (bo->shared)
          continue;
+      if (bo->gpu_written) {
+         if (ctx->job && psp2sgx_job_uses_bo(ctx->job, bo, true))
+            continue;
+         if (!psp2sgx_bo_wait(bo, PSP2SGX_BO_WAIT_WRITE, 0))
+            continue;
+         bo->gpu_written = false;
+      }
       bool aliased = false;
       for (unsigned st = 0; st < 2 && !aliased; st++) {
          for (unsigned i = 0; i < SGX_MAX_SSBOS; i++) {
@@ -3056,6 +3079,7 @@ clear(struct pipe_context *pctx, unsigned buffers, uint32_t color_clear_mask,
       }
       job->zs_used = job->zs_store = job->zs_written = true;
    }
+   bool skip_clear_quad = false;
    if (colour) {
       const struct psp2sgx_rt_format *f = psp2sgx_rt_format(ctx->framebuffer.cbufs[0].format);
 
@@ -3063,8 +3087,11 @@ clear(struct pipe_context *pctx, unsigned buffers, uint32_t color_clear_mask,
       /* the background's colour, for a target the PBE stores */
       job->clear_value = f && f->pbe ?
                          pack_clear(ctx->framebuffer.cbufs[0].format, color) : 0;
+      if (sgx_processempty_enabled() && f && f->pbe && colours == PIPE_CLEAR_COLOR0 &&
+          ctx->framebuffer.nr_cbufs == 1 && (color_clear_mask & 0xfu) == 0xfu)
+         skip_clear_quad = true;
    }
-   if (colours) {
+   if (colours && !skip_clear_quad) {
       clear_quad(ctx, colours, color);
       /* the quad came through draw_vbo into this job */
       if (colour && ctx->job == job)

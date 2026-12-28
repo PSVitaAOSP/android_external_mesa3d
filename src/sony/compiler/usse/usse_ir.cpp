@@ -1278,7 +1278,6 @@ void PreciseReads(Inst& inst, RefList& refs, F&& f) {
 uint8_t InternalWriteLanes(const Inst& inst) {
     switch (inst.op) {
     case Op::Vec:
-    case Op::Vec16:
     case Op::Mad:
     case Op::Mad2:
     case Op::Dot:
@@ -1289,6 +1288,8 @@ uint8_t InternalWriteLanes(const Inst& inst) {
     case Op::CondMove:
     case Op::UnpackU8:
         return inst.dst.mask;
+    case Op::Vec16:
+        return inst.u[1] != 0 ? 0 : inst.dst.mask;
     default:
         return 0xf;
     }
@@ -8644,7 +8645,7 @@ void Lowering::Encode(Encoder& e, LowerResult& result) {
     const auto D = [&](const Dst& d) { return Dst{Map(d.reg), d.mask}; };
     const auto I = [&](const IOp& o) { return o.imm ? o : IOp::R(Map(o.reg)); };
     RefList refs;
-    // An F32 operation as a dual-issue word can hold it, its registers placed.
+    // An F32 or F16 operation as a dual-issue word can hold it, its registers placed.
     const auto dual_of = [&](const Inst& i, DualOp& out) {
         if (i.pred != Pred::None) {
             return false;
@@ -8674,11 +8675,44 @@ void Lowering::Encode(Encoder& e, LowerResult& result) {
             }
             return true;
         }
+        case Op::Vec16: {
+            const auto op = static_cast<VecOp>(i.u[0]);
+            if (i.u[1] != 0 ||
+                (op != VecOp::Mul && op != VecOp::Add && op != VecOp::Frc && op != VecOp::Dp)) {
+                return false;
+            }
+            out.f16 = true;
+            out.src[0] = S(i.src[0]);
+            out.src[1] = S(i.src[1]);
+            out.count = 2;
+            out.vec4 = op == VecOp::Dp;
+            out.kind = op == VecOp::Mul   ? DualOp::Kind::Mul
+                       : op == VecOp::Add ? DualOp::Kind::Add
+                       : op == VecOp::Frc ? DualOp::Kind::Frc
+                                          : DualOp::Kind::Dot;
+            return true;
+        }
         case Op::Mad:
             out.kind = DualOp::Kind::Mad;
             out.src = {S(i.src[0]), S(i.src[1]), S(i.src[2])};
             out.count = 3;
             out.vec4 = i.b[0];
+            return true;
+        case Op::Mad2:
+            if (!pair) {
+                return false;
+            }
+            out.kind = DualOp::Kind::Mad;
+            out.src = {S(i.src[0]), S(i.src[1]), S(i.src[2])};
+            out.count = 3;
+            out.vec4 = false;
+            return true;
+        case Op::Mad16:
+            out.f16 = true;
+            out.kind = DualOp::Kind::Mad;
+            out.src = {S(i.src[0]), S(i.src[1]), S(i.src[2])};
+            out.count = 3;
+            out.vec4 = true;
             return true;
         case Op::Dot:
             if (i.u[2] != 0) {
@@ -8700,6 +8734,20 @@ void Lowering::Encode(Encoder& e, LowerResult& result) {
             out.count = 1;
             return true;
         }
+        case Op::Comp16: {
+            if (!i.b[0]) {
+                return false; // mixed F32->F16 comp
+            }
+            static constexpr DualOp::Kind kinds[4] = {DualOp::Kind::Rcp, DualOp::Kind::Rsq,
+                                                      DualOp::Kind::Log, DualOp::Kind::Exp};
+            out.f16 = true;
+            out.kind = kinds[i.u[0] & 3];
+            out.src[0] = S(i.src[0]);
+            const Ch lane = static_cast<Ch>(i.u[1] & 3);
+            out.src[0].swz = {lane, lane, lane, lane};
+            out.count = 1;
+            return true;
+        }
         case Op::MoveInternal:
             if (!pair) {
                 return false;
@@ -8712,6 +8760,47 @@ void Lowering::Encode(Encoder& e, LowerResult& result) {
             return false;
         }
     };
+    const auto is_self_move = [&](const Inst& mv) {
+        if (mv.op != Op::MoveInternal || mv.sync || mv.src[0].mod != Mod::None) {
+            return false;
+        }
+        const Reg d = Map(mv.dst.reg);
+        const Reg s = Map(mv.src[0].reg);
+        if (d.bank != s.bank || d.n != s.n || d.bank == Bank::Internal) {
+            return false;
+        }
+        if (mv.dst.mask == 0x3) {
+            return mv.src[0].swz == XYZW;
+        }
+        if (mv.dst.mask == 0x1) {
+            return mv.src[0].swz[0] == Ch::X;
+        }
+        if (mv.dst.mask == 0x2) {
+            return mv.src[0].swz[1] == Ch::Y;
+        }
+        return false;
+    };
+    // Strip redundant self-moves before liveness and dual-issue scheduling so
+    // insts[] indices match emitted instructions cleanly.
+    {
+        std::size_t w = 0;
+        for (std::size_t r = 0; r < insts.size(); r++) {
+            if (is_self_move(insts[r])) {
+                continue;
+            }
+            if (w != r) {
+                insts[w] = std::move(insts[r]);
+                if (skip_auto) {
+                    skip[w] = skip[r];
+                }
+            }
+            w++;
+        }
+        insts.resize(w);
+        if (skip_auto) {
+            skip.resize(w);
+        }
+    }
     // Whether `b` reads nothing `a` writes and they write apart: then the two in one word,
     // each reading before either writes, are the two in a row.
     const auto dual_apart = [](const DualOp& a, const DualOp& b) {
@@ -8750,19 +8839,54 @@ void Lowering::Encode(Encoder& e, LowerResult& result) {
         }
         return true;
     };
-    // The internal lanes live after each instruction (none across a barrier: the emitters keep none
-    // there). A dual-issue word has no NOSCHED bit, and the hardware does not take it as set: the
-    // boundary after the word that follows it is left unguarded, and an internal register live
-    // across it is lost when the pipe runs another task there (docs/sgxd/usse.md).
-    // A pair is made only where nothing internal is live after its second instruction (which may
-    // encode as more than one word: the word after the pair can be its own second half) nor after
-    // the next two (which may be a pair themselves).
-    std::vector<uint16_t> internal_live_after(insts.size(), 0);
-    {
+    // Whether an instruction emits strictly one USSE2 word (required for insts[n+2]
+    // following a dual-issue pair that leaves internal regs live across after[W]).
+    const auto emits_one_word = [&](const Inst& x) {
+        const Reg d = Map(x.dst.reg);
+        const bool pair = d.bank == Bank::Internal || (x.dst.mask & 0xc) == 0;
+        switch (x.op) {
+        case Op::Vec:
+        case Op::MoveInternal:
+        case Op::CondMove:
+        case Op::Mad2:
+        case Op::UnpackU8:
+            return pair;
+        case Op::Mad:
+        case Op::Dot:
+        case Op::Comp:
+        case Op::Vec16:
+        case Op::Mad16:
+        case Op::Comp16:
+        case Op::PackU8:
+        case Op::PackS16:
+        case Op::UnpackInt:
+        case Op::Test:
+        case Op::Wdf:
+        case Op::WdfVertex:
+        case Op::Nop:
+        case Op::NopAfterKill:
+        case Op::Bitwise:
+        case Op::MadI16:
+        case Op::MadI32:
+        case Op::Sop2:
+        case Op::Sop3:
+        case Op::DepthF:
+        case Op::KillUnlessP1:
+        case Op::EndVertex:
+        case Op::EndSecondary:
+            return true;
+        case Op::PackF16:
+            return Map(x.reg[0]).bank == Bank::Internal || (x.dst.mask & 0xc) == 0;
+        default:
+            return false;
+        }
+    };
+    const auto compute_internal_live = [&](std::vector<uint16_t>& live_after) {
+        live_after.assign(insts.size(), 0);
         uint16_t live = 0;
         RefList scratch;
         for (std::size_t m = insts.size(); m-- > 0;) {
-            internal_live_after[m] = live;
+            live_after[m] = live;
             Inst& inst = insts[m];
             if (IsBarrier(inst)) {
                 live = 0;
@@ -8783,111 +8907,241 @@ void Lowering::Encode(Encoder& e, LowerResult& result) {
                 }
             });
         }
-    }
-    const auto guarded = [&](std::size_t n) {
-        return internal_live_after[n + 1] == 0 &&
-               (n + 2 >= insts.size() || internal_live_after[n + 2] == 0) &&
-               (n + 3 >= insts.size() || internal_live_after[n + 3] == 0);
     };
-    // 1-instruction lookahead: if insts[n] can dual-issue with insts[n+2] and
-    // insts[n+1] is independent of insts[n+2] (no barrier, no register overlap),
-    // swap insts[n+1] and insts[n+2] so the emitter pairs them.
+    std::vector<uint16_t> internal_live_after;
+    compute_internal_live(internal_live_after);
+
+    // Bounded basic-block dual-issue packer (window W = 8):
+    // Moves independent unified-store (non-internal) dual-issue ops next to an
+    // internal-writing op whose immediate consumer kills internal liveness,
+    // using exact register-word overlap and Encoder::CanDual() verification.
     if (dual_issue && insts.size() >= 3) {
+        constexpr std::size_t Window = 8;
         RefList r1, r2;
-        auto disjoint_insts = [&](std::size_t a, std::size_t b) {
-            const Inst& ia = insts[a];
-            const Inst& ib = insts[b];
-            if (IsBarrier(ia) || IsBarrier(ib) || ia.sync || ib.sync ||
-                ia.pred != Pred::None || ib.pred != Pred::None ||
-                ia.op == Op::KillUnlessP1 || ib.op == Op::KillUnlessP1 ||
-                ia.op == Op::DepthF || ib.op == Op::DepthF ||
-                ia.op == Op::Test || ib.op == Op::Test ||
-                ia.op == Op::LoadSaIndexed || ib.op == Op::LoadSaIndexed ||
-                ia.op == Op::EndVertex || ib.op == Op::EndVertex) {
-                return false;
-            }
+        auto is_sched_barrier = [](const Inst& ia) {
+            return IsBarrier(ia) || ia.sync || ia.pred != Pred::None ||
+                   ia.op == Op::KillUnlessP1 || ia.op == Op::DepthF || ia.op == Op::Test ||
+                   ia.op == Op::LoadSaIndexed || ia.op == Op::EndVertex ||
+                   ia.op == Op::EndSecondary || ia.op == Op::Lda32 || ia.op == Op::Sta32 ||
+                   ia.op == Op::Sample2D;
+        };
+        auto touches_internal = [&](const Inst& ia) {
             Refs(const_cast<Inst&>(ia), r1);
-            Refs(const_cast<Inst&>(ib), r2);
             for (const Ref& x : r1) {
-                const Reg rx = Map(*x.reg);
-                if (rx.bank == Bank::Internal) {
-                    return false;
+                if (Map(*x.reg).bank == Bank::Internal) {
+                    return true;
                 }
-                if (rx.bank == Bank::Const) {
+            }
+            return false;
+        };
+        struct RegSet {
+            std::array<int, 12> r{};
+            std::array<int, 4> w{};
+            unsigned nr = 0, nw = 0;
+            bool ok = true;
+        };
+        auto collect_regs = [&](const Inst& ia) {
+            RegSet rs;
+            auto add_w = [&](Reg reg, uint8_t mask) {
+                reg = Map(reg);
+                if (reg.bank == Bank::Const) {
+                    return;
+                }
+                for (unsigned k = 0; k < 4; k++) {
+                    if (mask & (1u << k)) {
+                        if (rs.nw >= rs.w.size()) {
+                            rs.ok = false;
+                            return;
+                        }
+                        rs.w[rs.nw++] = static_cast<int>(reg.bank) << 16 |
+                                        static_cast<int>(reg.bank == Bank::Internal
+                                                             ? reg.n * 4 + k
+                                                             : reg.n + k);
+                    }
+                }
+            };
+            auto add_r = [&](Reg reg, uint8_t mask) {
+                reg = Map(reg);
+                if (reg.bank == Bank::Const) {
+                    return;
+                }
+                for (unsigned k = 0; k < 4; k++) {
+                    if (mask & (1u << k)) {
+                        if (rs.nr >= rs.r.size()) {
+                            rs.ok = false;
+                            return;
+                        }
+                        rs.r[rs.nr++] = static_cast<int>(reg.bank) << 16 |
+                                        static_cast<int>(reg.bank == Bank::Internal
+                                                             ? reg.n * 4 + k
+                                                             : reg.n + k);
+                    }
+                }
+            };
+            Refs(const_cast<Inst&>(ia), r2);
+            for (const Ref& x : r2) {
+                if (x.def) {
+                    const uint8_t wm = WriteLanes(ia, Reg{x.reg->bank, 0});
+                    add_w(*x.reg, wm);
+                }
+            }
+            PreciseReads(const_cast<Inst&>(ia), r2,
+                         [&](const Reg& reg, uint8_t mask) { add_r(reg, mask); });
+            return rs;
+        };
+        auto regs_conflict = [](const RegSet& a, const RegSet& b) {
+            if (!a.ok || !b.ok) {
+                return true;
+            }
+            for (unsigned i = 0; i < a.nw; i++) {
+                for (unsigned j = 0; j < b.nw; j++) {
+                    if (a.w[i] == b.w[j]) {
+                        return true;
+                    }
+                }
+                for (unsigned j = 0; j < b.nr; j++) {
+                    if (a.w[i] == b.r[j]) {
+                        return true;
+                    }
+                }
+            }
+            for (unsigned i = 0; i < b.nw; i++) {
+                for (unsigned j = 0; j < a.nr; j++) {
+                    if (b.w[i] == a.r[j]) {
+                        return true;
+                    }
+                }
+            }
+            return false;
+        };
+        bool packed_any = false;
+        for (std::size_t n = 0; n + 2 < insts.size(); n++) {
+            if (is_sched_barrier(insts[n])) {
+                continue;
+            }
+            DualOp d0, d1;
+            if (!dual_of(insts[n], d0)) {
+                continue;
+            }
+            // Already paired with n+1?
+            if (!is_sched_barrier(insts[n + 1]) &&
+                (!skip_auto || skip[n] == skip[n + 1]) &&
+                dual_of(insts[n + 1], d1) && dual_apart(d0, d1) && e.CanDual(d0, d1)) {
+                n++;
+                continue;
+            }
+            const std::size_t limit = std::min(insts.size(), n + 1 + Window);
+            if (d0.dst.reg.bank == Bank::Internal) {
+                // Only pair when n+1 kills internal liveness cleanly in 1 word.
+                if (internal_live_after[n + 1] != 0 || !emits_one_word(insts[n + 1])) {
                     continue;
                 }
-                for (const Ref& y : r2) {
-                    const Reg ry = Map(*y.reg);
-                    if (ry.bank == Bank::Internal) {
-                        return false;
+                // Look ahead for an independent non-internal unified-store op to move into n+1.
+                for (std::size_t j = n + 2; j < limit; j++) {
+                    if (is_sched_barrier(insts[j])) {
+                        break;
                     }
-                    if ((x.def || y.def) && rx.bank == ry.bank &&
-                        rx.n < ry.n + 4 && ry.n < rx.n + 4) {
-                        return false;
+                    DualOp dj;
+                    if ((skip_auto && skip[j] != skip[n]) || touches_internal(insts[j]) ||
+                        !dual_of(insts[j], dj) || dj.dst.reg.bank == Bank::Internal ||
+                        !dual_apart(d0, dj) || !e.CanDual(d0, dj)) {
+                        continue;
+                    }
+                    const RegSet rj = collect_regs(insts[j]);
+                    bool indep = rj.ok;
+                    for (std::size_t m = n + 1; m < j && indep; m++) {
+                        if (is_sched_barrier(insts[m]) || regs_conflict(rj, collect_regs(insts[m]))) {
+                            indep = false;
+                        }
+                    }
+                    if (!indep) {
+                        continue;
+                    }
+                    std::rotate(insts.begin() + static_cast<std::ptrdiff_t>(n + 1),
+                                insts.begin() + static_cast<std::ptrdiff_t>(j),
+                                insts.begin() + static_cast<std::ptrdiff_t>(j + 1));
+                    if (skip_auto) {
+                        std::rotate(skip.begin() + static_cast<std::ptrdiff_t>(n + 1),
+                                    skip.begin() + static_cast<std::ptrdiff_t>(j),
+                                    skip.begin() + static_cast<std::ptrdiff_t>(j + 1));
+                    }
+                    packed_any = true;
+                    n++;
+                    break;
+                }
+            } else if (!touches_internal(insts[n])) {
+                // Unified-store non-internal op at n: try moving n forward right before an
+                // internal-writing op j whose consumer j+1 kills internal liveness.
+                const RegSet rn = collect_regs(insts[n]);
+                if (!rn.ok) {
+                    continue;
+                }
+                for (std::size_t j = n + 1; j + 1 < limit; j++) {
+                    if (is_sched_barrier(insts[j])) {
+                        break;
+                    }
+                    DualOp dj;
+                    if ((!skip_auto || skip[j] == skip[n]) &&
+                        dual_of(insts[j], dj) && dj.dst.reg.bank == Bank::Internal &&
+                        internal_live_after[j + 1] == 0 && emits_one_word(insts[j + 1]) &&
+                        dual_apart(d0, dj) && e.CanDual(d0, dj)) {
+                        if (j > n + 1) {
+                            std::rotate(insts.begin() + static_cast<std::ptrdiff_t>(n),
+                                        insts.begin() + static_cast<std::ptrdiff_t>(n + 1),
+                                        insts.begin() + static_cast<std::ptrdiff_t>(j));
+                            if (skip_auto) {
+                                std::rotate(skip.begin() + static_cast<std::ptrdiff_t>(n),
+                                            skip.begin() + static_cast<std::ptrdiff_t>(n + 1),
+                                            skip.begin() + static_cast<std::ptrdiff_t>(j));
+                            }
+                            packed_any = true;
+                        }
+                        break;
+                    }
+                    if (regs_conflict(rn, collect_regs(insts[j]))) {
+                        break;
                     }
                 }
             }
-            return true;
-        };
-        for (std::size_t n = 0; n + 2 < insts.size(); n++) {
-            DualOp d0, d1, d2;
-            if (insts[n].sync || !dual_of(insts[n], d0)) {
-                continue;
-            }
-            if ((!skip_auto || skip[n] == skip[n + 1]) && !insts[n + 1].sync &&
-                dual_of(insts[n + 1], d1) && dual_apart(d0, d1)) {
-                n++;
-                continue;
-            }
-            if ((!skip_auto || (skip[n] == skip[n + 2] && skip[n + 1] == skip[n + 2])) &&
-                !insts[n + 2].sync && internal_live_after[n] == 0 &&
-                internal_live_after[n + 1] == 0 && internal_live_after[n + 2] == 0 &&
-                dual_of(insts[n + 2], d2) && dual_apart(d0, d2) &&
-                disjoint_insts(n + 1, n + 2)) {
-                std::swap(insts[n + 1], insts[n + 2]);
-                n++;
-            }
+        }
+        if (packed_any) {
+            compute_internal_live(internal_live_after);
         }
     }
+    bool at_label = false;
+    const auto guarded = [&](std::size_t n) {
+        // NOSCHED has 1-instruction lookahead: word W-1 guards after[W] (= internal_live_after[n+1]).
+        // A dual-issue word W has no NOSCHED bit, so after[W+1] must be 0 (insts[n+2] must
+        // emit 1 word and kill all internal regs whenever after[W] != 0).
+        if (internal_live_after[n + 1] != 0 && (at_label || !e.LastCanGuardNext())) {
+            return false;
+        }
+        if (n + 2 >= insts.size()) {
+            return true;
+        }
+        if (internal_live_after[n + 2] != 0) {
+            return false;
+        }
+        return internal_live_after[n + 1] == 0 || emits_one_word(insts[n + 2]);
+    };
     for (std::size_t n = 0; n < insts.size(); n++) {
         const Inst& i = insts[n];
         if (skip_auto) {
             e.skip_invalid = skip[n];
         }
         e.sync_start = i.sync && i.op == Op::Vec;
-        const auto is_self_move = [&](const Inst& mv) {
-            if (mv.op != Op::MoveInternal || mv.sync || mv.src[0].mod != Mod::None) {
-                return false;
-            }
-            const Reg d = Map(mv.dst.reg);
-            const Reg s = Map(mv.src[0].reg);
-            if (d.bank != s.bank || d.n != s.n || d.bank == Bank::Internal) {
-                return false;
-            }
-            if (mv.dst.mask == 0x3) {
-                return mv.src[0].swz == XYZW;
-            }
-            if (mv.dst.mask == 0x1) {
-                return mv.src[0].swz[0] == Ch::X;
-            }
-            if (mv.dst.mask == 0x2) {
-                return mv.src[0].swz[1] == Ch::Y;
-            }
-            return false;
-        };
-        if (is_self_move(i)) {
-            continue;
-        }
-        if (dual_issue && n + 1 < insts.size() && !is_self_move(insts[n + 1]) &&
+        if (dual_issue && n + 1 < insts.size() &&
             (!skip_auto || skip[n] == skip[n + 1]) &&
             !i.sync && !insts[n + 1].sync && guarded(n)) {
             DualOp first, second;
             if (dual_of(i, first) && dual_of(insts[n + 1], second) && dual_apart(first, second) &&
                 e.Dual(first, second)) {
+                at_label = false;
                 n++;
                 continue;
             }
         }
+        const std::size_t words_before = e.Count();
         switch (i.op) {
         case Op::Phas: {
             e.Phas(i.b[0], i.u[0]);
@@ -9139,6 +9393,11 @@ void Lowering::Encode(Encoder& e, LowerResult& result) {
         }
         case Op::ParallelCopy:
             Fail("unlowered parallel copy reached encoder");
+        }
+        if (i.op == Op::Label) {
+            at_label = (e.Count() == words_before);
+        } else if (e.Count() > words_before) {
+            at_label = false;
         }
     }
     for (const auto& [word, label] : fixups) {
