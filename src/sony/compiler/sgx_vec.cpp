@@ -6928,6 +6928,8 @@ sgx_compile(struct nir_shader *s, const struct sgx_key *key,
          sgx_nir_drop_samples(s, key->fs.sample_rate ? key->fs.sample_drop : 0);
          sgx_nir_lower_sample_vars(s, key->fs.sample_rate, key->fs.pos_samples);
          sgx_nir_lower_fs_layer(s, key->fs.layer);
+         if (key->fs.clip_dist_mask)
+            sgx_nir_lower_fs_clip_dist(s, key->fs.clip_dist_mask);
       }
       sgx_nir_lower_query_lod(s, key);
       sgx_nir_lower_ms(s, key);
@@ -6950,6 +6952,8 @@ sgx_compile(struct nir_shader *s, const struct sgx_key *key,
          sh->image_slot = sgx_nir_lower_images(s, images, key->vs.image_faces, NULL);
       }
       if (key->stage == SGX_STAGE_VERTEX) {
+         if (key->vs.depth_clamp)
+            sgx_nir_lower_depth_clamp(s, key->vs.clip_halfz);
          sgx_nir_unpack_attribs(s, key);
          sgx_nir_split_flat_outputs(s, key->vs.flat_mask);
          if (!sgx_nir_provoking_flat_outputs(s, key))

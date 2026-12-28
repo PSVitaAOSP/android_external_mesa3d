@@ -431,6 +431,8 @@ struct sgx_key {
          /* the image units (of SGX_MAX_VS_IMAGES) bound to a face of a twiddled cube, as
           * fs.image_faces */
          uint8_t image_faces;
+         bool depth_clamp;
+         bool clip_halfz;
       } vs;
       struct {
          uint8_t color_fmt;             /* enum sgx_color_fmt */
@@ -486,6 +488,8 @@ struct sgx_key {
          /* the bound views' formats of the units the program accesses with no format
           * (st's PBO downloads: PIPE_CAP image_store_formatted), PIPE_FORMAT_NONE else */
          uint16_t image_fmt[SGX_MAX_IMAGES];
+         /* clip distances written by VS (VARYING_SLOT_CLIP_DIST0 components 0..3) */
+         uint8_t clip_dist_mask;
       } fs;
    };
 };
@@ -698,6 +702,8 @@ void sgx_nir_finish_merged(struct nir_shader *s);
 bool sgx_nir_lower_robust_ssbo(struct nir_shader *s);
 bool sgx_nir_lower_sample_vars(struct nir_shader *s, unsigned samples, unsigned pos_samples);
 bool sgx_nir_lower_fs_layer(struct nir_shader *s, unsigned layer);
+bool sgx_nir_lower_depth_clamp(struct nir_shader *s, bool clip_halfz);
+bool sgx_nir_lower_fs_clip_dist(struct nir_shader *s, uint8_t clip_dist_mask);
 bool sgx_nir_drop_samples(struct nir_shader *s, unsigned drop);
 unsigned sgx_gs_topo_vertices(unsigned topo);
 unsigned sgx_gs_slots(unsigned out_prim, unsigned max_vertices);

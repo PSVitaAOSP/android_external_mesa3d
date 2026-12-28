@@ -4056,6 +4056,80 @@ sgx_nir_lower_fs_layer(nir_shader *s, unsigned layer)
    return true;
 }
 
+static bool
+lower_depth_clamp_instr(nir_builder *b, nir_intrinsic_instr *in, void *data)
+{
+   const bool clip_halfz = *(const bool *)data;
+
+   if (in->intrinsic != nir_intrinsic_store_output ||
+       nir_intrinsic_io_semantics(in).location != VARYING_SLOT_POS)
+      return false;
+   const unsigned comp = nir_intrinsic_component(in);
+   const unsigned mask = nir_intrinsic_write_mask(in);
+   if (comp != 0 || (mask & 0xc) != 0xc || in->src[0].ssa->num_components < 4)
+      return false;
+
+   b->cursor = nir_before_instr(&in->instr);
+   nir_def *pos = in->src[0].ssa;
+   nir_def *z = nir_channel(b, pos, 2);
+   nir_def *w = nir_channel(b, pos, 3);
+   nir_def *lo = clip_halfz ? nir_imm_float(b, 0.0f) : nir_fneg(b, w);
+   nir_def *clamped = nir_fmin(b, nir_fmax(b, z, lo), w);
+   nir_src_rewrite(&in->src[0], nir_vector_insert_imm(b, pos, clamped, 2));
+   return true;
+}
+
+bool
+sgx_nir_lower_depth_clamp(nir_shader *s, bool clip_halfz)
+{
+   return nir_shader_intrinsics_pass(s, lower_depth_clamp_instr,
+                                     nir_metadata_control_flow, &clip_halfz);
+}
+
+bool
+sgx_nir_lower_fs_clip_dist(nir_shader *s, uint8_t clip_dist_mask)
+{
+   clip_dist_mask &= 0xf;
+   if (!clip_dist_mask)
+      return false;
+
+   nir_variable *var = NULL;
+   nir_foreach_shader_in_variable(v, s) {
+      if (v->data.location == VARYING_SLOT_CLIP_DIST0) {
+         var = v;
+         break;
+      }
+   }
+   if (!var) {
+      var = nir_variable_create(s, nir_var_shader_in, glsl_vec4_type(), "clip_dist0");
+      var->data.location = VARYING_SLOT_CLIP_DIST0;
+      var->data.driver_location = s->num_inputs++;
+      s->info.inputs_read |= VARYING_BIT_CLIP_DIST0;
+   }
+
+   nir_function_impl *impl = nir_shader_get_entrypoint(s);
+   nir_builder b = nir_builder_at(nir_before_impl(impl));
+   nir_def *clip = nir_load_input(&b, 4, 32, nir_imm_int(&b, 0),
+                                  .base = var->data.driver_location,
+                                  .io_semantics = {
+                                     .location = VARYING_SLOT_CLIP_DIST0,
+                                     .num_slots = 1,
+                                  });
+   nir_def *kill = NULL;
+   for (unsigned i = 0; i < 4; i++) {
+      if (!(clip_dist_mask & (1u << i)))
+         continue;
+      nir_def *neg = nir_flt_imm(&b, nir_channel(&b, clip, i), 0.0f);
+      kill = kill ? nir_ior(&b, kill, neg) : neg;
+   }
+   if (kill) {
+      nir_discard_if(&b, kill);
+      s->info.fs.uses_discard = true;
+   }
+   nir_progress(true, impl, nir_metadata_control_flow);
+   return true;
+}
+
 bool
 sgx_nir_lower_sample_vars(nir_shader *s, unsigned samples, unsigned pos_samples)
 {

@@ -124,6 +124,8 @@ sgxv_get_features(struct vk_features *f)
    *f = (struct vk_features) {
       .fullDrawIndexUint32 = true,
       .independentBlend = true,
+      .depthClamp = true,
+      .shaderClipDistance = true,
       /* the GL driver's cube arrays: 2D arrays of faces (sgx_nir.c lower_cube_layers) */
       .imageCubeArray = true,
       /* triangles as their edges or corners: the ISP's triangle-line and triangle-point
@@ -150,6 +152,8 @@ sgxv_get_features(struct vk_features *f)
       .timelineSemaphore = true,
       .dynamicRendering = true,
       .vertexAttributeInstanceRateDivisor = true,
+      .customBorderColors = true,
+      .customBorderColorWithoutFormat = true,
    };
    /* ETC2 and EAC: the GL driver's (decoded on the GPU), if each is sampled, filtered and
     * blitted from */
@@ -188,6 +192,7 @@ sgxv_get_properties(const struct sgxv_physical_device *pdev, struct vk_propertie
       .maxPushConstantsSize = 128,
       .maxMemoryAllocationCount = 4096,
       .maxSamplerAllocationCount = 4000,
+      .maxCustomBorderColorSamplers = 4000,
       .bufferImageGranularity = 1,
       .maxBoundDescriptorSets = 4,
       .maxPushDescriptors = 32,
@@ -213,6 +218,8 @@ sgxv_get_properties(const struct sgxv_physical_device *pdev, struct vk_propertie
       .maxVertexInputAttributeOffset = 2047,
       .maxVertexInputBindingStride = 2048,
       .maxVertexOutputComponents = 4 * SGX_MAX_TC,
+      .maxClipDistances = 4,
+      .maxCombinedClipAndCullDistances = 4,
       /* the GL driver's limits (psp2sgx_screen.c): a control or geometry program's inputs
        * are a vertex program's outputs in registers, a patch's outputs a record in memory */
       .maxTessellationGenerationLevel = 64,
@@ -344,6 +351,7 @@ sgxv_physical_device_try_create(struct vk_instance *vk_instance, struct _drmDevi
       .KHR_timeline_semaphore = true,
       .KHR_dynamic_rendering = true,
       .EXT_vertex_attribute_divisor = true,
+      .EXT_custom_border_color = true,
    };
    struct sgxv_physical_device *pdev;
    struct vk_properties properties;

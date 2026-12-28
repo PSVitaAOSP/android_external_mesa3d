@@ -1693,7 +1693,7 @@ psp2sgx_render_emit(struct psp2sgx_job *job, struct util_dynarray *ops)
              psp2sgx_rt_format(job->cbuf.format) &&
              psp2sgx_rt_format(job->cbuf.format)->pbe;
       if (crsc)
-         crsc->color_invalid = false;
+         crsc->color_invalid = job->color_invalidate_after;
    }
    readable = psp2sgx_rt_format(job->cbuf.format) &&
               psp2sgx_rt_format(job->cbuf.format)->pbe &&

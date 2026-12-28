@@ -1018,7 +1018,10 @@ invalidate_resource(struct pipe_context *pctx, struct pipe_resource *prsc)
       else
          psp2sgx_resource(prsc)->zs_valid = false;
    } else {
-      psp2sgx_resource(prsc)->color_invalid = true;
+      if (ctx->job && ctx->job->cbuf.texture == prsc && ctx->job->num_draws)
+         ctx->job->color_invalidate_after = true;
+      else
+         psp2sgx_resource(prsc)->color_invalid = true;
    }
 }
 
