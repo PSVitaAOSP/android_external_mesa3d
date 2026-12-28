@@ -21,7 +21,9 @@
 #include "renderonly/renderonly.h"
 #include "util/detect_os.h"
 #include "util/disk_cache.h"
+#include "util/hex.h"
 #include "util/log.h"
+#include "util/mesa-blake3.h"
 #include "util/format/u_format.h"
 #include "util/hash_table.h"
 #include "util/u_debug.h"
@@ -285,6 +287,9 @@ init_screen_caps(struct pipe_screen *pscreen)
     * atomics take 3D images 320 wide) */
    caps->max_texture_3d_levels = 12;
    caps->max_varyings = SGX_MAX_TC;
+   /* Keep vec2/vec3 varyings in their own TC slots when <= max_varyings so
+    * multi-PDS DOUTT can prefetch every vec2 texcoord in hardware F16. */
+   caps->prefer_pot_aligned_varyings = true;
    /* the ISP's visibility counters (psp2sgx_query.c) */
    caps->occlusion_query = true;
    /* transform feedback: the vertex program stores the outputs
@@ -874,15 +879,25 @@ psp2sgx_screen_create_renderonly(int fd, struct renderonly *ro)
 
    /* the disk shader cache: on Android there is no writable cache directory,
     * so it works through the EGL_ANDROID_blob_cache callbacks the framework
-    * installs (each app's code_cache). The driver id invalidates the cached
-    * variants when the driver or the compiler changes (BoardConfig.mk passes
-    * it as a bare token; stringify it here). */
+    * installs (each app's code_cache). Prefer the linked binary's ELF build-id
+    * so any compiler, NIR/GLSL, or driver rebuild auto-invalidates the cache
+    * (falling back to BoardConfig.mk's PSP2SGX_BUILD_ID). */
 #ifndef PSP2SGX_BUILD_ID
 #define PSP2SGX_BUILD_ID unknown
 #endif
 #define PSGX_STR2(x) #x
 #define PSGX_STR(x) PSGX_STR2(x)
-   screen->disk_cache = disk_cache_create("psp2sgx", PSGX_STR(PSP2SGX_BUILD_ID), 0);
+   const char *driver_id = PSGX_STR(PSP2SGX_BUILD_ID);
+   char cache_id[BLAKE3_HEX_LEN];
+   blake3_hasher bctx;
+   _mesa_blake3_init(&bctx);
+   if (disk_cache_get_function_identifier(psp2sgx_screen_create, &bctx)) {
+      unsigned char blake3[BLAKE3_KEY_LEN];
+      _mesa_blake3_final(&bctx, blake3);
+      mesa_bytes_to_hex(cache_id, blake3, BLAKE3_KEY_LEN);
+      driver_id = cache_id;
+   }
+   screen->disk_cache = disk_cache_create("psp2sgx", driver_id, 0);
    util_queue_init(&screen->compiler_queue, "sgx_sh", 32, 2,
                    UTIL_QUEUE_INIT_RESIZE_IF_FULL, NULL);
 

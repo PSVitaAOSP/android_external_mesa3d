@@ -505,12 +505,18 @@ private:
    bool target_stored = false;  /* StoreTarget emitted a store */
    int psiz_loc = -1;           /* gl_PointSize's output */
    bool has_pos = false;
-   /* the read the PDS issues (sgx_shader::pds_tex_unit): its input and
-    * where its texel lands */
-   nir_tex_instr *pds_tex = nullptr;
-   std::vector<nir_tex_instr *> pds_same;     /* the same read elsewhere */
-   unsigned pds_loc = 0;
-   unsigned texel_pa = 0;
+   /* Multi-query PDS non-dependent texture table (GLES/Vulkan fragment) */
+   struct FsPdsEntry {
+      unsigned loc;
+      uint8_t unit;
+      uint8_t sampler;
+      bool f16;
+      bool raw;
+      uint8_t pa_base;
+      std::vector<nir_tex_instr *> texes;
+   };
+   std::vector<FsPdsEntry> fs_pds;
+   int FsPdsIndex(const nir_tex_instr *tex) const;
    /* Multi-query PDS non-dependent texture table (GXP mode) */
    struct GxpPdsEntry {
       uint8_t unit;
@@ -530,6 +536,8 @@ private:
    int uniform_sa[256];
    /* slots loaded from memory: the secondary attributes did not hold them */
    bool uniform_mem[256] = {};
+   /* slots whose every use is f2f16 / f2f16_rtne: packed to F16 on CPU (SGX_SA_UNIFORM_F16) */
+   bool uniform_f16_only[256] = {};
    unsigned samplers_used = 0;
    bool uniform_dynamic = false;     /* an array read at a run-time index */
    int max_attrib = -1;              /* the highest vertex input location read */
@@ -569,6 +577,8 @@ private:
       nir_def *def;
       uint16_t sym_sa;
       uint8_t comps;
+      bool f16;
+      uint8_t f16_lane;
    };
    std::vector<SecState> sec_state;
    std::vector<Operand> sec_out_op;
@@ -578,6 +588,19 @@ private:
    bool in_secondary = false;
    std::unordered_set<const nir_instr *> pack_u8_skip;
    std::unordered_set<const nir_instr *> pred_alu_skip;
+   struct UboVec4 {
+      uint8_t slot;
+      uint16_t vec4_idx;
+      uint8_t lane_mask;
+      uint16_t reads;
+      int sa_base;
+      uint8_t start_lane;
+      uint8_t words;
+   };
+   std::vector<UboVec4> ubo_vec4s;
+   bool FindPromotedUbo(const nir_intrinsic_instr *in, int &sa_base, unsigned &lane_off) const;
+   bool pds_raw_fast = false;
+   int pds_raw_tint_slot = -1;
    int const_data_sa = -1;
    bool MatchPredAlu(const nir_alu_instr *sel, nir_alu_instr *&op_alu, unsigned &y_sel_idx,
                      unsigned &op_k_idx, bool &y_neg, bool &k_neg) const;
@@ -650,7 +673,8 @@ private:
    Operand ToF32(const Operand &o, unsigned comps);
    Src Direct16(const Operand &o);
    Src Materialize16(const Operand &o, unsigned comps, std::vector<Operand> &tmps);
-   Operand Binary16(VecOp op, const Operand &a, const Operand &b, unsigned comps);
+   Operand Binary16(VecOp op, const Operand &a, const Operand &b, unsigned comps,
+                    bool non_nan = false);
    bool TryAlu16(nir_alu_instr *alu);
    Operand Unmodified(const Operand &o, unsigned comps);
    void Store(Reg quad, uint8_t mask, Reg internal);
@@ -865,14 +889,23 @@ Tx::SaUniform(unsigned slot)
    if (slot >= 256)
       Refuse("uniform slot out of range");
    if (uniform_sa[slot] < 0) {
-      unsigned words = (uniform_comps[slot] + 1u) & ~1u;
-      int base = SaAlloc(words, 2);
+      if (!key->gxp_mode && uniform_f16_only[slot] && !uniform_dynamic) {
+         int base = SaAlloc(2, 2);
+         sh->sa[base].kind = SGX_SA_UNIFORM_F16;
+         sh->sa[base].value = (slot << 1) | 0u;
+         sh->sa[base + 1].kind = SGX_SA_UNIFORM_F16;
+         sh->sa[base + 1].value = (slot << 1) | 1u;
+         uniform_sa[slot] = base;
+      } else {
+         unsigned words = (uniform_comps[slot] + 1u) & ~1u;
+         int base = SaAlloc(words, 2);
 
-      for (unsigned c = 0; c < words; c++) {
-         sh->sa[base + c].kind = SGX_SA_UNIFORM;
-         sh->sa[base + c].value = slot * 4 + c;
+         for (unsigned c = 0; c < words; c++) {
+            sh->sa[base + c].kind = SGX_SA_UNIFORM;
+            sh->sa[base + c].value = slot * 4 + c;
+         }
+         uniform_sa[slot] = base;
       }
-      uniform_sa[slot] = base;
    }
    return uniform_sa[slot];
 }
@@ -1406,7 +1439,17 @@ Tx::ToF16(const Operand &o, unsigned comps)
    }
    Operand a;
    bool need_unref = false;
-   if (o.reg.bank == Bank::Const || o.mod != Mod::None || o.swz != XYZW) {
+   bool id_prefix = o.reg.bank != Bank::Const && o.reg.bank != Bank::Internal &&
+                    o.mod == Mod::None;
+   if (id_prefix) {
+      for (unsigned c = 0; c < comps; c++) {
+         if (o.swz[c] != static_cast<Ch>(c))
+            id_prefix = false;
+      }
+      if (comps == 3 && o.reg.bank != Bank::Virtual)
+         id_prefix &= (o.swz[3] == Ch::W);
+   }
+   if (!id_prefix) {
       Materialize(I0, o);
       a = Fresh(4);
       Store(a.reg, 0xf, I0);
@@ -1417,7 +1460,10 @@ Tx::ToF16(const Operand &o, unsigned comps)
    Operand r = Fresh(2);
    r.f16 = true;
    r.swz = XYZW;
-   e.PackF16({Pair(r.reg, 0), 0xf}, Pair(a.reg, 0), Pair(a.reg, 1));
+   if (comps <= 2)
+      e.PackF16({Pair(r.reg, 0), 0xf}, Pair(a.reg, 0), Pair(a.reg, 0));
+   else
+      e.PackF16({Pair(r.reg, 0), 0xf}, Pair(a.reg, 0), Pair(a.reg, 1));
    if (need_unref)
       Unref(a);
    return r;
@@ -1464,9 +1510,31 @@ Tx::Direct16(const Operand &o)
    return {o.reg.bank == Bank::Const ? Reg::C(0) : Pair(o.reg, 0), o.swz, o.mod};
 }
 
+static bool
+IsZeroSwizzleConst(const Operand &o, unsigned comps)
+{
+   if (o.mod != Mod::None)
+      return false;
+   for (unsigned c = 0; c < comps; c++) {
+      if (o.swz[c] != Ch::Zero)
+         return false;
+   }
+   return true;
+}
+
+static bool
+CanVec16Src2(const Operand &o, unsigned comps)
+{
+   if (IsZeroSwizzleConst(o, comps))
+      return true;
+   return o.f16 && o.reg.bank != Bank::Const && o.mod == Mod::None && IsVec4StdSwizzle(o.swz);
+}
+
 Src
 Tx::Materialize16(const Operand &o, unsigned comps, std::vector<Operand> &tmps)
 {
+   if (IsZeroSwizzleConst(o, comps))
+      return {Reg::C(0), XXXX, Mod::None};
    if (o.f16 && o.reg.bank != Bank::Const && o.mod == Mod::None && IsVec4StdSwizzle(o.swz))
       return {Pair(o.reg, 0), o.swz, Mod::None};
    Operand t = ToF16(o, comps);
@@ -1484,16 +1552,20 @@ Tx::Materialize16(const Operand &o, unsigned comps, std::vector<Operand> &tmps)
 }
 
 Operand
-Tx::Binary16(VecOp op, const Operand &a_in, const Operand &b_in, unsigned comps)
+Tx::Binary16(VecOp op, const Operand &a_in, const Operand &b_in, unsigned comps, bool non_nan)
 {
    std::vector<Operand> tmps;
-   Operand a = a_in;
+   Operand a = a_in, b = b_in;
+   const bool comm = op == VecOp::Add || op == VecOp::Mul ||
+                     ((op == VecOp::Min || op == VecOp::Max) && (key->gxp_mode || non_nan));
+   if (comm && !CanVec16Src2(b, comps) && CanVec16Src2(a, comps))
+      std::swap(a, b);
    if (!a.f16) {
       a = ToF16(a, comps);
       if (a.quad >= 0)
          tmps.push_back(a);
    }
-   const Src sb = Materialize16(b_in, comps, tmps);
+   const Src sb = Materialize16(b, comps, tmps);
    Operand d = Fresh(2);
    const uint8_t m16 = comps > 2 ? 3 : 1;
    d.f16 = true;
@@ -1513,7 +1585,16 @@ Tx::TryAlu16(nir_alu_instr *alu)
    switch (alu->op) {
    case nir_op_f2f16:
    case nir_op_f2f16_rtne:
-   case nir_op_f2f16_rtz:
+   case nir_op_f2f16_rtz: {
+      Operand s = AluSrcRaw(alu, 0, n);
+      if (s.f16) {
+         Ref(s);
+         Define(d, s);
+      } else {
+         Define(d, ToF16(s, n));
+      }
+      return true;
+   }
    case nir_op_b2f16:
       Define(d, ToF16(AluSrc(alu, 0, n), n));
       return true;
@@ -1548,6 +1629,42 @@ Tx::TryAlu16(nir_alu_instr *alu)
       Define(d, s);
       return true;
    }
+   case nir_op_vec2:
+   case nir_op_vec3:
+   case nir_op_vec4: {
+      Operand lane[4], r;
+      bool one = true, have = false, has_const = false;
+      for (unsigned i = 0; i < n; i++) {
+         lane[i] = AluSrcRaw(alu, i, 1);
+         if (IsConst(lane[i].swz[0])) {
+            one &= lane[i].mod == Mod::None;
+            has_const = true;
+         } else if (!lane[i].f16) {
+            one = false;
+            break;
+         } else if (!have) {
+            r = lane[i];
+            have = true;
+         } else {
+            one &= lane[i].reg.bank == r.reg.bank && lane[i].reg.n == r.reg.n &&
+                   lane[i].mod == r.mod;
+         }
+      }
+      if (one && (!have || r.mod == Mod::None || !has_const)) {
+         for (unsigned i = 0; i < 4; i++)
+            r.swz[i] = lane[i < n ? i : 0].swz[0];
+         if (!have) {
+            r.reg = Reg::C(0);
+            r.mod = Mod::None;
+            r.quad = -1;
+         }
+         r.f16 = true;
+         Ref(r);
+         Define(d, r);
+         return true;
+      }
+      return false;
+   }
    case nir_op_fneg: {
       Operand s = AluSrcRaw(alu, 0, n);
       if (!s.f16)
@@ -1579,11 +1696,50 @@ Tx::TryAlu16(nir_alu_instr *alu)
       Define(d, Binary16(VecOp::Mul, AluSrc16(alu, 0, n), AluSrc16(alu, 1, n), n));
       return true;
    case nir_op_fmin:
-      Define(d, Binary16(VecOp::Min, AluSrc16(alu, 0, n), AluSrc16(alu, 1, n), n));
+   case nir_op_fmax: {
+      auto is_non_nan_src = [&](unsigned idx) -> bool {
+         nir_def *sd = alu->src[idx].src.ssa;
+         nir_instr *si = nir_def_instr(sd);
+         if (si->type == nir_instr_type_load_const) {
+            nir_load_const_instr *lc = nir_instr_as_load_const(si);
+            for (unsigned c = 0; c < n; c++) {
+               float f = sd->bit_size == 16
+                            ? _mesa_half_to_float(lc->value[alu->src[idx].swizzle[c]].u16)
+                            : nir_const_value_as_float(lc->value[alu->src[idx].swizzle[c]], 32);
+               if (std::isnan(f))
+                  return false;
+            }
+            return true;
+         }
+         if (si->type == nir_instr_type_alu) {
+            nir_alu_instr *sa = nir_instr_as_alu(si);
+            if (sa->op == nir_op_fmin || sa->op == nir_op_fmax) {
+               for (unsigned k = 0; k < 2; k++) {
+                  nir_instr *ki = nir_def_instr(sa->src[k].src.ssa);
+                  if (ki->type == nir_instr_type_load_const) {
+                     nir_load_const_instr *lc = nir_instr_as_load_const(ki);
+                     bool all_fin = true;
+                     for (unsigned c = 0; c < n; c++) {
+                        unsigned ch = sa->src[k].swizzle[alu->src[idx].swizzle[c]];
+                        float f = sa->src[k].src.ssa->bit_size == 16
+                                     ? _mesa_half_to_float(lc->value[ch].u16)
+                                     : nir_const_value_as_float(lc->value[ch], 32);
+                        if (std::isnan(f))
+                           all_fin = false;
+                     }
+                     if (all_fin)
+                        return true;
+                  }
+               }
+            }
+         }
+         return false;
+      };
+      const bool non_nan = is_non_nan_src(0) && is_non_nan_src(1);
+      Define(d, Binary16(alu->op == nir_op_fmin ? VecOp::Min : VecOp::Max,
+                         AluSrc16(alu, 0, n), AluSrc16(alu, 1, n), n, non_nan));
       return true;
-   case nir_op_fmax:
-      Define(d, Binary16(VecOp::Max, AluSrc16(alu, 0, n), AluSrc16(alu, 1, n), n));
-      return true;
+   }
    case nir_op_ffract: {
       Operand a = AluSrc16(alu, 0, n);
       Define(d, Binary16(VecOp::Frc, a, a, n));
@@ -1593,6 +1749,13 @@ Tx::TryAlu16(nir_alu_instr *alu)
       Operand a = AluSrc16(alu, 0, n);
       Operand b = AluSrc16(alu, 1, n);
       Operand c = AluSrc16(alu, 2, n);
+      auto norm_vec3_swz = [n](Operand &o) {
+         if (n == 3 && o.swz[0] == Ch::X && o.swz[1] == Ch::Y && o.swz[2] == Ch::Z)
+            o.swz = XYZW;
+      };
+      norm_vec3_swz(a);
+      norm_vec3_swz(b);
+      norm_vec3_swz(c);
       auto is_mad16_swz = [](const Swizzle &s, bool first) {
          if (s == XYZW)
             return true;
@@ -1629,6 +1792,41 @@ Tx::TryAlu16(nir_alu_instr *alu)
       Operand sum = Binary16(VecOp::Add, prod, c, n);
       Unref(prod);
       Define(d, sum);
+      return true;
+   }
+   case nir_op_fdot2:
+   case nir_op_fdot3:
+   case nir_op_fdot4: {
+      const unsigned dn = alu->op == nir_op_fdot2 ? 2u :
+                          alu->op == nir_op_fdot3 ? 3u : 4u;
+      Operand a = AluSrc16(alu, 0, dn);
+      Operand b = AluSrc16(alu, 1, dn);
+      Operand prod = Binary16(VecOp::Mul, a, b, dn);
+      Operand r = Fresh(2);
+      r.f16 = true;
+      r.swz = XXXX;
+      if (dn == 2) {
+         e.Vec16(VecOp::Add, {Pair(r.reg, 0), 1}, {Pair(prod.reg, 0), XXXX, Mod::None},
+                 {Pair(prod.reg, 0), YYYY, Mod::None});
+      } else if (dn == 3) {
+         Operand t = Fresh(2);
+         t.f16 = true;
+         e.Vec16(VecOp::Add, {Pair(t.reg, 0), 1}, {Pair(prod.reg, 0), XXXX, Mod::None},
+                 {Pair(prod.reg, 0), YYYY, Mod::None});
+         e.Vec16(VecOp::Add, {Pair(r.reg, 0), 1}, {Pair(t.reg, 0), XXXX, Mod::None},
+                 {Pair(prod.reg, 0), ZZZZ, Mod::None});
+         Unref(t);
+      } else {
+         Operand t = Fresh(2);
+         t.f16 = true;
+         e.Vec16(VecOp::Add, {Pair(t.reg, 0), 1}, {Pair(prod.reg, 0), XYZW, Mod::None},
+                 {Pair(prod.reg, 0), ZWZW, Mod::None});
+         e.Vec16(VecOp::Add, {Pair(r.reg, 0), 1}, {Pair(t.reg, 0), XXXX, Mod::None},
+                 {Pair(t.reg, 0), YYYY, Mod::None});
+         Unref(t);
+      }
+      Unref(prod);
+      Define(d, r);
       return true;
    }
    case nir_op_frcp:
@@ -4598,9 +4796,50 @@ Tx::UniformLoad(nir_intrinsic_instr *in)
  * load may start at is a secondary attribute the draw fills): the same pack,
  * mad.i32 and lda32 as a default uniform's, by 1 onto the block's base word.
  */
+bool
+Tx::FindPromotedUbo(const nir_intrinsic_instr *in, int &sa_base, unsigned &lane_off) const
+{
+   if (key->gxp_mode || ubo_vec4s.empty() || in->def.bit_size != 32)
+      return false;
+   nir_const_value *bi = nir_src_as_const_value(in->src[0]);
+   nir_const_value *oc = nir_src_as_const_value(in->src[1]);
+   if (!bi || !oc)
+      return false;
+   const unsigned slot = bi[0].u32 + 1u;
+   const unsigned off = oc[0].u32;
+   const unsigned n = in->num_components;
+   if (slot >= SGX_MAX_UBOS || !(key->ubo_cpu_mask & (1u << slot)) || (off & 3u) != 0)
+      return false;
+   const unsigned l0 = (off >> 2) & 3u;
+   if (l0 + n > 4u)
+      return false;
+   const uint16_t v4 = static_cast<uint16_t>(off >> 4);
+   const uint8_t mask = static_cast<uint8_t>(((1u << n) - 1u) << l0);
+   for (const UboVec4 &u : ubo_vec4s) {
+      if (u.slot == slot && u.vec4_idx == v4) {
+         if (u.sa_base >= 0 && (u.lane_mask & mask) == mask && l0 >= u.start_lane) {
+            sa_base = u.sa_base;
+            lane_off = l0 - u.start_lane;
+            return true;
+         }
+         return false;
+      }
+   }
+   return false;
+}
+
 Operand
 Tx::UboLoad(nir_intrinsic_instr *in)
 {
+   int promo_sa = -1;
+   unsigned promo_lane = 0;
+   if (FindPromotedUbo(in, promo_sa, promo_lane)) {
+      Operand r;
+      r.reg = Reg::Sa(static_cast<uint8_t>(promo_sa));
+      for (unsigned c = 0; c < 4; c++)
+         r.swz[c] = static_cast<Ch>(c < in->num_components ? (promo_lane + c) : promo_lane);
+      return r;
+   }
    nir_const_value *bi = nir_src_as_const_value(in->src[0]);
    const float lo = 0.0f;
    Operand r, off, limit, t0, t1, idx;
@@ -5018,6 +5257,8 @@ Tx::Intrinsic(nir_intrinsic_instr *in)
          return;
       }
       r.reg = Reg::Sa(static_cast<uint8_t>(SaUniform(slot)));
+      if (!key->gxp_mode && uniform_f16_only[slot] && !uniform_dynamic)
+         r.f16 = true;
       for (unsigned c = 0; c < 4; c++)
          r.swz[c] = static_cast<Ch>(c < in->num_components ? c : 0);
       Define(&in->def, r);
@@ -5507,9 +5748,14 @@ Tx::Intrinsic(nir_intrinsic_instr *in)
       }
       if (const_data_sa < 0)
          Refuse("dynamic load_constant without SA table");
-      const unsigned base_sa = static_cast<unsigned>(const_data_sa) + (base_bytes / 4u);
-      if (base_sa > 127u)
-         Refuse("load_constant SA base > 127");
+      const unsigned cwords = (s->constant_data_size + 3u) / 4u;
+      const unsigned base_words = base_bytes / 4u;
+      if (base_words + n > cwords)
+         Refuse("load_constant out of bounds");
+      const unsigned max_word_off = cwords - base_words - n;
+      const unsigned base_sa = static_cast<unsigned>(const_data_sa) + base_words;
+      if (base_sa + (cwords - base_words) > 128u)
+         Refuse("load_constant SA range > 128");
       /* Unwrap byte-offset scaling (idx << k or idx * c) directly into index1's multiplier
        * (unless off_def was hoisted into the secondary program, in which case its inputs are not
        * defined in primary). */
@@ -5553,6 +5799,20 @@ Tx::Intrinsic(nir_intrinsic_instr *in)
          e.Bitwise(BwOp::Shr, woff.reg, IOp::R(IntReg(Value(off_def), 0)), IOp::Imm(2));
          idx_reg = woff.reg;
          tmps.push_back(woff);
+      }
+      if (key->robust) {
+         const float fl = 0.0f;
+         const float fh = static_cast<float>(idx_def ? (max_word_off / mul) : max_word_off);
+         Operand fidx = IntToFloat(Operand{idx_reg, XXXX}, 1, false);
+         Operand lo = Binary(VecOp::Max, fidx, ConstVec(&fl, 1), 1);
+         Unref(fidx);
+         Operand hi = Binary(VecOp::Min, lo, ConstVec(&fh, 1), 1);
+         Unref(lo);
+         Operand clamped = Fresh(1);
+         PackLow16(clamped.reg, hi.reg);
+         Unref(hi);
+         idx_reg = clamped.reg;
+         tmps.push_back(clamped);
       }
       r = Fresh(n);
       e.LoadSaIndexed(r.reg, idx_reg, mul, static_cast<uint8_t>(base_sa), static_cast<uint8_t>(n));
@@ -5840,9 +6100,11 @@ Tx::Tex(nir_tex_instr *tex)
             Define(&tex->def, texel);
          return;
       }
-      texel.reg = Reg::Pa(static_cast<uint8_t>(texel_pa));
+      const int pi = FsPdsIndex(tex);
+      const FsPdsEntry &pe = fs_pds[static_cast<size_t>(pi)];
+      texel.reg = Reg::Pa(pe.pa_base);
       texel.swz = XYZW;
-      texel.f16 = sh->pds_tex_f16;
+      texel.f16 = pe.f16;
       Define(&tex->def, texel);
       return;
    }
@@ -6333,12 +6595,24 @@ Tx::GxpPdsIndex(const nir_tex_instr *tex) const
 }
 
 /* The PDS issued the read (FindPdsTex): its texel waits in pa */
+int
+Tx::FsPdsIndex(const nir_tex_instr *tex) const
+{
+   for (size_t i = 0; i < fs_pds.size(); i++) {
+      for (const nir_tex_instr *t : fs_pds[i].texes) {
+         if (t == tex)
+            return static_cast<int>(i);
+      }
+   }
+   return -1;
+}
+
 bool
 Tx::Issued(const nir_tex_instr *tex) const
 {
    if (key->gxp_mode)
       return GxpPdsIndex(tex) >= 0;
-   return tex == pds_tex || std::find(pds_same.begin(), pds_same.end(), tex) != pds_same.end();
+   return FsPdsIndex(tex) >= 0;
 }
 
 /* The outermost if or loop around `block` that the instances take apart (a
@@ -6685,38 +6959,56 @@ Tx::SetupIo()
                out_map[loc + i] = rt + static_cast<int>(i);
       }
    } else if (key->stage == SGX_STAGE_FRAGMENT) {
-      /* the input the PDS reads goes first: its iterator if the program
-       * reads it too, then the texel */
-      for (unsigned pass = pds_tex ? 0 : 1; pass < 2; pass++) {
-         nir_foreach_shader_in_variable(var, s) {
-            const unsigned loc = var->data.driver_location;
-            const unsigned slot = var->data.location;
-            const bool first = pds_tex && loc == pds_loc;
-
-            if (first != (pass == 0))
+      /* Emit all used varyings as USE iterators first, then all PDS-issued
+       * texels in fs_pds[] order. */
+      uint64_t read_locs = 0;
+      nir_foreach_block(block, nir_shader_get_entrypoint(s)) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
                continue;
-            if (loc >= 64)
-               Refuse("input location out of range");
-            /* gl_FragCoord is an iterator like a varying's, of the pixel's
-             * position (the draw issues it from DOUTI USEISSUE_POSITION) */
-            if (slot == VARYING_SLOT_PNTC || slot == VARYING_SLOT_FACE)
-               continue;           /* an error where it is read */
-            if (sh->num_varyings >= SGX_MAX_VARYINGS)
-               Refuse("too many varyings");
-            const uint8_t words = VaryingWords(var);
+            nir_intrinsic_instr *in = nir_instr_as_intrinsic(instr);
+            if (in->intrinsic == nir_intrinsic_load_input) {
+               const unsigned l = static_cast<unsigned>(nir_intrinsic_base(in)) +
+                                  ConstOffset(&in->src[0]);
+               if (l < 64)
+                  read_locs |= 1ull << l;
+            }
+         }
+      }
+      int var_idx[64];
+      std::fill_n(var_idx, 64, -1);
+      sh->pds_varying_used_mask = 0;
+      sh->num_pds_tex = 0;
 
-            sh->varyings[sh->num_varyings].slot = static_cast<uint8_t>(slot);
-            sh->varyings[sh->num_varyings].components = words;
-            sh->num_varying_words += words;
-            sh->num_varyings++;
-            if (!first || sh->pds_tex_coord_read) {
-               loc_map[loc] = static_cast<int>(sh->num_pa_issued);
-               sh->num_pa_issued += words;
-            }
-            if (first) {
-               texel_pa = sh->num_pa_issued;
-               sh->num_pa_issued += sh->pds_tex_f16 ? 2 : 4;
-            }
+      nir_foreach_shader_in_variable(var, s) {
+         const unsigned loc = var->data.driver_location;
+         const unsigned slot = var->data.location;
+
+         if (loc >= 64)
+            Refuse("input location out of range");
+         /* gl_FragCoord is an iterator like a varying's, of the pixel's
+          * position (the draw issues it from DOUTI USEISSUE_POSITION) */
+         if (slot == VARYING_SLOT_PNTC || slot == VARYING_SLOT_FACE)
+            continue;           /* an error where it is read */
+         if (sh->num_varyings >= SGX_MAX_VARYINGS)
+            Refuse("too many varyings");
+         const unsigned vi = sh->num_varyings;
+         const uint8_t words = VaryingWords(var);
+
+         sh->varyings[vi].slot = static_cast<uint8_t>(slot);
+         sh->varyings[vi].components = words;
+         sh->num_varying_words += words;
+         sh->num_varyings++;
+         var_idx[loc] = static_cast<int>(vi);
+
+         bool is_pds_loc = false;
+         for (const FsPdsEntry &pe : fs_pds)
+            is_pds_loc |= (pe.loc == loc);
+         const bool use = !is_pds_loc || ((read_locs & (1ull << loc)) != 0);
+         if (use) {
+            sh->pds_varying_used_mask |= 1u << vi;
+            loc_map[loc] = static_cast<int>(sh->num_pa_issued);
+            sh->num_pa_issued += words;
          }
       }
       nir_foreach_shader_out_variable(var, s) {
@@ -6735,7 +7027,8 @@ Tx::SetupIo()
       }
       /* the direct stores' pixel: the position iterator, a varying the
        * program may read as gl_FragCoord too; only for a target the program writes or reads
-       * (one under a colour mask of 0 takes none) */
+       * (one under a colour mask of 0 takes none). Allocate before PDS texels so all USE
+       * iterators precede all texture-only DOUTIs in PA order. */
       if (PixelAddressed()) {
          nir_foreach_shader_in_variable(var, s)
             if (var->data.location == VARYING_SLOT_POS && var->data.driver_location < 64)
@@ -6743,14 +7036,32 @@ Tx::SetupIo()
          if (pos_pa < 0) {
             if (sh->num_varyings >= SGX_MAX_VARYINGS)
                Refuse("too many varyings");
-            sh->varyings[sh->num_varyings].slot = VARYING_SLOT_POS;
-            sh->varyings[sh->num_varyings].components = 4;
+            const unsigned vi = sh->num_varyings;
+            sh->varyings[vi].slot = VARYING_SLOT_POS;
+            sh->varyings[vi].components = 4;
             sh->num_varying_words += 4;
             sh->num_varyings++;
+            sh->pds_varying_used_mask |= 1u << vi;
             pos_pa = static_cast<int>(sh->num_pa_issued);
             sh->num_pa_issued += 4;
          }
       }
+      for (FsPdsEntry &pe : fs_pds) {
+         if (pe.loc >= 64 || var_idx[pe.loc] < 0)
+            Refuse("PDS texture varying missing");
+         pe.pa_base = static_cast<uint8_t>(sh->num_pa_issued);
+         const unsigned tw = pe.raw ? 1u : (pe.f16 ? 2u : 4u);
+         sh->num_pa_issued += tw;
+         sh->pds_tex[sh->num_pds_tex++] = {
+            static_cast<uint8_t>(var_idx[pe.loc]),
+            pe.unit,
+            static_cast<uint8_t>(pe.f16 ? 1 : 0),
+            static_cast<uint8_t>(pe.raw ? 1 : 0),
+            pe.pa_base,
+         };
+      }
+      if (pds_raw_fast && (fs_pds.empty() || fs_pds[0].pa_base != 0))
+         pds_raw_fast = false;
    } else {
       nir_foreach_shader_out_variable(var, s) {
          const unsigned loc = var->data.driver_location;
@@ -7017,44 +7328,139 @@ Tx::FindPdsTex()
             continue;
          nir_tex_instr *tex = nir_instr_as_tex(instr);
          const int loc = PdsTexInput(tex);
-
-         if (loc >= 0 && !pds_tex) {
-            pds_tex = tex;
-            pds_loc = static_cast<unsigned>(loc);
-         } else if (pds_tex && static_cast<unsigned>(loc) == pds_loc && loc >= 0 &&
-                    tex->op == pds_tex->op && tex->texture_index == pds_tex->texture_index &&
-                    tex->sampler_index == pds_tex->sampler_index) {
-            /* the same read again (another branch, say): the same texel */
-            pds_same.push_back(tex);
+         if (loc < 0)
+            continue;
+         int existing = -1;
+         for (size_t i = 0; i < fs_pds.size(); i++) {
+            if (fs_pds[i].loc == static_cast<unsigned>(loc) &&
+                fs_pds[i].unit == tex->texture_index &&
+                fs_pds[i].sampler == tex->sampler_index) {
+               existing = static_cast<int>(i);
+               break;
+            }
+         }
+         if (existing >= 0) {
+            fs_pds[static_cast<size_t>(existing)].texes.push_back(tex);
+         } else if (fs_pds.size() < SGX_MAX_FS_PDS_TEX) {
+            FsPdsEntry pe{};
+            pe.loc = static_cast<unsigned>(loc);
+            pe.unit = static_cast<uint8_t>(tex->texture_index);
+            pe.sampler = static_cast<uint8_t>(tex->sampler_index);
+            pe.f16 = (key->tex.tex_kind[tex->texture_index] == SGX_TEX_NARROW);
+            pe.raw = false;
+            pe.pa_base = 0;
+            pe.texes.push_back(tex);
+            fs_pds.push_back(std::move(pe));
          }
       }
    }
-   if (!pds_tex)
+   if (fs_pds.empty())
       return;
-   nir_tex_instr_remove_src(pds_tex, nir_tex_instr_src_index(pds_tex, nir_tex_src_coord));
-   for (nir_tex_instr *t : pds_same)
-      nir_tex_instr_remove_src(t, nir_tex_instr_src_index(t, nir_tex_src_coord));
+   for (FsPdsEntry &pe : fs_pds) {
+      for (nir_tex_instr *t : pe.texes)
+         nir_tex_instr_remove_src(t, nir_tex_instr_src_index(t, nir_tex_src_coord));
+   }
    nir_opt_dce(s);
-   sh->pds_tex_unit = static_cast<int>(pds_tex->texture_index);
+   uint64_t read_locs = 0;
    nir_foreach_block(block, impl) {
       nir_foreach_instr(instr, block) {
          if (instr->type != nir_instr_type_intrinsic)
             continue;
          nir_intrinsic_instr *in = nir_instr_as_intrinsic(instr);
-
-         if (in->intrinsic == nir_intrinsic_load_input &&
-             static_cast<unsigned>(nir_intrinsic_base(in)) + ConstOffset(&in->src[0]) == pds_loc)
-            sh->pds_tex_coord_read = true;
+         if (in->intrinsic == nir_intrinsic_load_input) {
+            const unsigned l = static_cast<unsigned>(nir_intrinsic_base(in)) +
+                               ConstOffset(&in->src[0]);
+            if (l < 64)
+               read_locs |= 1ull << l;
+         }
       }
    }
+   sh->pds_tex_unit = static_cast<int>(fs_pds[0].unit);
+   sh->pds_tex_coord_read = (fs_pds[0].loc < 64) && ((read_locs & (1ull << fs_pds[0].loc)) != 0);
+   sh->pds_tex_f16 = fs_pds[0].f16;
 
-   /* The texel in F16, two words: an F32 texel costs the shading about
-    * 40% more than an F16 one (DevKit tbk80, gpubench's tex).  Every
-    * SGX_TEX_NARROW format has channels of 8 bits or fewer (or F16),
-    * which an F16 read returns cleanly; F16 ALU consumes it directly
-    * while F32 consumers unpack via memoized ToF32(). */
-   if (key->tex.tex_kind[pds_tex->texture_index] == SGX_TEX_NARROW)
-      sh->pds_tex_f16 = true;
+   /* Raw PDS_FCONV_NONE U8888 SOP2 fast path for Skia/HWUI/Chromium pass-through
+    * and tinted quads (1 PA word, 0 temps, 1-2 USSE2 instructions). Excludes ETC1
+    * and sRGB via key->tex.tex_raw_u8888. */
+   usse_blend hwb = {};
+   const bool raw_blend_ok =
+      (!key->fs.blend_enable && (key->fs.colormask & 0xf) == 0xf) || HwBlend(key, &hwb);
+   nir_tex_instr *sole_tex = (fs_pds.size() == 1 && fs_pds[0].texes.size() == 1)
+                                ? fs_pds[0].texes[0]
+                                : nullptr;
+   if (sole_tex && !sh->pds_tex_coord_read && read_locs == 0 &&
+       sole_tex->num_srcs == 0 && sole_tex->sampler_dim == GLSL_SAMPLER_DIM_2D &&
+       (key->tex.tex_raw_u8888 & (1u << sole_tex->texture_index)) &&
+       key->fs.color_fmt == SGX_COLOR_U8888 && !DirectTargets() &&
+       !SampleRate() && !SampleBlend() && raw_blend_ok &&
+       !s->info.fs.uses_discard && !s->info.writes_memory &&
+       key->fs.clip_dist_mask == 0 && exec_list_length(&impl->body) == 1) {
+      nir_block *blk = nir_start_block(impl);
+      nir_intrinsic_instr *store = nullptr;
+      bool clean = true;
+      unsigned num_stores = 0, num_tex = 0;
+
+      nir_foreach_instr(instr, blk) {
+         if (instr->type == nir_instr_type_tex) {
+            num_tex++;
+         } else if (instr->type == nir_instr_type_intrinsic) {
+            nir_intrinsic_instr *in = nir_instr_as_intrinsic(instr);
+            if (in->intrinsic == nir_intrinsic_store_output) {
+               store = in;
+               num_stores++;
+            } else if (in->intrinsic != nir_intrinsic_load_uniform) {
+               clean = false;
+            }
+         }
+      }
+      if (clean && num_stores == 1 && num_tex == 1 && store &&
+          nir_intrinsic_write_mask(store) == 0xf && store->num_components == 4 &&
+          (nir_intrinsic_io_semantics(store).location == FRAG_RESULT_COLOR ||
+           nir_intrinsic_io_semantics(store).location == FRAG_RESULT_DATA0)) {
+         nir_def *out_def = store->src[0].ssa;
+         if (out_def == &sole_tex->def) {
+            fs_pds[0].raw = true;
+            fs_pds[0].f16 = false;
+            sh->pds_tex_raw = true;
+            sh->pds_tex_f16 = false;
+            pds_raw_fast = true;
+            pds_raw_tint_slot = -1;
+            return;
+         }
+         if (key->fs.tint_unorm && nir_def_instr(out_def)->type == nir_instr_type_alu) {
+            nir_alu_instr *alu = nir_instr_as_alu(nir_def_instr(out_def));
+            if (alu->op == nir_op_fmul && alu->def.num_components == 4 &&
+                alu->def.bit_size == 32) {
+               bool id_swz = true;
+               for (unsigned c = 0; c < 4; c++)
+                  id_swz &= (alu->src[0].swizzle[c] == c && alu->src[1].swizzle[c] == c);
+               for (unsigned side = 0; side < 2 && id_swz; side++) {
+                  if (alu->src[side].src.ssa != &sole_tex->def)
+                     continue;
+                  nir_instr *ui = nir_def_instr(alu->src[1 - side].src.ssa);
+                  if (ui->type != nir_instr_type_intrinsic)
+                     continue;
+                  nir_intrinsic_instr *uin = nir_instr_as_intrinsic(ui);
+                  if (uin->intrinsic == nir_intrinsic_load_uniform &&
+                      uin->num_components == 4 && uin->def.bit_size == 32 &&
+                      nir_src_is_const(uin->src[0])) {
+                     const unsigned slot =
+                        static_cast<unsigned>(nir_intrinsic_base(uin)) + nir_src_as_uint(uin->src[0]);
+                     if (slot < 256) {
+                        fs_pds[0].raw = true;
+                        fs_pds[0].f16 = false;
+                        sh->pds_tex_raw = true;
+                        sh->pds_tex_f16 = false;
+                        pds_raw_fast = true;
+                        pds_raw_tint_slot = static_cast<int>(slot);
+                        return;
+                     }
+                  }
+               }
+            }
+         }
+      }
+   }
 }
 
 bool
@@ -7302,18 +7708,69 @@ Tx::Scan()
                uniform_dynamic = true;   /* loaded from memory (UniformLoad) */
                break;
             }
-            if (in->num_components > uniform_comps[slot])
-               uniform_comps[slot] = in->num_components;
+            const unsigned used_c = util_last_bit(nir_def_components_read(&in->def));
+            const unsigned nc = used_c ? used_c : in->num_components;
+            if (nc > uniform_comps[slot])
+               uniform_comps[slot] = nc;
+            bool f16_use = !key->gxp_mode && in->def.bit_size == 32 &&
+                           !list_is_empty(&in->def.uses);
+            if (f16_use) {
+               nir_foreach_use_including_if(src, &in->def) {
+                  if (nir_src_is_if(src)) {
+                     f16_use = false;
+                     break;
+                  }
+                  nir_instr *ui = nir_src_use_instr(src);
+                  if (ui->type != nir_instr_type_alu) {
+                     f16_use = false;
+                     break;
+                  }
+                  const nir_op op = nir_instr_as_alu(ui)->op;
+                  if (op != nir_op_f2f16 && op != nir_op_f2f16_rtne) {
+                     f16_use = false;
+                     break;
+                  }
+               }
+            }
+            if (uniform_reads[slot] == 0)
+               uniform_f16_only[slot] = f16_use;
+            else
+               uniform_f16_only[slot] &= f16_use;
             if (uniform_reads[slot] < UINT16_MAX)
                uniform_reads[slot]++;
             break;
          }
          case nir_intrinsic_load_ubo: {
             nir_const_value *bi = nir_src_as_const_value(in->src[0]);
+            nir_const_value *oc = nir_src_as_const_value(in->src[1]);
+            const unsigned slot = bi ? bi[0].u32 + 1u : SGX_MAX_UBOS;
+            const unsigned n = in->num_components;
 
-            if (bi && bi[0].u32 + 1 < SGX_MAX_UBOS)
-               ubo_blocks |= 1u << (bi[0].u32 + 1);
-            ubo_const |= nir_src_is_const(in->src[1]);
+            if (!key->gxp_mode && bi && oc && slot < SGX_MAX_UBOS &&
+                (key->ubo_cpu_mask & (1u << slot)) && in->def.bit_size == 32 &&
+                (oc[0].u32 & 3u) == 0 && ((oc[0].u32 >> 2) & 3u) + n <= 4u &&
+                (oc[0].u32 >> 2) + n <= 0x1000u) {
+               const uint16_t v4 = static_cast<uint16_t>(oc[0].u32 >> 4);
+               const unsigned l0 = (oc[0].u32 >> 2) & 3u;
+               const uint8_t mask = static_cast<uint8_t>(((1u << n) - 1u) << l0);
+               UboVec4 *entry = nullptr;
+               for (UboVec4 &u : ubo_vec4s) {
+                  if (u.slot == slot && u.vec4_idx == v4) {
+                     entry = &u;
+                     break;
+                  }
+               }
+               if (!entry) {
+                  ubo_vec4s.push_back({static_cast<uint8_t>(slot), v4, mask, 1, -1, 0, 0});
+               } else {
+                  entry->lane_mask |= mask;
+                  if (entry->reads < UINT16_MAX)
+                     entry->reads++;
+               }
+            }
+            if (bi && slot < SGX_MAX_UBOS)
+               ubo_blocks |= 1u << slot;
+            ubo_const |= (oc != nullptr);
             break;
          }
          /* SsboAddress's words: the base less one word for a load, the base for a store or
@@ -7472,9 +7929,13 @@ Tx::PlaceUniforms()
    }
 
    for (unsigned slot = 0; slot < 256; slot++)
-      if (uniform_reads[slot])
-         order.push_back({uniform_reads[slot], (uniform_comps[slot] + 1u) & ~1u,
-                          static_cast<int>(slot), -1});
+      if (uniform_reads[slot]) {
+         const unsigned words =
+            (!key->gxp_mode && uniform_f16_only[slot] && !uniform_dynamic)
+               ? 2u
+               : ((uniform_comps[slot] + 1u) & ~1u);
+         order.push_back({uniform_reads[slot], words, static_cast<int>(slot), -1});
+      }
    for (unsigned i = 0; i < lits.size(); i++) {
       const unsigned words = lits[i].words;
 
@@ -7502,6 +7963,40 @@ Tx::PlaceUniforms()
    }
    plan[1] = used;
    plan[4] = rows;
+   if (!key->gxp_mode && !ubo_vec4s.empty()) {
+      /* Promote hot const-offset CPU-readable UBO vec4s into PDS DOUTD SA words
+       * (SGX_SA_UBO_WORD) so both primary ALU and FindSecHoist secondary programs
+       * read them directly from SA without lda32 + wdf stalls. */
+      std::stable_sort(ubo_vec4s.begin(), ubo_vec4s.end(), [](const UboVec4 &a, const UboVec4 &b) {
+         return a.reads > b.reads;
+      });
+      const unsigned total_est = plan[3] + used;
+      const unsigned sa_cap = total_est < 96u ? std::min<unsigned>(48u, 96u - total_est) : 0u;
+      unsigned ubo_sa_used = 0;
+
+      for (UboVec4 &u : ubo_vec4s) {
+         const bool lo = (u.lane_mask & 0x3u) != 0;
+         const bool hi = (u.lane_mask & 0xcu) != 0;
+         const uint8_t start_lane = (!lo && hi) ? 2u : 0u;
+         const uint8_t words = (lo && hi) ? 4u : 2u;
+
+         if (ubo_sa_used + words > sa_cap)
+            continue;
+         if (sh->num_sa + words + 1u > 96u)
+            break;
+         const int base = SaAlloc(words, 2);
+         u.sa_base = base;
+         u.start_lane = start_lane;
+         u.words = words;
+         for (unsigned c = 0; c < words; c++) {
+            const unsigned word_idx = static_cast<unsigned>(u.vec4_idx) * 4u + start_lane + c;
+            sh->sa[base + c].kind = SGX_SA_UBO_WORD;
+            sh->sa[base + c].value = (static_cast<uint32_t>(u.slot) << 12) | (word_idx & 0xfffu);
+         }
+         ubo_sa_used += words;
+      }
+      plan[1] += ubo_sa_used;
+   }
    if (key->gxp_mode) {
       /* GXP Container 14 (DefaultUniforms) must be contiguous starting at SA 0,
        * followed by Container 19 (Data: buffer pointers, literals, samplers). */
@@ -7534,14 +8029,16 @@ Tx::PlaceUniforms()
    }
    if (s->constant_data && s->constant_data_size > 0 && s->constant_data_size <= 256) {
       const unsigned cwords = (s->constant_data_size + 3u) / 4u;
-      const_data_sa = SaAlloc(cwords, 2);
-      const auto *src = static_cast<const uint8_t *>(s->constant_data);
-      for (unsigned i = 0; i < cwords; i++) {
-         uint32_t w = 0;
-         const unsigned avail = std::min(4u, s->constant_data_size - i * 4u);
-         memcpy(&w, src + i * 4u, avail);
-         sh->sa[const_data_sa + i].kind = SGX_SA_LITERAL;
-         sh->sa[const_data_sa + i].value = w;
+      if (sh->num_sa + cwords <= 96u) {
+         const_data_sa = SaAlloc(cwords, 2);
+         const auto *src = static_cast<const uint8_t *>(s->constant_data);
+         for (unsigned i = 0; i < cwords; i++) {
+            uint32_t w = 0;
+            const unsigned avail = std::min(4u, s->constant_data_size - i * 4u);
+            memcpy(&w, src + i * 4u, avail);
+            sh->sa[const_data_sa + i].kind = SGX_SA_LITERAL;
+            sh->sa[const_data_sa + i].value = w;
+         }
       }
    }
    /* the copy's base word first, at sa0, where psp2cgc keeps its buffer
@@ -9307,6 +9804,9 @@ Tx::FindSecHoist()
       case nir_op_u2f32:
       case nir_op_f2i32:
       case nir_op_f2u32:
+      case nir_op_f2f16:
+      case nir_op_f2f16_rtne:
+      case nir_op_f2f16_rtz:
       case nir_op_b2i32:
       case nir_op_b2b32:
       case nir_op_b2b1:
@@ -9373,17 +9873,31 @@ Tx::FindSecHoist()
                nir_const_value *cv = nir_src_as_const_value(in->src[0]);
                if (cv) {
                   const unsigned slot = static_cast<unsigned>(nir_intrinsic_base(in)) + cv[0].u32;
-                  if (slot < 256 && !uniform_mem[slot])
+                  if (slot < 256 && !uniform_mem[slot] &&
+                      !(!key->gxp_mode && uniform_f16_only[slot] && !uniform_dynamic))
                      is_uniform[d->index] = true;
                }
+            } else if (in->intrinsic == nir_intrinsic_load_ubo) {
+               int psa = -1;
+               unsigned plane = 0;
+               if (FindPromotedUbo(in, psa, plane))
+                  is_uniform[d->index] = true;
             }
          } else if (instr->type == nir_instr_type_alu) {
             nir_alu_instr *alu = nir_instr_as_alu(instr);
             if (!key->gxp_mode && (alu->fp_math_ctrl & nir_fp_exact))
                continue;
             const int kind = sec_alu_kind(alu->op);
-            if (!kind || (d->bit_size != 32 && d->bit_size != 1) || d->num_components > 4)
+            const bool is_f2f16 = alu->op == nir_op_f2f16 || alu->op == nir_op_f2f16_rtne ||
+                                  alu->op == nir_op_f2f16_rtz;
+            if (!kind || d->num_components > 4)
                continue;
+            if (is_f2f16) {
+               if (d->bit_size != 16 || d->num_components != 1)
+                  continue;
+            } else if (d->bit_size != 32 && d->bit_size != 1) {
+               continue;
+            }
             if (alu->op == nir_op_bcsel && d->bit_size == 1)
                continue;
             bool ok = true;
@@ -9441,14 +9955,20 @@ Tx::FindSecHoist()
    }
 
    /* Estimate remaining SA headroom before committing hoisted outputs. */
+   const unsigned gxp_cwords =
+      (s->constant_data && s->constant_data_size > 0 && s->constant_data_size <= 256)
+         ? ((s->constant_data_size + 3u) / 4u) : 0u;
    const unsigned est_used = key->gxp_mode
-      ? (sh->num_sa +
+      ? (sh->num_sa + gxp_cwords +
          4u * static_cast<unsigned>(__builtin_popcount(samplers_used)) +
          2u * static_cast<unsigned>(__builtin_popcount(ubo_blocks)) +
          static_cast<unsigned>(lits.size()) + 12u)
-      : (plan[1] + plan[3] + 8u);
-   const unsigned sa_limit = key->gxp_mode ? 116u : 112u;
-   const unsigned max_words = (est_used + 16u < sa_limit) ? (sa_limit - est_used - 16u) : 0u;
+      : (plan[1] + static_cast<unsigned>(lits.size()) + 4u);
+   const unsigned sa_limit = key->gxp_mode ? 116u : 120u;
+   const unsigned max_words =
+      key->gxp_mode
+         ? ((est_used + 16u < sa_limit) ? (sa_limit - est_used - 16u) : 0u)
+         : ((est_used < sa_limit) ? (sa_limit - est_used) : 0u);
    if (max_words == 0)
       return;
 
@@ -9458,9 +9978,14 @@ Tx::FindSecHoist()
    sec_instrs.clear();
    sec_out_words = 0;
 
+   int cur_f16_pair = -1;
+   unsigned cur_f16_lane = 0;
    for (nir_instr *instr : all_instrs) {
       nir_def *d = nir_instr_def(instr);
-      if (!d || !cand[d->index] || d->bit_size != 32)
+      if (!d || !cand[d->index])
+         continue;
+      const bool is_f16_scalar = (d->bit_size == 16 && d->num_components == 1);
+      if (d->bit_size != 32 && !is_f16_scalar)
          continue;
       bool primary_use = false;
       nir_foreach_use_including_if(src, d) {
@@ -9480,7 +10005,23 @@ Tx::FindSecHoist()
       const uint8_t comps = d->num_components;
       unsigned slot, next_words;
       Operand o{};
-      if (comps == 1) {
+      if (is_f16_scalar) {
+         if (cur_f16_pair < 0 || cur_f16_lane == 4) {
+            slot = (sec_out_words + 1u) & ~1u;
+            next_words = slot + 2u;
+            if (next_words > max_words || SecSymBase + slot + 2u >= 254u)
+               continue;
+            cur_f16_pair = static_cast<int>(SecSymBase + slot);
+            cur_f16_lane = 0;
+            sec_out_words = next_words;
+         }
+         const uint16_t sym = static_cast<uint16_t>(cur_f16_pair);
+         const Ch ch = static_cast<Ch>(cur_f16_lane);
+         o.reg = Reg::Sa(static_cast<uint8_t>(sym));
+         o.f16 = true;
+         o.swz = {ch, ch, ch, ch};
+         sec_outs.push_back({d, sym, 1, true, static_cast<uint8_t>(cur_f16_lane++)});
+      } else if (comps == 1) {
          slot = sec_out_words;
          next_words = slot + 1u;
          if (next_words > max_words || SecSymBase + slot >= 254u)
@@ -9489,7 +10030,8 @@ Tx::FindSecHoist()
          const Ch ch = (sym & 1u) ? Ch::Y : Ch::X;
          o.reg = Reg::Sa(static_cast<uint8_t>(sym & ~1u));
          o.swz = {ch, ch, ch, ch};
-         sec_outs.push_back({d, sym, 1});
+         sec_outs.push_back({d, sym, 1, false, 0});
+         sec_out_words = next_words;
       } else {
          slot = (sec_out_words + 1u) & ~1u;
          const unsigned need = (comps + 1u) & ~1u;
@@ -9501,9 +10043,9 @@ Tx::FindSecHoist()
          const unsigned pad = comps == 3 ? 2u : 0u;
          for (unsigned c = 0; c < 4; c++)
             o.swz[c] = static_cast<Ch>(c < comps ? c : pad);
-         sec_outs.push_back({d, sym, comps});
+         sec_outs.push_back({d, sym, comps, false, 0});
+         sec_out_words = next_words;
       }
-      sec_out_words = next_words;
       sec_state[d->index] = SecState::Output;
       sec_out_op[d->index] = o;
    }
@@ -9623,19 +10165,60 @@ Tx::EmitSecondary()
    for (const SecOut &so : sec_outs)
       vals[so.def->index].uses++;
 
+   std::vector<int> out_idx(vals.size(), -1);
+   for (size_t i = 0; i < sec_outs.size(); i++)
+      out_idx[sec_outs[i].def->index] = static_cast<int>(i);
+   std::vector<bool> flushed(sec_outs.size(), false);
+
    for (nir_instr *instr : sec_instrs) {
-      switch (instr->type) {
-      case nir_instr_type_load_const:
-         LoadConst(nir_instr_as_load_const(instr));
-         break;
-      case nir_instr_type_intrinsic:
-         Intrinsic(nir_instr_as_intrinsic(instr));
-         break;
-      case nir_instr_type_alu:
-         Alu(nir_instr_as_alu(instr));
-         break;
-      default:
-         break;
+      nir_def *d = nir_instr_def(instr);
+      const int oi = (d && d->index < out_idx.size()) ? out_idx[d->index] : -1;
+      if (oi >= 0 && sec_outs[oi].f16 && instr->type == nir_instr_type_alu) {
+         const SecOut &so = sec_outs[oi];
+         Operand lv = AluSrc(nir_instr_as_alu(instr), 0, 1);
+         FlushWait();
+         const uint8_t bit = static_cast<uint8_t>(1u << so.f16_lane);
+         if (lv.mod != Mod::None || IsConst(lv.swz[0]) ||
+             lv.reg.bank == Bank::Const || lv.reg.bank == Bank::Internal) {
+            Operand tmp = Fresh(1);
+            MoveLane(tmp.reg, 1, lv, 0, Pred::None);
+            e.PackF16X({Reg::Sa(static_cast<uint8_t>(so.sym_sa)), bit}, tmp.reg, 0);
+            Unref(tmp);
+         } else {
+            const Ch ch = lv.swz[0];
+            e.PackF16X({Reg::Sa(static_cast<uint8_t>(so.sym_sa)), bit}, PairOf(lv.reg, ch),
+                       static_cast<uint8_t>(static_cast<unsigned>(ch) & 1u));
+         }
+         flushed[oi] = true;
+      } else {
+         switch (instr->type) {
+         case nir_instr_type_load_const:
+            LoadConst(nir_instr_as_load_const(instr));
+            break;
+         case nir_instr_type_intrinsic:
+            Intrinsic(nir_instr_as_intrinsic(instr));
+            break;
+         case nir_instr_type_alu:
+            Alu(nir_instr_as_alu(instr));
+            break;
+         default:
+            break;
+         }
+         if (oi >= 0 && !sec_outs[oi].f16 && vals[d->index].uses == 1) {
+            const SecOut &so = sec_outs[oi];
+            Operand v = Value(so.def);
+            FlushWait();
+            if (so.comps == 1) {
+               const Reg pair = Reg::Sa(static_cast<uint8_t>(so.sym_sa & ~1u));
+               const uint8_t bit = (so.sym_sa & 1u) ? 2u : 1u;
+               MoveLane(pair, bit, v, 0, Pred::None);
+            } else {
+               StoreOperand(Reg::Sa(static_cast<uint8_t>(so.sym_sa)),
+                            static_cast<uint8_t>((1u << so.comps) - 1), v);
+            }
+            Release(so.def);
+            flushed[oi] = true;
+         }
       }
       nir_foreach_src(instr, ReleaseSrc, this);
       for (Operand &t : read_temps)
@@ -9643,7 +10226,10 @@ Tx::EmitSecondary()
       read_temps.clear();
    }
 
-   for (const SecOut &so : sec_outs) {
+   for (size_t i = 0; i < sec_outs.size(); i++) {
+      if (flushed[i])
+         continue;
+      const SecOut &so = sec_outs[i];
       Operand v = Value(so.def);
       FlushWait();
       if (so.comps == 1) {
@@ -9677,10 +10263,11 @@ Tx::EmitSecondary()
    in_secondary = false;
 
    /* Container 19 (sh->num_sa) is now final. Place hoisted outputs right above it,
-    * then secondary scratch above the outputs (below 120 so 6-bit doubled regs stay clear). */
+    * then secondary scratch above the outputs (up to 124: VDM SA count is 5 bits * 4 = 124). */
    const uint16_t hoist_base = static_cast<uint16_t>((sh->num_sa + 1u) & ~1u);
    const uint16_t scratch_base = static_cast<uint16_t>((hoist_base + sec_out_words + 1u) & ~1u);
-   if (scratch_base + 4u > 120u)
+   const uint8_t sec_cap = key->gxp_mode ? 120u : 124u;
+   if (scratch_base + 4u > sec_cap)
       Refuse("secondary program SA budget exceeded");
 
    e.RemapSecAttr(SecSymBase, hoist_base, false);
@@ -9690,7 +10277,7 @@ Tx::EmitSecondary()
    sec_e.skip_invalid = true;
    sec_e.split_pairs = true;
    sec_e.dual_issue = false;
-   sec_e.AddClass({Bank::PrimAttr, static_cast<uint8_t>(scratch_base), 120});
+   sec_e.AddClass({Bank::PrimAttr, static_cast<uint8_t>(scratch_base), sec_cap});
 
    Encoder sec_enc;
    const Ir::LowerResult sec_lowered = sec_e.Lower(sec_enc, 2);
@@ -9749,6 +10336,41 @@ Tx::Run()
    nir_index_ssa_defs(impl);
    vals.resize(impl->ssa_alloc + 1);
    SetupIo();
+   if (pds_raw_fast && !fs_pds.empty() && fs_pds[0].pa_base == 0) {
+      usse_blend hwb = {};
+      uint64_t tail = 0;
+      bool has_tail = false;
+
+      if (HwBlend(key, &hwb)) {
+         if (!usse_sop2_blend(&tail, &hwb, usse_pa(0), usse_o(0), usse_o(0), true))
+            Refuse("blend the SOP2 cannot express");
+         has_tail = true;
+      }
+      e.Phas(true);
+      if (pds_raw_tint_slot >= 0) {
+         const int sa = SaAlloc(1, 1);
+         sh->sa[sa].kind = SGX_SA_UNIFORM_U8888;
+         sh->sa[sa].value = static_cast<uint32_t>(pds_raw_tint_slot);
+         SopCtl mul;
+         mul.csel1 = 2; /* src2 (tint RGB) */
+         mul.asel1 = 2; /* src2 alpha (tint A) */
+         e.Sop2(has_tail ? Reg::Pa(0) : Reg::O(0), Reg::Pa(0),
+                Reg::Sa(static_cast<uint8_t>(sa)), mul, !has_tail);
+      } else if (!has_tail) {
+         SopCtl copy;
+         copy.cmod1 = copy.amod1 = true;
+         e.Sop2(Reg::O(0), Reg::Pa(0), Reg::Pa(0), copy, true);
+      }
+      e.skip_invalid_auto = true;
+      e.skip_invalid = true;
+      e.split_pairs = true;
+      e.dual_issue = false;
+      Encoder enc;
+      const Ir::LowerResult lowered = e.Lower(enc, 1);
+      sh->num_pa = std::max(1u, sh->num_pa_issued);
+      Finish(lowered, enc, false, tail, has_tail);
+      return;
+   }
    Scan();
    PlaceUniforms();
    if (sh->num_mem_literals)
@@ -9850,13 +10472,179 @@ Tx::CfList(struct exec_list *list)
 void
 Tx::PreAllocPhis(nir_function_impl *impl)
 {
+   const unsigned n_defs = impl->ssa_alloc;
+   std::vector<bool> phi_f16(n_defs, false);
+   std::vector<bool> has_f16_op(n_defs, false);
+
+   auto is_f16_alu_op = [](nir_op op) {
+      switch (op) {
+      case nir_op_f2f16:
+      case nir_op_f2f16_rtne:
+      case nir_op_f2f16_rtz:
+      case nir_op_b2f16:
+      case nir_op_i2f16:
+      case nir_op_u2f16:
+      case nir_op_fadd:
+      case nir_op_fsub:
+      case nir_op_fmul:
+      case nir_op_ffma:
+      case nir_op_fmin:
+      case nir_op_fmax:
+      case nir_op_fneg:
+      case nir_op_fabs:
+      case nir_op_ffract:
+      case nir_op_frcp:
+      case nir_op_frsq:
+      case nir_op_fexp2:
+      case nir_op_flog2:
+      case nir_op_fdot2:
+      case nir_op_fdot3:
+      case nir_op_fdot4:
+         return true;
+      default:
+         return false;
+      }
+   };
+
+   auto is_f16_consumer_op = [&](nir_op op) {
+      if (is_f16_alu_op(op) || op == nir_op_f2f32 || op == nir_op_mov ||
+          op == nir_op_vec2 || op == nir_op_vec3 || op == nir_op_vec4 ||
+          op == nir_op_flt || op == nir_op_fge || op == nir_op_feq || op == nir_op_fneu)
+         return true;
+      return false;
+   };
+
+   std::function<bool(nir_def *, unsigned)> is_f16_src = [&](nir_def *d, unsigned depth) -> bool {
+      if (depth > 4 || d->bit_size != 16)
+         return false;
+      nir_instr *in = nir_def_instr(d);
+      if (in->type == nir_instr_type_undef)
+         return true;
+      if (in->type == nir_instr_type_load_const)
+         return !LoadConstIsInt16(nir_instr_as_load_const(in));
+      if (in->type == nir_instr_type_phi)
+         return d->index < n_defs && phi_f16[d->index];
+      if (in->type == nir_instr_type_alu) {
+         nir_alu_instr *alu = nir_instr_as_alu(in);
+         if (is_f16_alu_op(alu->op))
+            return true;
+         if (alu->op == nir_op_mov)
+            return is_f16_src(alu->src[0].src.ssa, depth + 1);
+         if (alu->op == nir_op_vec2 || alu->op == nir_op_vec3 || alu->op == nir_op_vec4) {
+            for (unsigned i = 0; i < alu->def.num_components; i++) {
+               if (!is_f16_src(alu->src[i].src.ssa, depth + 1))
+                  return false;
+            }
+            return true;
+         }
+      }
+      return false;
+   };
+
+   nir_foreach_block(block, impl) {
+      nir_foreach_phi(phi, block) {
+         if (phi->def.bit_size == 16 && phi->def.num_components <= 4 && phi->def.index < n_defs)
+            phi_f16[phi->def.index] = true;
+      }
+   }
+
+   for (bool changed = true; changed; ) {
+      changed = false;
+      nir_foreach_block(block, impl) {
+         nir_foreach_phi(phi, block) {
+            if (phi->def.index >= n_defs || !phi_f16[phi->def.index])
+               continue;
+            bool ok = true;
+            nir_foreach_phi_src(psrc, phi) {
+               if (!is_f16_src(psrc->src.ssa, 0)) {
+                  ok = false;
+                  break;
+               }
+            }
+            if (ok) {
+               nir_foreach_use_including_if(src, &phi->def) {
+                  if (nir_src_is_if(src)) {
+                     ok = false;
+                     break;
+                  }
+                  nir_instr *ui = nir_src_use_instr(src);
+                  if (ui->type == nir_instr_type_phi) {
+                     nir_phi_instr *up = nir_instr_as_phi(ui);
+                     if (up->def.index >= n_defs || !phi_f16[up->def.index]) {
+                        ok = false;
+                        break;
+                     }
+                  } else if (ui->type == nir_instr_type_alu) {
+                     nir_alu_instr *ua = nir_instr_as_alu(ui);
+                     if (!is_f16_consumer_op(ua->op)) {
+                        ok = false;
+                        break;
+                     }
+                     if (is_f16_alu_op(ua->op) || ua->op == nir_op_f2f32)
+                        has_f16_op[phi->def.index] = true;
+                  } else {
+                     ok = false;
+                     break;
+                  }
+               }
+            }
+            if (!ok) {
+               phi_f16[phi->def.index] = false;
+               changed = true;
+            }
+         }
+      }
+   }
+
+   for (bool changed = true; changed; ) {
+      changed = false;
+      nir_foreach_block(block, impl) {
+         nir_foreach_phi(phi, block) {
+            if (phi->def.index >= n_defs || !phi_f16[phi->def.index])
+               continue;
+            if (!has_f16_op[phi->def.index]) {
+               nir_foreach_phi_src(psrc, phi) {
+                  nir_instr *si = nir_def_instr(psrc->src.ssa);
+                  if (si->type == nir_instr_type_phi && psrc->src.ssa->index < n_defs &&
+                      has_f16_op[psrc->src.ssa->index]) {
+                     has_f16_op[phi->def.index] = true;
+                     changed = true;
+                  } else if (si->type == nir_instr_type_alu &&
+                             is_f16_alu_op(nir_instr_as_alu(si)->op)) {
+                     has_f16_op[phi->def.index] = true;
+                     changed = true;
+                  }
+               }
+            }
+            if (has_f16_op[phi->def.index]) {
+               nir_foreach_phi_src(psrc, phi) {
+                  nir_instr *si = nir_def_instr(psrc->src.ssa);
+                  if (si->type == nir_instr_type_phi && psrc->src.ssa->index < n_defs &&
+                      phi_f16[psrc->src.ssa->index] && !has_f16_op[psrc->src.ssa->index]) {
+                     has_f16_op[psrc->src.ssa->index] = true;
+                     changed = true;
+                  }
+               }
+            }
+         }
+      }
+   }
+
    nir_foreach_block(block, impl) {
       nir_foreach_phi(phi, block) {
          if (phi->def.bit_size != 32 && phi->def.bit_size != 16)
             Refuse("phi with unsupported bit size");
-         Operand r = Fresh(phi->def.num_components);
-         quad_is_phi[r.quad] = true;
-         Define(&phi->def, r);
+         if (phi->def.index < n_defs && phi_f16[phi->def.index] && has_f16_op[phi->def.index]) {
+            Operand r = Fresh(2);
+            r.f16 = true;
+            r.swz = XYZW;
+            quad_is_phi[r.quad] = true;
+            Define(&phi->def, r);
+         } else {
+            Operand r = Fresh(phi->def.num_components);
+            quad_is_phi[r.quad] = true;
+            Define(&phi->def, r);
+         }
       }
    }
 }
@@ -9894,6 +10682,38 @@ Tx::EmitPhiCopies(nir_block *pred, nir_block *succ)
          continue;
       const unsigned n = phi->def.num_components;
       const Reg dst_base = V(&phi->def).op.reg;
+      if (V(&phi->def).op.f16) {
+         Operand v = Value16(match->src.ssa);
+         const uint8_t pmask = (n > 2) ? 0x3u : 0x1u;
+         const bool direct = v.f16 && v.mod == Mod::None && v.reg.bank != Bank::Const &&
+                             v.reg.bank != Bank::Internal &&
+                             v.swz[0] == Ch::X && (n < 2 || v.swz[1] == Ch::Y) &&
+                             (n < 3 || v.swz[2] == Ch::Z) && (n < 4 || v.swz[3] == Ch::W);
+         if (!direct) {
+            if (v.f16) {
+               Operand t = Fresh(2);
+               t.f16 = true;
+               t.swz = XYZW;
+               e.Vec16(VecOp::Add, {Pair(t.reg, 0), pmask}, Direct16(v), {Reg::C(0), XXXX});
+               v = t;
+               read_temps.push_back(v);
+            } else {
+               Operand h = ToF16(v, n);
+               if (h.quad < 0) {
+                  Operand t = Fresh(2);
+                  t.f16 = true;
+                  t.swz = XYZW;
+                  e.Vec16(VecOp::Add, {Pair(t.reg, 0), pmask}, Direct16(h), {Reg::C(0), XXXX});
+                  v = t;
+               } else {
+                  v = h;
+               }
+               read_temps.push_back(v);
+            }
+         }
+         entries.push_back({Pair(dst_base, 0), pmask, {Pair(v.reg, 0), XYZW, Mod::None}});
+         continue;
+      }
       Operand v = Value(match->src.ssa);
       if (v.mod != Mod::None) {
          v = Unmodified(v, n);
@@ -10320,7 +11140,7 @@ sgx_compile(struct nir_shader *s, const struct sgx_key *key,
       sgx_nir_inf_compares(s);
       const unsigned saved_num_images = sh->num_images;
       const unsigned saved_image_slot = sh->image_slot;
-      const unsigned sa_reserve = opts && opts->sa_reserve ? opts->sa_reserve : 16u;
+      const unsigned sa_reserve = opts && opts->sa_reserve ? opts->sa_reserve : 8u;
       for (int attempt = 0; attempt < 2; attempt++) {
          Tx tx{s, key, sh, sa_reserve};
 
@@ -10366,8 +11186,9 @@ sgx_compile(struct nir_shader *s, const struct sgx_key *key,
                                             "ubo", "ubolimit", "firstvertex", "firstinstance",
                                             "texarray", "texsize", "tex3d", "xfb", "texplane",
                                             "rt", "litbase", "attrib", "index", "ssbo",
-                                            "scratch", "texborder", "gsprims", "texmem"};
-         static_assert(ARRAY_SIZE(kinds) == SGX_SA_TEX_MEM + 1, "a name for each kind");
+                                            "scratch", "texborder", "gsprims", "texmem",
+                                            "uboword", "uniu8888", "unif16"};
+         static_assert(ARRAY_SIZE(kinds) == SGX_SA_UNIFORM_F16 + 1, "a name for each kind");
          size_t len = 0;
          FILE *f = open_memstream(&sh->disasm, &len);
 

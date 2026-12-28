@@ -191,6 +191,8 @@ psp2sgx_job_add_bo(struct psp2sgx_job *job, struct psp2sgx_bo *bo, bool write)
 {
    int i = find_bo(job, bo);
 
+   if (write)
+      bo->gpu_written = true;
    if (i >= 0) {
       if (write)
          ((uint8_t *)job->bo_flags.data)[i] = 1;

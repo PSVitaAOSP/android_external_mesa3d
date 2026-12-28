@@ -55,6 +55,7 @@ struct psp2sgx_prog_meta {
    uint8_t ssbo_slots;
    uint8_t reads_sample_pos;
    uint8_t xfb_buffers;
+   int16_t tint_uniform_slot;
    uint16_t xfb_stride[PIPE_MAX_SO_BUFFERS];
 };
 
@@ -65,7 +66,7 @@ prog_meta_cache_key(struct disk_cache *cache, const void *raw_nir, size_t raw_si
    struct blob b;
 
    blob_init(&b);
-   blob_write_bytes(&b, "sgx_meta_v1", 11);
+   blob_write_bytes(&b, "sgx_meta_v2", 11);
    blob_write_uint8(&b, stage);
    blob_write_bytes(&b, raw_nir, raw_size);
    disk_cache_compute_key(cache, b.data, b.size, ckey);
@@ -190,6 +191,7 @@ program_create(struct pipe_context *pctx, const struct pipe_shader_state *cso,
             prog->ssbo_slots = m->ssbo_slots;
             prog->reads_sample_pos = m->reads_sample_pos != 0;
             prog->xfb_buffers = m->xfb_buffers;
+            prog->tint_uniform_slot = m->tint_uniform_slot;
             memcpy(prog->xfb_stride, m->xfb_stride, sizeof(prog->xfb_stride));
             free(m);
             ralloc_free(nir);
@@ -210,6 +212,7 @@ program_create(struct pipe_context *pctx, const struct pipe_shader_state *cso,
        stage == SGX_STAGE_GEOMETRY)
       prog->nir_prepared = true;
    prog->ubo_slots = 1;
+   prog->tint_uniform_slot = -1;
    nir_foreach_block(block, nir_shader_get_entrypoint(nir)) {
       nir_foreach_instr(instr, block) {
          nir_tex_instr *tex;
@@ -261,6 +264,59 @@ program_create(struct pipe_context *pctx, const struct pipe_shader_state *cso,
             prog->tex3d_units |= 1u << tex->texture_index;
       }
    }
+   if (stage == SGX_STAGE_FRAGMENT && !nir->info.fs.uses_discard && !nir->info.writes_memory) {
+      nir_function_impl *impl = nir_shader_get_entrypoint(nir);
+
+      if (exec_list_length(&impl->body) == 1) {
+         nir_block *blk = nir_start_block(impl);
+         nir_intrinsic_instr *store = NULL;
+         unsigned num_stores = 0, num_tex = 0;
+
+         nir_foreach_instr(instr, blk) {
+            if (instr->type == nir_instr_type_tex) {
+               num_tex++;
+            } else if (instr->type == nir_instr_type_intrinsic) {
+               nir_intrinsic_instr *in = nir_instr_as_intrinsic(instr);
+               if (in->intrinsic == nir_intrinsic_store_output) {
+                  store = in;
+                  num_stores++;
+               }
+            }
+         }
+         if (num_stores == 1 && num_tex == 1 && store &&
+             nir_intrinsic_write_mask(store) == 0xf &&
+             store->num_components == 4 &&
+             (nir_intrinsic_io_semantics(store).location == FRAG_RESULT_COLOR ||
+              nir_intrinsic_io_semantics(store).location == FRAG_RESULT_DATA0)) {
+            nir_instr *src_i = nir_def_instr(store->src[0].ssa);
+            if (src_i->type == nir_instr_type_alu) {
+               nir_alu_instr *alu = nir_instr_as_alu(src_i);
+               if (alu->op == nir_op_fmul && alu->def.num_components == 4 &&
+                   alu->def.bit_size == 32) {
+                  for (unsigned side = 0; side < 2; side++) {
+                     nir_instr *ti = nir_def_instr(alu->src[side].src.ssa);
+                     nir_instr *ui = nir_def_instr(alu->src[1 - side].src.ssa);
+                     if (ti->type != nir_instr_type_tex || ui->type != nir_instr_type_intrinsic)
+                        continue;
+                     nir_intrinsic_instr *uin = nir_instr_as_intrinsic(ui);
+                     if (uin->intrinsic != nir_intrinsic_load_uniform ||
+                         uin->num_components != 4 || uin->def.bit_size != 32 ||
+                         !nir_src_is_const(uin->src[0]))
+                        continue;
+                     bool id_swz = true;
+                     for (unsigned c = 0; c < 4; c++)
+                        id_swz &= (alu->src[0].swizzle[c] == c && alu->src[1].swizzle[c] == c);
+                     if (!id_swz)
+                        continue;
+                     unsigned slot = nir_intrinsic_base(uin) + nir_src_as_uint(uin->src[0]);
+                     if (slot < 256)
+                        prog->tint_uniform_slot = (int16_t)slot;
+                  }
+               }
+            }
+         }
+      }
+   }
    if (nir->xfb_info) {
       for (unsigned b = 0; b < PIPE_MAX_SO_BUFFERS; b++) {
          if (nir->xfb_info->buffers_written & (1u << b)) {
@@ -291,6 +347,7 @@ program_create(struct pipe_context *pctx, const struct pipe_shader_state *cso,
          .ssbo_slots = prog->ssbo_slots,
          .reads_sample_pos = prog->reads_sample_pos ? 1 : 0,
          .xfb_buffers = prog->xfb_buffers,
+         .tint_uniform_slot = prog->tint_uniform_slot,
       };
       cache_key mkey;
 
@@ -514,7 +571,7 @@ dump_variant(const struct psp2sgx_program *prog, const struct nir_shader *nir,
 
 /* A compiled variant's flat form: everything the draws and the upload read,
  * without the debug listing. Bump the version when the layout changes. */
-#define SHADER_CACHE_VERSION 2
+#define SHADER_CACHE_VERSION 5
 
 static void
 shader_serialize(struct blob *b, const struct sgx_shader *sh)
@@ -557,9 +614,14 @@ shader_serialize(struct blob *b, const struct sgx_shader *sh)
    blob_write_uint32(b, sh->num_varyings);
    blob_write_uint32(b, sh->num_varying_words);
    blob_write_uint8(b, sh->writes_psiz);
+   blob_write_uint8(b, sh->num_pds_tex);
+   blob_write_uint32(b, sh->pds_varying_used_mask);
+   if (sh->num_pds_tex)
+      blob_write_bytes(b, sh->pds_tex, sh->num_pds_tex * sizeof(sh->pds_tex[0]));
    blob_write_uint32(b, (uint32_t)sh->pds_tex_unit);
    blob_write_uint8(b, sh->pds_tex_coord_read);
    blob_write_uint8(b, sh->pds_tex_f16);
+   blob_write_uint8(b, sh->pds_tex_raw);
    blob_write_uint32(b, sh->num_pa_issued);
    blob_write_uint8(b, sh->uses_kill);
    blob_write_uint8(b, sh->writes_depth);
@@ -639,9 +701,18 @@ shader_deserialize(const void *data, size_t size)
    sh->num_varyings = blob_read_uint32(&reader);
    sh->num_varying_words = blob_read_uint32(&reader);
    sh->writes_psiz = blob_read_uint8(&reader);
+   sh->num_pds_tex = blob_read_uint8(&reader);
+   sh->pds_varying_used_mask = blob_read_uint32(&reader);
+   if (sh->num_pds_tex > SGX_MAX_FS_PDS_TEX) {
+      free(sh);
+      return NULL;
+   }
+   if (sh->num_pds_tex)
+      blob_copy_bytes(&reader, sh->pds_tex, sh->num_pds_tex * sizeof(sh->pds_tex[0]));
    sh->pds_tex_unit = (int)blob_read_uint32(&reader);
    sh->pds_tex_coord_read = blob_read_uint8(&reader);
    sh->pds_tex_f16 = blob_read_uint8(&reader);
+   sh->pds_tex_raw = blob_read_uint8(&reader);
    sh->num_pa_issued = blob_read_uint32(&reader);
    sh->uses_kill = blob_read_uint8(&reader);
    sh->writes_depth = blob_read_uint8(&reader);

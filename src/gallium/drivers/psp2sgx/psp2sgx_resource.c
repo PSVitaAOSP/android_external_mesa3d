@@ -901,6 +901,8 @@ transfer_map(struct pipe_context *pctx, struct pipe_resource *prsc,
       psp2sgx_trace_end();
       if (!idle && (usage & PIPE_MAP_DONTBLOCK))
          return NULL;
+      if (idle && !(ctx->job && psp2sgx_job_uses_bo(ctx->job, rsc->bo, true)))
+         rsc->bo->gpu_written = false;
    }
    map = psp2sgx_bo_map(rsc->bo);
    if (!map)

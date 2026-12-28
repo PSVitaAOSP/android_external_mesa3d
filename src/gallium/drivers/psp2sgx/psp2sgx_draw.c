@@ -20,6 +20,7 @@
 #include "util/u_blitter.h"
 #include "util/format/u_format.h"
 #include "util/u_draw.h"
+#include "util/half_float.h"
 #include "util/u_inlines.h"
 #include "util/u_math.h"
 #include "util/u_pack_color.h"
@@ -179,10 +180,15 @@ tex_key(struct psp2sgx_context *ctx, const struct psp2sgx_program *prog, unsigne
             for (c = 0; c < 4; c++)
                key->tex.swizzle[unit][c] = (uint8_t)(sw[c] + 1);
          if (tf) {
+            const enum pipe_format vf =
+               psp2sgx_view_format(psp2sgx_resource(v->texture), v->format);
             key->tex.tex_kind[unit] = tf->kind;
-            if (util_format_is_unorm(psp2sgx_view_format(psp2sgx_resource(v->texture),
-                                                         v->format)))
+            if (util_format_is_unorm(vf))
                key->tex.tex_unorm |= 1u << unit;
+            if (identity && vf == PIPE_FORMAT_R8G8B8A8_UNORM &&
+                !(prog->shadow_units & (1u << unit)) &&
+                v->texture->nr_samples <= 1)
+               key->tex.tex_raw_u8888 |= 1u << unit;
          }
       }
       if (prog->shadow_units & (1u << unit)) {
@@ -196,6 +202,76 @@ tex_key(struct psp2sgx_context *ctx, const struct psp2sgx_program *prog, unsigne
    }
 }
 
+static uint16_t
+ubo_cpu_mask(const struct psp2sgx_context *ctx, unsigned stage, uint8_t ubo_slots)
+{
+   uint16_t mask = 0;
+   const unsigned limit = MIN2((unsigned)ubo_slots, (unsigned)SGX_MAX_UBOS);
+
+   for (unsigned slot = 1; slot < limit; slot++) {
+      const struct psp2sgx_constbuf *cb = &ctx->constbuf[stage][slot];
+
+      if (cb->user) {
+         mask |= 1u << slot;
+         continue;
+      }
+      if (!cb->buffer)
+         continue;
+      struct psp2sgx_bo *bo = psp2sgx_resource(cb->buffer)->bo;
+      if (bo->gpu_written || bo->shared)
+         continue;
+      bool aliased = false;
+      for (unsigned st = 0; st < 2 && !aliased; st++) {
+         for (unsigned i = 0; i < SGX_MAX_SSBOS; i++) {
+            if (ctx->ssbo[st][i].buffer == cb->buffer) {
+               aliased = true;
+               break;
+            }
+         }
+      }
+      for (unsigned i = 0; i < ctx->num_so_targets && !aliased; i++) {
+         if (ctx->so_targets[i] && ctx->so_targets[i]->buffer == cb->buffer)
+            aliased = true;
+      }
+      if (!aliased)
+         mask |= 1u << slot;
+   }
+   return mask;
+}
+
+static bool
+fs_tint_is_unorm(struct psp2sgx_context *ctx)
+{
+   if (!ctx->fs || ctx->fs->tint_uniform_slot < 0)
+      return false;
+   const struct psp2sgx_constbuf *cb = &ctx->constbuf[1][0];
+   const unsigned base = (unsigned)ctx->fs->tint_uniform_slot * 4u;
+   const float *consts = NULL;
+   unsigned num_consts = 0;
+
+   if (cb->user) {
+      consts = (const float *)((const char *)cb->user + cb->offset);
+      num_consts = cb->size / 4u;
+   } else if (cb->buffer) {
+      struct psp2sgx_bo *bo = psp2sgx_resource(cb->buffer)->bo;
+      if (bo->gpu_written)
+         return false;
+      char *map = psp2sgx_bo_map(bo);
+      if (map) {
+         consts = (const float *)(map + cb->offset);
+         num_consts = cb->size / 4u;
+      }
+   }
+   if (!consts || base + 4u > num_consts)
+      return false;
+   for (unsigned c = 0; c < 4u; c++) {
+      const float f = consts[base + c];
+      if (!(f >= 0.0f && f <= 1.0f))
+         return false;
+   }
+   return true;
+}
+
 static void
 vs_key(struct psp2sgx_context *ctx, struct sgx_key *key)
 {
@@ -204,6 +280,7 @@ vs_key(struct psp2sgx_context *ctx, struct sgx_key *key)
    memset(key, 0, sizeof(*key));
    key->stage = SGX_STAGE_VERTEX;
    key->robust = ctx->robust;
+   key->ubo_cpu_mask = ubo_cpu_mask(ctx, 0, ctx->vs->ubo_slots);
    for (i = 0; ctx->vtx && i < ctx->vtx->num; i++) {
       const struct util_format_description *desc =
          util_format_description(ctx->vtx->e[i].src_format);
@@ -321,6 +398,8 @@ fs_key(struct psp2sgx_context *ctx, struct sgx_key *key)
    memset(key, 0, sizeof(*key));
    key->stage = SGX_STAGE_FRAGMENT;
    key->robust = ctx->robust;
+   key->ubo_cpu_mask = ubo_cpu_mask(ctx, 1, ctx->fs->ubo_slots);
+   key->fs.tint_unorm = fs_tint_is_unorm(ctx);
    tex_key(ctx, ctx->fs, 1, key);
    key->fs.image_faces = image_faces(ctx, 1, ctx->fs->flat_images);
    u_foreach_bit(i, ctx->fs->formatless_images & BITFIELD_MASK(SGX_MAX_IMAGES))
@@ -463,12 +542,17 @@ static bool
 samples_texture(const struct psp2sgx_context *ctx, const struct sgx_shader *sh,
                 const struct pipe_resource *tex)
 {
-   for (unsigned i = 0; i <= sh->num_sa; i++) {
-      const int unit = i < sh->num_sa ? (sh->sa[i].kind == SGX_SA_SAMPLER ?
-                                         (int)((sh->sa[i].value & ~SGX_SA_FETCH) >> 2) : -1) :
-                                        sh->pds_tex_unit;
-
+   for (unsigned i = 0; i < sh->num_sa; i++) {
+      if (sh->sa[i].kind != SGX_SA_SAMPLER)
+         continue;
+      const int unit = (int)((sh->sa[i].value & ~SGX_SA_FETCH) >> 2);
       if (unit >= 0 && unit < SGX_MAX_SAMPLERS && ctx->views[1][unit] &&
+          ctx->views[1][unit]->texture == tex)
+         return true;
+   }
+   for (unsigned i = 0; i < sh->num_pds_tex; i++) {
+      const unsigned unit = sh->pds_tex[i].unit;
+      if (unit < SGX_MAX_SAMPLERS && ctx->views[1][unit] &&
           ctx->views[1][unit]->texture == tex)
          return true;
    }
@@ -678,6 +762,52 @@ build_sa(struct psp2sgx_context *ctx, struct psp2sgx_job *job,
             return 0;
          v.u -= 4;
          break;
+      case SGX_SA_UBO_WORD: {
+         const unsigned slot = w->value >> 12;
+         const unsigned byte_off = (w->value & 0xfffu) << 2;
+         const struct psp2sgx_constbuf *ucb =
+            slot < SGX_MAX_UBOS ? &ctx->constbuf[stage][slot] : NULL;
+
+         if (ucb && byte_off + 4u <= ucb->size) {
+            const char *base = NULL;
+
+            if (ucb->user) {
+               base = (const char *)ucb->user + ucb->offset;
+            } else if (ucb->buffer) {
+               char *map = psp2sgx_bo_map(psp2sgx_resource(ucb->buffer)->bo);
+
+               if (map && ucb->offset + byte_off + 4u <= ucb->buffer->width0)
+                  base = map + ucb->offset;
+            }
+            if (base)
+               memcpy(&v.u, base + byte_off, 4);
+         }
+         break;
+      }
+      case SGX_SA_UNIFORM_U8888: {
+         const unsigned base = w->value * 4u;
+         uint32_t packed = 0;
+
+         for (unsigned c = 0; c < 4u; c++) {
+            float f = (base + c < num_consts) ? consts[base + c] : 0.0f;
+
+            if (!(f > 0.0f))
+               f = 0.0f;
+            else if (f > 1.0f)
+               f = 1.0f;
+            packed |= (uint32_t)(f * 255.0f + 0.5f) << (8u * c);
+         }
+         v.u = packed;
+         break;
+      }
+      case SGX_SA_UNIFORM_F16: {
+         const unsigned base = (w->value >> 1) * 4u + (w->value & 1u) * 2u;
+         const float f0 = (base < num_consts) ? consts[base] : 0.0f;
+         const float f1 = (base + 1u < num_consts) ? consts[base + 1u] : 0.0f;
+         v.u = (uint32_t)_mesa_float_to_half(f0) |
+               ((uint32_t)_mesa_float_to_half(f1) << 16);
+         break;
+      }
       case SGX_SA_SCRATCH: {
          /* every instance's scratch, and a load's three words past the last */
          const uint32_t size = sh->scratch_bytes * SGX_SCRATCH_INSTANCES * SGX_SCRATCH_PIPES + 16;
@@ -2387,7 +2517,9 @@ draw_single(struct psp2sgx_context *ctx, const struct pipe_draw_info *info,
    const bool simple_vs = !gs && !ctx->tess_pass && !xfb && !ctx->xfb_stores && !stores &&
                           !ctx->vs->flat_images && !flat_prim(ctx, info);
    if (simple_vs && !(ctx->dirty & vs_key_dirty) &&
-       ctx->cached_vs_prog == ctx->vs && ctx->cached_vs_variant) {
+       ctx->cached_vs_prog == ctx->vs && ctx->cached_vs_variant &&
+       (ctx->vs->ubo_slots <= 1 ||
+        ctx->cached_vs_variant->key.ubo_cpu_mask == ubo_cpu_mask(ctx, 0, ctx->vs->ubo_slots))) {
       d.vs = ctx->cached_vs_variant;
    } else {
       vs_key(ctx, &key);
@@ -2489,7 +2621,11 @@ draw_single(struct psp2sgx_context *ctx, const struct pipe_draw_info *info,
       }
    }
    if (!(ctx->dirty & fs_key_dirty) && !ctx->fs->flat_images &&
-       ctx->cached_fs_prog == ctx->fs && ctx->cached_fs_variant) {
+       ctx->cached_fs_prog == ctx->fs && ctx->cached_fs_variant &&
+       (ctx->fs->ubo_slots <= 1 ||
+        ctx->cached_fs_variant->key.ubo_cpu_mask == ubo_cpu_mask(ctx, 1, ctx->fs->ubo_slots)) &&
+       (ctx->fs->tint_uniform_slot < 0 ||
+        ctx->cached_fs_variant->key.fs.tint_unorm == fs_tint_is_unorm(ctx))) {
       d.fs = ctx->cached_fs_variant;
    } else {
       fs_key(ctx, &key);
@@ -2621,10 +2757,15 @@ draw_single(struct psp2sgx_context *ctx, const struct pipe_draw_info *info,
    d.fs_sa_address = build_sa_images(ctx, job, d.fs->shader, 1, &d, 0);
    /* an image that could not be made (a texture's words, a full arena)
     * would be read from address 0 */
+   bool pds_tex_ok = true;
+   for (unsigned t = 0; t < d.fs->shader->num_pds_tex; t++) {
+      if (!texture_state(ctx, job, 1, d.fs->shader->pds_tex[t].unit, d.pds_tex[t], false)) {
+         pds_tex_ok = false;
+         break;
+      }
+   }
    if ((d.vs->shader->num_sa && !d.vs_sa_address) ||
-       (d.fs->shader->num_sa && !d.fs_sa_address) ||
-       (d.fs->shader->pds_tex_unit >= 0 &&
-        !texture_state(ctx, job, 1, (unsigned)d.fs->shader->pds_tex_unit, d.pds_tex, false))) {
+       (d.fs->shader->num_sa && !d.fs_sa_address) || !pds_tex_ok) {
       mesa_loge_once("psp2sgx: a draw's secondary attributes could not be made: dropped");
       return;
    }

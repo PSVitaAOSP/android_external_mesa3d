@@ -27,13 +27,16 @@
 #include "compiler/nir/nir_builder.h"
 #include "pipe/p_defines.h"
 #include "util/format/u_format.h"
+#include "util/half_float.h"
 #include "util/ralloc.h"
 #include "util/u_dynarray.h"
 
 #include "sgx_compiler.h"
 
 static const nir_shader_compiler_options sgx_options = {
-   /* a * b + c is one instruction (VMAD) */
+   /* a * b + c is one instruction (VMAD / VMAD2.F16) */
+   .float_mul_add16 = nir_float_muladd_support_has_ffma |
+                      nir_float_muladd_support_fuse,
    .float_mul_add32 = nir_float_muladd_support_has_ffma |
                       nir_float_muladd_support_fuse,
    .lower_fdiv = true,
@@ -60,7 +63,8 @@ static const nir_shader_compiler_options sgx_options = {
    .lower_unpack_unorm_4x8 = true,
    /* a varying every vertex writes the same stays interpolated: flat means
     * declared flat, which goes as 16-bit halves (split_flat_varyings) */
-   .io_options = nir_io_always_interpolate_convergent_fs_inputs,
+   .io_options = nir_io_always_interpolate_convergent_fs_inputs |
+                 nir_io_prefer_unpacked_fs_varyings,
    /* the integer forms the translation has: add, multiply, the bitwise
     * operations, shifts, tests; the rest from them */
    .lower_bitfield_extract = true,
@@ -1408,10 +1412,11 @@ optimize(nir_shader *s, bool gxp_mode)
            .skip_dont_flatten = true,
         }
       : (nir_opt_peephole_select_options){
-           .limit = ~0u,
-           .indirect_load_ok = true,
-           .expensive_alu_ok = true,
-           .discard_ok = true,
+           .limit = 12,
+           .indirect_load_ok = false,
+           .expensive_alu_ok = false,
+           .discard_ok = false,
+           .skip_dont_flatten = true,
         };
    bool progress;
 
@@ -2460,6 +2465,824 @@ widen_int16_div(nir_shader *s)
    return nir_shader_alu_pass(s, widen_int16_div_instr, nir_metadata_control_flow, NULL);
 }
 
+enum {
+   SGX_NIR_HAS_HALF_PACK = 1u << 0,
+   SGX_NIR_HAS_INTERP_AT = 1u << 1,
+   SGX_NIR_HAS_TEX       = 1u << 2,
+   SGX_NIR_HAS_TRIG      = 1u << 3,
+   SGX_NIR_HAS_FREXP     = 1u << 4,
+   SGX_NIR_HAS_FLRP      = 1u << 5,
+   SGX_NIR_HAS_IDIV      = 1u << 6,
+   SGX_NIR_HAS_INT16_DIV = 1u << 7,
+   SGX_NIR_HAS_UFIND_MSB = 1u << 8,
+};
+
+static uint32_t
+scan_nir_features(const nir_shader *s)
+{
+   uint32_t f = 0;
+
+   nir_foreach_function_impl(impl, s) {
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type == nir_instr_type_tex) {
+               f |= SGX_NIR_HAS_TEX;
+            } else if (instr->type == nir_instr_type_alu) {
+               const nir_alu_instr *alu = nir_instr_as_alu(instr);
+
+               switch (alu->op) {
+               case nir_op_pack_half_2x16:
+               case nir_op_unpack_half_2x16:
+               case nir_op_fquantize2f16:
+                  f |= SGX_NIR_HAS_HALF_PACK;
+                  break;
+               case nir_op_fsin:
+               case nir_op_fcos:
+                  f |= SGX_NIR_HAS_TRIG;
+                  break;
+               case nir_op_frexp_sig:
+               case nir_op_frexp_exp:
+                  f |= SGX_NIR_HAS_FREXP;
+                  break;
+               case nir_op_flrp:
+                  f |= SGX_NIR_HAS_FLRP;
+                  break;
+               case nir_op_idiv:
+               case nir_op_imod:
+               case nir_op_irem:
+               case nir_op_udiv:
+               case nir_op_umod:
+                  f |= SGX_NIR_HAS_IDIV;
+                  if (alu->def.bit_size == 16)
+                     f |= SGX_NIR_HAS_INT16_DIV;
+                  break;
+               case nir_op_ufind_msb:
+                  f |= SGX_NIR_HAS_UFIND_MSB;
+                  break;
+               default:
+                  break;
+               }
+            } else if (instr->type == nir_instr_type_intrinsic) {
+               const nir_intrinsic_instr *in = nir_instr_as_intrinsic(instr);
+
+               switch (in->intrinsic) {
+               case nir_intrinsic_interp_deref_at_centroid:
+               case nir_intrinsic_interp_deref_at_offset:
+               case nir_intrinsic_interp_deref_at_sample:
+                  f |= SGX_NIR_HAS_INTERP_AT;
+                  break;
+               case nir_intrinsic_load_deref: {
+                  const nir_variable *var =
+                     nir_deref_instr_get_variable(nir_src_as_deref(in->src[0]));
+                  if (var && var->data.mode == nir_var_shader_in && var->data.sample)
+                     f |= SGX_NIR_HAS_INTERP_AT;
+                  break;
+               }
+               default:
+                  break;
+               }
+            }
+         }
+      }
+   }
+   return f;
+}
+
+/* Check whether an intrinsic is pure/read-only (safe to hoist independent
+ * texture fetches across within the same basic block). */
+static bool
+is_pure_read_intrinsic(const nir_intrinsic_instr *in)
+{
+   switch (in->intrinsic) {
+   case nir_intrinsic_load_input:
+   case nir_intrinsic_load_interpolated_input:
+   case nir_intrinsic_load_uniform:
+   case nir_intrinsic_load_ubo:
+   case nir_intrinsic_load_constant:
+   case nir_intrinsic_load_push_constant:
+   case nir_intrinsic_load_barycentric_pixel:
+   case nir_intrinsic_load_barycentric_centroid:
+   case nir_intrinsic_load_barycentric_sample:
+   case nir_intrinsic_load_barycentric_at_offset:
+   case nir_intrinsic_load_barycentric_at_sample:
+   case nir_intrinsic_load_frag_coord:
+   case nir_intrinsic_load_front_face:
+   case nir_intrinsic_load_point_coord:
+   case nir_intrinsic_load_instance_id:
+   case nir_intrinsic_load_vertex_id:
+   case nir_intrinsic_load_sample_id:
+   case nir_intrinsic_load_sample_pos:
+   case nir_intrinsic_load_sample_mask_in:
+      return true;
+   default:
+      return false;
+   }
+}
+
+static bool
+is_batchable_tex(const nir_tex_instr *tex)
+{
+   return tex->op == nir_texop_tex &&
+          (tex->sampler_dim == GLSL_SAMPLER_DIM_2D ||
+           tex->sampler_dim == GLSL_SAMPLER_DIM_EXTERNAL) &&
+          !tex->is_array && !tex->is_shadow && tex->num_srcs > 0;
+}
+
+static bool
+def_before_anchor(const nir_def *def, const nir_block *block, unsigned anchor_idx)
+{
+   const nir_instr *di = nir_def_instr(def);
+   return di->block != block || di->index < anchor_idx;
+}
+
+/* Batch up to 4 independent plain 2D texture reads within the same basic block
+ * so the backend issues their SMP2D instructions back-to-back under a single
+ * WDF instead of stalling on each texture read serially. */
+static bool
+batch_independent_tex(nir_shader *s)
+{
+   if (s->info.stage != MESA_SHADER_FRAGMENT)
+      return false;
+   bool progress = false;
+   nir_function_impl *impl = nir_shader_get_entrypoint(s);
+   if (!impl)
+      return false;
+
+   nir_foreach_block(block, impl) {
+      unsigned idx = 1;
+      nir_foreach_instr(instr, block)
+         instr->index = idx++;
+
+      nir_instr *cur = nir_block_first_instr(block);
+      while (cur) {
+         if (cur->type != nir_instr_type_tex || !is_batchable_tex(nir_instr_as_tex(cur))) {
+            cur = nir_instr_next(cur);
+            continue;
+         }
+         nir_instr *anchor = cur;
+         const unsigned anchor_idx = anchor->index;
+         nir_instr *last_batched = anchor;
+         unsigned batched = 1;
+
+         nir_instr *scan = nir_instr_next(anchor);
+         while (scan && batched < 4) {
+            nir_instr *next = nir_instr_next(scan);
+            if (scan->type == nir_instr_type_call || scan->type == nir_instr_type_jump ||
+                scan->type == nir_instr_type_phi)
+               break;
+            if (scan->type == nir_instr_type_intrinsic &&
+                !is_pure_read_intrinsic(nir_instr_as_intrinsic(scan)))
+               break;
+            if (scan->type == nir_instr_type_tex) {
+               nir_tex_instr *cand = nir_instr_as_tex(scan);
+               if (!is_batchable_tex(cand))
+                  break;
+               bool ok = true;
+               nir_instr *coord_moves[4];
+               unsigned num_coord_moves = 0;
+               for (unsigned si = 0; si < cand->num_srcs && ok; si++) {
+                  nir_def *sd = cand->src[si].src.ssa;
+                  if (def_before_anchor(sd, block, anchor_idx))
+                     continue;
+                  nir_instr *sdi = nir_def_instr(sd);
+                  if (sdi->block == block && sdi->type == nir_instr_type_alu &&
+                      num_coord_moves < 4) {
+                     nir_alu_instr *ca = nir_instr_as_alu(sdi);
+                     if (ca->op == nir_op_vec2 || ca->op == nir_op_vec3 ||
+                         ca->op == nir_op_vec4 || ca->op == nir_op_mov) {
+                        bool ca_ok = true;
+                        for (unsigned k = 0; k < nir_op_infos[ca->op].num_inputs; k++) {
+                           if (!def_before_anchor(ca->src[k].src.ssa, block, anchor_idx)) {
+                              ca_ok = false;
+                              break;
+                           }
+                        }
+                        if (ca_ok) {
+                           bool dup = false;
+                           for (unsigned m = 0; m < num_coord_moves; m++)
+                              dup |= (coord_moves[m] == sdi);
+                           if (!dup)
+                              coord_moves[num_coord_moves++] = sdi;
+                           continue;
+                        }
+                     }
+                  }
+                  ok = false;
+               }
+               if (ok) {
+                  if (scan != nir_instr_next(last_batched)) {
+                     for (unsigned m = 0; m < num_coord_moves; m++) {
+                        nir_instr_move(nir_before_instr(anchor), coord_moves[m]);
+                        coord_moves[m]->index = anchor_idx - 1;
+                     }
+                     nir_instr_move(nir_after_instr(last_batched), scan);
+                     progress = true;
+                  }
+                  last_batched = scan;
+                  batched++;
+               }
+            }
+            scan = next;
+         }
+         cur = nir_instr_next(last_batched);
+      }
+   }
+   if (progress)
+      nir_progress(true, impl, nir_metadata_control_flow);
+   return progress;
+}
+
+/* Vectorize 16-bit vec2/3/4(f2f16*(base.c0), f2f16*(base.c1), ...) into a
+ * single multi-component f2f16* on base so the backend emits one PackF16
+ * (or zero ops for an already-F16 PDS texel) instead of per-component scalar
+ * F32->F16->F32->F16 round-trips. */
+static bool
+vectorize_f2f16_vec_instr(nir_builder *b, nir_alu_instr *alu, void *data)
+{
+   (void)data;
+   if (alu->def.bit_size != 16)
+      return false;
+   if (alu->op != nir_op_vec2 && alu->op != nir_op_vec3 && alu->op != nir_op_vec4)
+      return false;
+
+   const unsigned n = alu->def.num_components;
+   nir_op fop = nir_num_opcodes;
+   nir_def *base = NULL;
+   unsigned fp_ctrl = 0;
+   unsigned count = 0;
+   uint8_t base_swz[4] = { 0, 0, 0, 0 };
+   int8_t lane_pos[4] = { -1, -1, -1, -1 };
+
+   for (unsigned i = 0; i < n; i++) {
+      nir_instr *si = nir_def_instr(alu->src[i].src.ssa);
+      if (si->type != nir_instr_type_alu)
+         continue;
+      nir_alu_instr *sa = nir_instr_as_alu(si);
+      if (sa->def.num_components != 1)
+         continue;
+      if (sa->op != nir_op_f2f16 && sa->op != nir_op_f2f16_rtne &&
+          sa->op != nir_op_f2f16_rtz)
+         continue;
+      if (sa->src[0].src.ssa->bit_size != 32)
+         continue;
+      nir_def *src_def = sa->src[0].src.ssa;
+      uint8_t src_ch = sa->src[0].swizzle[alu->src[i].swizzle[0]];
+      if (!base) {
+         base = src_def;
+         fop = sa->op;
+         fp_ctrl = sa->fp_math_ctrl;
+      } else if (src_def != base || sa->op != fop || sa->fp_math_ctrl != fp_ctrl) {
+         continue;
+      }
+      lane_pos[i] = (int8_t)count;
+      base_swz[count++] = src_ch;
+   }
+   if (count < 2)
+      return false;
+
+   b->cursor = nir_before_instr(&alu->instr);
+   nir_alu_instr *vec_f = nir_alu_instr_create(b->shader, fop);
+   vec_f->fp_math_ctrl = fp_ctrl;
+   nir_def_init(&vec_f->instr, &vec_f->def, count, 16);
+   vec_f->src[0].src = nir_src_for_ssa(base);
+   for (unsigned c = 0; c < count; c++)
+      vec_f->src[0].swizzle[c] = base_swz[c];
+   nir_builder_instr_insert(b, &vec_f->instr);
+
+   if (count == n) {
+      nir_def_rewrite_uses(&alu->def, &vec_f->def);
+      nir_instr_remove(&alu->instr);
+      return true;
+   }
+   for (unsigned i = 0; i < n; i++) {
+      if (lane_pos[i] >= 0) {
+         nir_src_rewrite(&alu->src[i].src, &vec_f->def);
+         alu->src[i].swizzle[0] = (uint8_t)lane_pos[i];
+      }
+   }
+   return true;
+}
+
+static bool
+vectorize_f2f16_vec(nir_shader *s)
+{
+   return nir_shader_alu_pass(s, vectorize_f2f16_vec_instr, nir_metadata_control_flow, NULL);
+}
+
+static bool
+is_exact_f16_bits(uint32_t u)
+{
+   float f;
+   memcpy(&f, &u, sizeof(f));
+   uint16_t h = _mesa_float_to_half(f);
+   float back = _mesa_half_to_float(h);
+   uint32_t bu;
+   memcpy(&bu, &back, sizeof(bu));
+   return bu == u;
+}
+
+static bool
+is_narrowable_f16_comp(nir_def *d, unsigned comp, const bool *cand_phi, unsigned depth)
+{
+   if (depth > 4)
+      return false;
+   nir_instr *in = nir_def_instr(d);
+   switch (in->type) {
+   case nir_instr_type_undef:
+      return true;
+   case nir_instr_type_load_const: {
+      nir_load_const_instr *lc = nir_instr_as_load_const(in);
+      return comp < lc->def.num_components && is_exact_f16_bits(lc->value[comp].u32);
+   }
+   case nir_instr_type_phi:
+      return cand_phi[d->index];
+   case nir_instr_type_alu: {
+      nir_alu_instr *alu = nir_instr_as_alu(in);
+      if (alu->op == nir_op_f2f32)
+         return alu->src[0].src.ssa->bit_size == 16;
+      if (alu->op == nir_op_mov)
+         return is_narrowable_f16_comp(alu->src[0].src.ssa, alu->src[0].swizzle[comp],
+                                       cand_phi, depth + 1);
+      if (alu->op == nir_op_vec2 || alu->op == nir_op_vec3 || alu->op == nir_op_vec4)
+         return comp < alu->def.num_components &&
+                is_narrowable_f16_comp(alu->src[comp].src.ssa, alu->src[comp].swizzle[0],
+                                       cand_phi, depth + 1);
+      return false;
+   }
+   default:
+      return false;
+   }
+}
+
+static nir_def *
+extract_narrowed_f16_comp(nir_builder *b, nir_def *d, unsigned comp, const bool *cand_phi)
+{
+   nir_instr *in = nir_def_instr(d);
+   switch (in->type) {
+   case nir_instr_type_undef:
+      return nir_undef(b, 1, 16);
+   case nir_instr_type_load_const: {
+      nir_load_const_instr *lc = nir_instr_as_load_const(in);
+      float f;
+      memcpy(&f, &lc->value[comp].u32, sizeof(f));
+      return nir_imm_intN_t(b, _mesa_float_to_half(f), 16);
+   }
+   case nir_instr_type_phi:
+      assert(cand_phi[d->index]);
+      return nir_channel(b, d, comp);
+   case nir_instr_type_alu: {
+      nir_alu_instr *alu = nir_instr_as_alu(in);
+      if (alu->op == nir_op_f2f32)
+         return nir_channel(b, alu->src[0].src.ssa, alu->src[0].swizzle[comp]);
+      if (alu->op == nir_op_mov)
+         return extract_narrowed_f16_comp(b, alu->src[0].src.ssa,
+                                          alu->src[0].swizzle[comp], cand_phi);
+      if (alu->op == nir_op_vec2 || alu->op == nir_op_vec3 || alu->op == nir_op_vec4)
+         return extract_narrowed_f16_comp(b, alu->src[comp].src.ssa,
+                                          alu->src[comp].swizzle[0], cand_phi);
+      UNREACHABLE("unexpected alu in narrow_f16_phis");
+   }
+   default:
+      UNREACHABLE("unexpected instr in narrow_f16_phis");
+   }
+}
+
+/* Narrow 32-bit phis whose every incoming lane is f2f32(16-bit) or an exact-FP16
+ * constant (e.g. 0.0 / 1.0) and that feed at least one f2f16 consumer (directly or
+ * through a chain of narrowed phis), eliminating per-branch F16<->F32 round-trips. */
+static bool
+narrow_f16_phis(nir_shader *s)
+{
+   nir_function_impl *impl = nir_shader_get_entrypoint(s);
+   nir_index_ssa_defs(impl);
+   const unsigned n_defs = impl->ssa_alloc;
+   if (n_defs == 0)
+      return false;
+
+   bool *cand = calloc(n_defs, sizeof(bool));
+   bool *useful = calloc(n_defs, sizeof(bool));
+   if (!cand || !useful) {
+      free(cand);
+      free(useful);
+      return false;
+   }
+
+   bool any_cand = false;
+   nir_foreach_block(block, impl) {
+      nir_foreach_phi(phi, block) {
+         if (phi->def.bit_size == 32 && phi->def.num_components <= 4) {
+            cand[phi->def.index] = true;
+            any_cand = true;
+         }
+      }
+   }
+   if (!any_cand) {
+      free(cand);
+      free(useful);
+      return false;
+   }
+
+   for (bool changed = true; changed; ) {
+      changed = false;
+      nir_foreach_block(block, impl) {
+         nir_foreach_phi(phi, block) {
+            if (!cand[phi->def.index])
+               continue;
+            const unsigned n = phi->def.num_components;
+            bool ok = true;
+            nir_foreach_phi_src(psrc, phi) {
+               for (unsigned c = 0; c < n && ok; c++) {
+                  if (!is_narrowable_f16_comp(psrc->src.ssa, c, cand, 0))
+                     ok = false;
+               }
+               if (!ok)
+                  break;
+            }
+            if (!ok) {
+               cand[phi->def.index] = false;
+               changed = true;
+            }
+         }
+      }
+   }
+
+   /* Only narrow phis that actually avoid an f2f16 conversion (either directly
+    * or along a phi chain that feeds an f2f16). */
+   nir_foreach_block(block, impl) {
+      nir_foreach_phi(phi, block) {
+         if (!cand[phi->def.index])
+            continue;
+         nir_foreach_use(src, &phi->def) {
+            nir_instr *ui = nir_src_use_instr(src);
+            if (ui->type == nir_instr_type_alu) {
+               nir_op op = nir_instr_as_alu(ui)->op;
+               if (op == nir_op_f2f16 || op == nir_op_f2f16_rtne || op == nir_op_f2f16_rtz) {
+                  useful[phi->def.index] = true;
+                  break;
+               }
+            }
+         }
+      }
+   }
+   for (bool changed = true; changed; ) {
+      changed = false;
+      nir_foreach_block(block, impl) {
+         nir_foreach_phi(phi, block) {
+            if (!cand[phi->def.index] || !useful[phi->def.index])
+               continue;
+            const unsigned n = phi->def.num_components;
+            nir_foreach_phi_src(psrc, phi) {
+               /* Mark any cand phi reachable through mov/vec from a useful phi. */
+               nir_def *stack[16];
+               unsigned sp = 0;
+               stack[sp++] = psrc->src.ssa;
+               while (sp > 0) {
+                  nir_def *sd = stack[--sp];
+                  nir_instr *si = nir_def_instr(sd);
+                  if (si->type == nir_instr_type_phi) {
+                     if (sd->index < n_defs && cand[sd->index] && !useful[sd->index]) {
+                        useful[sd->index] = true;
+                        changed = true;
+                     }
+                  } else if (si->type == nir_instr_type_alu) {
+                     nir_alu_instr *sa = nir_instr_as_alu(si);
+                     if (sa->op == nir_op_mov && sp < 16) {
+                        stack[sp++] = sa->src[0].src.ssa;
+                     } else if (sa->op == nir_op_vec2 || sa->op == nir_op_vec3 ||
+                                sa->op == nir_op_vec4) {
+                        unsigned nsrc = nir_op_infos[sa->op].num_inputs;
+                        for (unsigned k = 0; k < nsrc && sp < 16; k++)
+                           stack[sp++] = sa->src[k].src.ssa;
+                     }
+                  }
+               }
+               (void)n;
+            }
+         }
+      }
+      nir_foreach_block(block, impl) {
+         nir_foreach_phi(phi, block) {
+            if (!cand[phi->def.index] || useful[phi->def.index])
+               continue;
+            nir_foreach_phi_src(psrc, phi) {
+               nir_def *sd = psrc->src.ssa;
+               if (nir_def_instr(sd)->type == nir_instr_type_phi &&
+                   sd->index < n_defs && useful[sd->index]) {
+                  useful[phi->def.index] = true;
+                  changed = true;
+                  break;
+               }
+            }
+         }
+      }
+   }
+
+   bool progress = false;
+   for (unsigned i = 0; i < n_defs; i++) {
+      if (cand[i] && !useful[i])
+         cand[i] = false;
+      if (cand[i])
+         progress = true;
+   }
+   if (!progress) {
+      free(cand);
+      free(useful);
+      return false;
+   }
+
+   /* Step 1: flip all narrowed phi defs to 16-bit. */
+   nir_foreach_block(block, impl) {
+      nir_foreach_phi(phi, block) {
+         if (cand[phi->def.index])
+            phi->def.bit_size = 16;
+      }
+   }
+
+   nir_builder b = nir_builder_create(impl);
+
+   /* Step 2: rewrite each narrowed phi's incoming edges to 16-bit. */
+   nir_foreach_block(block, impl) {
+      nir_foreach_phi(phi, block) {
+         if (!cand[phi->def.index])
+            continue;
+         const unsigned n = phi->def.num_components;
+         nir_foreach_phi_src(psrc, phi) {
+            nir_def *orig = psrc->src.ssa;
+            if (nir_def_instr(orig)->type == nir_instr_type_phi &&
+                cand[orig->index] && orig->num_components == n)
+               continue;
+            b.cursor = nir_after_block_before_jump(psrc->pred);
+            nir_def *lanes[4];
+            for (unsigned c = 0; c < n; c++)
+               lanes[c] = extract_narrowed_f16_comp(&b, orig, c, cand);
+            nir_def *v16 = (n == 1) ? lanes[0] : nir_vec(&b, lanes, n);
+            nir_src_rewrite(&psrc->src, v16);
+         }
+      }
+   }
+
+   /* Step 3: rewrite uses of narrowed phis (f2f16 -> mov, other 32-bit -> f2f32). */
+   nir_foreach_block(block, impl) {
+      nir_foreach_phi(phi, block) {
+         if (!cand[phi->def.index])
+            continue;
+         nir_def *widened = NULL;
+         nir_foreach_use_including_if_safe(src, &phi->def) {
+            if (nir_src_is_if(src))
+               continue;
+            nir_instr *ui = nir_src_use_instr(src);
+            if (widened && ui == nir_def_instr(widened))
+               continue;
+            if (ui->type == nir_instr_type_phi &&
+                nir_instr_as_phi(ui)->def.index < n_defs &&
+                cand[nir_instr_as_phi(ui)->def.index])
+               continue;
+            if (ui->type == nir_instr_type_alu) {
+               nir_alu_instr *alu = nir_instr_as_alu(ui);
+               if ((alu->op == nir_op_f2f16 || alu->op == nir_op_f2f16_rtne ||
+                    alu->op == nir_op_f2f16_rtz) &&
+                   alu->src[0].src.ssa == &phi->def) {
+                  alu->op = nir_op_mov;
+                  continue;
+               }
+               /* Already 16-bit consumer (e.g. our newly built nir_vec for another phi). */
+               if (alu->def.bit_size == 16 &&
+                   (alu->op == nir_op_mov || alu->op == nir_op_vec2 ||
+                    alu->op == nir_op_vec3 || alu->op == nir_op_vec4))
+                  continue;
+            }
+            if (!widened) {
+               b.cursor = nir_after_phis(block);
+               widened = nir_f2f32(&b, &phi->def);
+            }
+            nir_src_rewrite(src, widened);
+         }
+      }
+   }
+
+   free(cand);
+   free(useful);
+   return nir_progress(true, impl, nir_metadata_control_flow);
+}
+
+/* Trace a single channel of a phi incoming value through mov/vec to a constant
+ * or another phi. Returns false if the channel is non-constant/unknown. */
+static bool
+trace_phi_channel(nir_def *d, unsigned comp, unsigned depth,
+                  bool *is_const, uint64_t *val,
+                  nir_phi_instr **out_phi, unsigned *out_ch)
+{
+   if (depth > 16 || comp >= d->num_components)
+      return false;
+   nir_instr *in = nir_def_instr(d);
+   switch (in->type) {
+   case nir_instr_type_load_const: {
+      nir_load_const_instr *lc = nir_instr_as_load_const(in);
+      *is_const = true;
+      *val = d->bit_size == 16 ? lc->value[comp].u16 : lc->value[comp].u32;
+      return true;
+   }
+   case nir_instr_type_phi:
+      *is_const = false;
+      *out_phi = nir_instr_as_phi(in);
+      *out_ch = comp;
+      return true;
+   case nir_instr_type_alu: {
+      nir_alu_instr *alu = nir_instr_as_alu(in);
+      if (alu->op == nir_op_mov)
+         return trace_phi_channel(alu->src[0].src.ssa, alu->src[0].swizzle[comp],
+                                  depth + 1, is_const, val, out_phi, out_ch);
+      if (alu->op == nir_op_vec2 || alu->op == nir_op_vec3 || alu->op == nir_op_vec4)
+         return trace_phi_channel(alu->src[comp].src.ssa, alu->src[comp].swizzle[0],
+                                  depth + 1, is_const, val, out_phi, out_ch);
+      return false;
+   }
+   default:
+      return false;
+   }
+}
+
+/* Replace phi vector channels that are provably constant across every branch
+ * (e.g. a vec4 color accumulator whose .w stays 1.0 across unrolled light ifs)
+ * so nir_opt_shrink_vectors can narrow vec4 phis to vec3 and eliminate vec4 rebuilds. */
+static bool
+opt_const_phi_channels(nir_shader *s)
+{
+   nir_function_impl *impl = nir_shader_get_entrypoint(s);
+   nir_index_ssa_defs(impl);
+   const unsigned n_defs = impl->ssa_alloc;
+   if (n_defs == 0)
+      return false;
+
+   uint8_t *state = calloc((size_t)n_defs * 4, sizeof(uint8_t)); /* 0=undef, 1=const, 2=varying */
+   uint64_t *cval = calloc((size_t)n_defs * 4, sizeof(uint64_t));
+   if (!state || !cval) {
+      free(state);
+      free(cval);
+      return false;
+   }
+
+   bool any_vec_phi = false;
+   nir_foreach_block(block, impl) {
+      nir_foreach_phi(phi, block) {
+         if (phi->def.num_components > 1 && phi->def.num_components <= 4 &&
+             (phi->def.bit_size == 16 || phi->def.bit_size == 32))
+            any_vec_phi = true;
+      }
+   }
+   if (!any_vec_phi) {
+      free(state);
+      free(cval);
+      return false;
+   }
+
+   for (bool changed = true; changed; ) {
+      changed = false;
+      nir_foreach_block(block, impl) {
+         nir_foreach_phi(phi, block) {
+            const unsigned n = phi->def.num_components;
+            if (n <= 1 || n > 4 || (phi->def.bit_size != 16 && phi->def.bit_size != 32))
+               continue;
+            const unsigned base = phi->def.index * 4;
+            for (unsigned c = 0; c < n; c++) {
+               if (state[base + c] == 2)
+                  continue;
+               nir_foreach_phi_src(psrc, phi) {
+                  bool is_const = false;
+                  uint64_t val = 0;
+                  nir_phi_instr *ophi = NULL;
+                  unsigned och = 0;
+                  if (!trace_phi_channel(psrc->src.ssa, c, 0, &is_const, &val, &ophi, &och)) {
+                     state[base + c] = 2;
+                     changed = true;
+                     break;
+                  }
+                  if (is_const) {
+                     if (state[base + c] == 0) {
+                        state[base + c] = 1;
+                        cval[base + c] = val;
+                        changed = true;
+                     } else if (cval[base + c] != val) {
+                        state[base + c] = 2;
+                        changed = true;
+                        break;
+                     }
+                  } else {
+                     if (ophi->def.index >= n_defs || ophi->def.bit_size != phi->def.bit_size ||
+                         och >= 4) {
+                        state[base + c] = 2;
+                        changed = true;
+                        break;
+                     }
+                     const uint8_t s2 = state[ophi->def.index * 4 + och];
+                     const uint64_t v2 = cval[ophi->def.index * 4 + och];
+                     if (s2 == 2) {
+                        state[base + c] = 2;
+                        changed = true;
+                        break;
+                     } else if (s2 == 1) {
+                        if (state[base + c] == 0) {
+                           state[base + c] = 1;
+                           cval[base + c] = v2;
+                           changed = true;
+                        } else if (cval[base + c] != v2) {
+                           state[base + c] = 2;
+                           changed = true;
+                           break;
+                        }
+                     }
+                  }
+               }
+            }
+         }
+      }
+   }
+
+   bool progress = false;
+   nir_builder b = nir_builder_create(impl);
+   nir_foreach_block(block, impl) {
+      nir_foreach_phi(phi, block) {
+         const unsigned n = phi->def.num_components;
+         if (n <= 1 || n > 4 || (phi->def.bit_size != 16 && phi->def.bit_size != 32))
+            continue;
+         if (phi->def.index >= n_defs)
+            continue;
+         const unsigned base = phi->def.index * 4;
+         uint8_t const_mask = 0;
+         for (unsigned c = 0; c < n; c++) {
+            if (state[base + c] == 1)
+               const_mask |= (1u << c);
+         }
+         if (!const_mask)
+            continue;
+         /* Only rewrite if some consumer actually reads at least one constant channel. */
+         nir_component_mask_t read_mask = nir_def_components_read(&phi->def);
+         if ((read_mask & const_mask) == 0)
+            continue;
+
+         b.cursor = nir_after_phis(block);
+         nir_def *lanes[4];
+         nir_instr *created[4] = { NULL, NULL, NULL, NULL };
+         for (unsigned c = 0; c < n; c++) {
+            if (const_mask & (1u << c)) {
+               lanes[c] = nir_imm_intN_t(&b, cval[base + c], phi->def.bit_size);
+            } else {
+               lanes[c] = nir_channel(&b, &phi->def, c);
+               created[c] = nir_def_instr(lanes[c]);
+            }
+         }
+         nir_def *repl = nir_vec(&b, lanes, n);
+         nir_foreach_use_including_if_safe(src, &phi->def) {
+            if (!nir_src_is_if(src)) {
+               nir_instr *ui = nir_src_use_instr(src);
+               bool is_ours = false;
+               for (unsigned c = 0; c < n; c++) {
+                  if (ui == created[c])
+                     is_ours = true;
+               }
+               if (is_ours)
+                  continue;
+            }
+            nir_src_rewrite(src, repl);
+         }
+         progress = true;
+      }
+   }
+
+   free(state);
+   free(cval);
+   return nir_progress(progress, impl, nir_metadata_control_flow);
+}
+
+/* Promote small 32-bit constant local arrays (<= 128 B total) into s->constant_data
+ * so the backend can serve dynamic lookups from index1-addressed SA registers. */
+static bool
+can_opt_small_constants(const nir_shader *s)
+{
+   if (s->constant_data_size > 0)
+      return false;
+   nir_function_impl *impl = nir_shader_get_entrypoint(s);
+   if (!impl)
+      return false;
+   unsigned total = 0;
+   bool any = false;
+   nir_foreach_function_temp_variable(var, impl) {
+      unsigned sz = 0, align = 0;
+      glsl_get_natural_size_align_bytes(var->type, &sz, &align);
+      if (sz < 16)
+         continue;
+      if (!glsl_type_is_array(var->type))
+         continue;
+      if (glsl_get_bit_size(glsl_without_array(var->type)) != 32 || (sz & 3u) != 0)
+         return false;
+      total += sz;
+      any = true;
+      if (total > 128)
+         return false;
+   }
+   return any;
+}
+
 static void
 prepare(nir_shader *s, bool outputs_at_end, bool gxp_mode)
 {
@@ -2479,8 +3302,11 @@ prepare(nir_shader *s, bool outputs_at_end, bool gxp_mode)
    NIR_PASS(_, s, nir_lower_global_vars_to_local);
    NIR_PASS(_, s, nir_lower_reg_intrinsics_to_ssa);
    NIR_PASS(_, s, nir_lower_continue_constructs);
-   NIR_PASS(_, s, lower_half_packing);
-   if (s->info.stage == MESA_SHADER_FRAGMENT)
+
+   const uint32_t f1 = scan_nir_features(s);
+   if (f1 & SGX_NIR_HAS_HALF_PACK)
+      NIR_PASS(_, s, lower_half_packing);
+   if (s->info.stage == MESA_SHADER_FRAGMENT && (f1 & SGX_NIR_HAS_INTERP_AT))
       NIR_PASS(_, s, nir_shader_intrinsics_pass, lower_interp_at, nir_metadata_control_flow, NULL);
    if (!gxp_mode)
       NIR_PASS(_, s, split_flat_varyings);
@@ -2498,19 +3324,24 @@ prepare(nir_shader *s, bool outputs_at_end, bool gxp_mode)
             type_size_vec4, (nir_lower_io_options)0);
    /* texture and sampler derefs to indices (tgsi_to_nir without a screen
     * keeps derefs) */
-   NIR_PASS(_, s, nir_lower_samplers);
+   if (f1 & SGX_NIR_HAS_TEX)
+      NIR_PASS(_, s, nir_lower_samplers);
    NIR_PASS(_, s, nir_opt_copy_prop);
    NIR_PASS(_, s, nir_opt_constant_folding);
    if (s->info.stage == MESA_SHADER_FRAGMENT)
       NIR_PASS(_, s, whole_varyings);
    NIR_PASS(_, s, nir_shader_instructions_pass, index_ladder, nir_metadata_none, NULL);
-   NIR_PASS(_, s, nir_lower_tex, &tex);
-   NIR_PASS(_, s, nir_shader_tex_pass, lower_offset_fetch, nir_metadata_control_flow, NULL);
-   NIR_PASS(_, s, nir_shader_tex_pass, round_layer, nir_metadata_control_flow, NULL);
-   NIR_PASS(_, s, lower_trig);
+   if (f1 & SGX_NIR_HAS_TEX) {
+      NIR_PASS(_, s, nir_lower_tex, &tex);
+      NIR_PASS(_, s, nir_shader_tex_pass, lower_offset_fetch, nir_metadata_control_flow, NULL);
+      NIR_PASS(_, s, nir_shader_tex_pass, round_layer, nir_metadata_control_flow, NULL);
+   }
+   if (f1 & SGX_NIR_HAS_TRIG)
+      NIR_PASS(_, s, lower_trig);
    /* frexp's significand and exponent from the float's bits (the backend has no op of its own:
     * ga25, every frexp draw dropped) */
-   NIR_PASS(_, s, nir_lower_frexp);
+   if (f1 & SGX_NIR_HAS_FREXP)
+      NIR_PASS(_, s, nir_lower_frexp);
    /* a fragment's memory writes: none from a helper instance or after a discard, which
     * takes effect at the program's end (sgx_vec.cpp): every kill a demote, each write under
     * !is_helper_invocation, that the helper flag or a demote so far */
@@ -2520,17 +3351,26 @@ prepare(nir_shader *s, bool outputs_at_end, bool gxp_mode)
       NIR_PASS(_, s, nir_lower_is_helper_invocation);
    }
    /* flrp is a pass of its own now, not nir_opt_algebraic's */
-   NIR_PASS(_, s, nir_lower_flrp, 32 | 16, false);
+   if (f1 & SGX_NIR_HAS_FLRP)
+      NIR_PASS(_, s, nir_lower_flrp, 32 | 16, false);
    s->info.flrp_lowered = true;
+   if (!gxp_mode && can_opt_small_constants(s))
+      NIR_PASS(_, s, nir_opt_large_constants, glsl_get_natural_size_align_bytes, 16);
    optimize(s, gxp_mode);
-   NIR_PASS(_, s, fold_io_offsets);
+   bool post_opt = false;
+   NIR_PASS(post_opt, s, fold_io_offsets);
    /* division and remainder from the reciprocal and corrections; their
     * umul_high by nir_lower_alu (lower_mul_high) */
-   NIR_PASS(_, s, widen_int16_div);
-   NIR_PASS(_, s, nir_lower_idiv, &idiv);
-   NIR_PASS(_, s, nir_lower_alu);
-   optimize(s, gxp_mode);
-   NIR_PASS(_, s, nir_shader_alu_pass, lower_ufind_msb_instr, nir_metadata_control_flow, NULL);
+   const uint32_t f2 = scan_nir_features(s);
+   if (f2 & SGX_NIR_HAS_INT16_DIV)
+      NIR_PASS(post_opt, s, widen_int16_div);
+   if (f2 & SGX_NIR_HAS_IDIV)
+      NIR_PASS(post_opt, s, nir_lower_idiv, &idiv);
+   NIR_PASS(post_opt, s, nir_lower_alu);
+   if (post_opt)
+      optimize(s, gxp_mode);
+   if ((f2 & (SGX_NIR_HAS_IDIV | SGX_NIR_HAS_UFIND_MSB)) || post_opt)
+      NIR_PASS(_, s, nir_shader_alu_pass, lower_ufind_msb_instr, nir_metadata_control_flow, NULL);
    NIR_PASS(_, s, nir_opt_algebraic_late);
    if (gxp_mode) {
       bool p = false;
@@ -2542,10 +3382,24 @@ prepare(nir_shader *s, bool outputs_at_end, bool gxp_mode)
          NIR_PASS(_, s, nir_opt_algebraic_late);
       }
    }
+   NIR_PASS(_, s, vectorize_f2f16_vec);
+   bool narrowed_phi = false;
+   NIR_PASS(narrowed_phi, s, narrow_f16_phis);
+   bool shrunk_phi = false;
+   NIR_PASS(shrunk_phi, s, opt_const_phi_channels);
+   if (narrowed_phi || shrunk_phi) {
+      NIR_PASS(_, s, nir_opt_copy_prop);
+      NIR_PASS(_, s, nir_opt_constant_folding);
+      if (shrunk_phi)
+         NIR_PASS(_, s, nir_opt_shrink_vectors, false);
+      NIR_PASS(_, s, nir_opt_dce);
+      NIR_PASS(_, s, nir_opt_algebraic_late);
+   }
    NIR_PASS(_, s, vectorize_vec2_minmax);
    NIR_PASS(_, s, fold_iadd_ineg);
    NIR_PASS(_, s, nir_opt_copy_prop);
    NIR_PASS(_, s, nir_opt_dce);
+   NIR_PASS(_, s, batch_independent_tex);
    NIR_PASS(_, s, nir_remove_dead_variables, nir_var_function_temp, NULL);
    nir_sweep(s);
 }
@@ -2958,8 +3812,10 @@ sgx_nir_lower_tex3d(nir_shader *s, const struct sgx_key *key)
       return false;
    optimize(s, false);
    NIR_PASS(_, s, nir_opt_algebraic_late);
+   NIR_PASS(_, s, vectorize_f2f16_vec);
    NIR_PASS(_, s, nir_opt_copy_prop);
    NIR_PASS(_, s, nir_opt_dce);
+   NIR_PASS(_, s, batch_independent_tex);
    return true;
 }
 
@@ -4788,8 +5644,10 @@ sgx_nir_lower_gather(nir_shader *s, const struct sgx_key *key)
       return false;
    optimize(s, false);
    NIR_PASS(_, s, nir_opt_algebraic_late);
+   NIR_PASS(_, s, vectorize_f2f16_vec);
    NIR_PASS(_, s, nir_opt_copy_prop);
    NIR_PASS(_, s, nir_opt_dce);
+   NIR_PASS(_, s, batch_independent_tex);
    return true;
 }
 
@@ -4945,8 +5803,10 @@ sgx_nir_lower_npot_wrap(nir_shader *s, const struct sgx_key *key)
       return false;
    optimize(s, false);
    NIR_PASS(_, s, nir_opt_algebraic_late);
+   NIR_PASS(_, s, vectorize_f2f16_vec);
    NIR_PASS(_, s, nir_opt_copy_prop);
    NIR_PASS(_, s, nir_opt_dce);
+   NIR_PASS(_, s, batch_independent_tex);
    return true;
 }
 
@@ -5060,8 +5920,10 @@ sgx_nir_lower_tex_state(nir_shader *s, const struct sgx_key *key)
       return false;
    optimize(s, false);
    NIR_PASS(_, s, nir_opt_algebraic_late);
+   NIR_PASS(_, s, vectorize_f2f16_vec);
    NIR_PASS(_, s, nir_opt_copy_prop);
    NIR_PASS(_, s, nir_opt_dce);
+   NIR_PASS(_, s, batch_independent_tex);
    return true;
 }
 

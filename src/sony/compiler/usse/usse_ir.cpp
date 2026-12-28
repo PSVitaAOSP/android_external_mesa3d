@@ -970,7 +970,7 @@ private:
     void CoalesceVirtualMoves(bool liveness_valid = false);
     void FoldOutputCopy();
     void SinkSampleWaits();
-    void ResultsIntoInternal();
+    bool ResultsIntoInternal();
     void TwoWideChains();
     std::optional<Src> LoadedSourceOf(std::size_t at, const Src& src) const;
     std::optional<Src> CopiedSourceOf(std::size_t at, const Src& half) const;
@@ -980,20 +980,18 @@ private:
     struct WriteIndex {
         std::vector<std::size_t> barriers;
         std::array<std::vector<std::size_t>, 3> internal, internal_loads;
-        std::map<uint32_t, std::vector<std::size_t>> pairs; ///< a virtual pair's writes
-        std::map<uint32_t, std::vector<std::size_t>> quads; ///< (bank, quad) writes
+        std::vector<std::vector<std::size_t>> pairs;      ///< virtual pair (n >> 1) writes
+        std::vector<std::vector<std::size_t>> virt_quads; ///< virtual quad (n >> 2) writes
+        std::array<std::array<std::vector<std::size_t>, 32>, 6> phys_quads; ///< non-virtual (bank, quad)
     };
     std::optional<WriteIndex> writes_at;
     void IndexWrites();
     /// The last entry of `v` before `at`, or SIZE_MAX
     static std::size_t LastBefore(const std::vector<std::size_t>& v, std::size_t at);
     std::size_t LastBarrierBefore(std::size_t at) const;
-    static uint32_t QuadKey(const Reg& r) {
-        return static_cast<uint32_t>(r.bank) << 16 | QuadOf(r);
-    }
     void DirectTwoWide();
     void LoadSources();
-    void InternalRegisters();
+    bool InternalRegisters();
     bool InternalDeadWrites();
     /// Whether internal register `reg`'s lanes `lanes` are read before being fully
     /// rewritten, from instruction `from` on (a label or branch ends the search: the
@@ -2602,6 +2600,8 @@ bool Lowering::HoistLoads(int max_group, bool* reverted) {
 
 void Lowering::IndexWrites() {
     WriteIndex w;
+    w.pairs.resize(static_cast<std::size_t>(quad_count) * 2);
+    w.virt_quads.resize(quad_count);
     RefList rr;
     for (std::size_t j = 0; j < insts.size(); j++) {
         Inst& d = insts[j];
@@ -2623,14 +2623,31 @@ void Lowering::IndexWrites() {
                 }
             }
             if (r.reg->bank == Bank::Virtual) {
-                auto& v = w.pairs[r.reg->n & ~1u];
+                const std::size_t pi = static_cast<std::size_t>(r.reg->n >> 1);
+                if (pi >= w.pairs.size()) {
+                    w.pairs.resize(pi + 1);
+                }
+                auto& v = w.pairs[pi];
                 if (v.empty() || v.back() != j) {
                     v.push_back(j);
                 }
-            }
-            auto& q = w.quads[QuadKey(*r.reg)];
-            if (q.empty() || q.back() != j) {
-                q.push_back(j);
+                const std::size_t qi = QuadOf(*r.reg);
+                if (qi >= w.virt_quads.size()) {
+                    w.virt_quads.resize(qi + 1);
+                }
+                auto& q = w.virt_quads[qi];
+                if (q.empty() || q.back() != j) {
+                    q.push_back(j);
+                }
+            } else {
+                const unsigned bi = static_cast<unsigned>(r.reg->bank);
+                const unsigned qi = QuadOf(*r.reg);
+                if (bi < 6 && qi < 32) {
+                    auto& q = w.phys_quads[bi][qi];
+                    if (q.empty() || q.back() != j) {
+                        q.push_back(j);
+                    }
+                }
             }
         }
     }
@@ -2670,9 +2687,21 @@ std::optional<Src> Lowering::LoadedSourceOf(std::size_t at, const Src& src) cons
         return std::nullopt;
     }
     const Src loaded = insts[j].src[0];
-    const auto it = writes_at->quads.find(QuadKey(loaded.reg));
-    if (it != writes_at->quads.end()) {
-        const std::size_t k = LastBefore(it->second, at);
+    const std::vector<std::size_t>* qv = nullptr;
+    if (loaded.reg.bank == Bank::Virtual) {
+        const std::size_t qi = QuadOf(loaded.reg);
+        if (qi < writes_at->virt_quads.size()) {
+            qv = &writes_at->virt_quads[qi];
+        }
+    } else {
+        const unsigned bi = static_cast<unsigned>(loaded.reg.bank);
+        const unsigned qi = QuadOf(loaded.reg);
+        if (bi < 6 && qi < 32) {
+            qv = &writes_at->phys_quads[bi][qi];
+        }
+    }
+    if (qv && !qv->empty()) {
+        const std::size_t k = LastBefore(*qv, at);
         if (k != SIZE_MAX && k > j) {
             return std::nullopt; // the quad written since
         }
@@ -2696,9 +2725,12 @@ std::optional<Src> Lowering::CopiedSourceOf(std::size_t at, const Src& half) con
     }
     const uint16_t pair = static_cast<uint16_t>(half.reg.n & ~1u);
     assert(writes_at);
-    const auto pw = writes_at->pairs.find(pair);
+    const std::size_t pi = static_cast<std::size_t>(pair >> 1);
     const std::size_t bar = LastBarrierBefore(at);
-    const std::size_t j = pw == writes_at->pairs.end() ? SIZE_MAX : LastBefore(pw->second, at);
+    const std::size_t j =
+        (pi < writes_at->pairs.size() && !writes_at->pairs[pi].empty())
+            ? LastBefore(writes_at->pairs[pi], at)
+            : SIZE_MAX;
     if (j == SIZE_MAX || (bar != SIZE_MAX && j <= bar)) {
         return std::nullopt;
     }
@@ -2715,9 +2747,9 @@ std::optional<Src> Lowering::CopiedSourceOf(std::size_t at, const Src& half) con
         }
         if (d.src[0].reg.bank == Bank::Virtual) {
             // A copy of another virtual pair: that pair must not have been written since.
-            const auto sw = writes_at->pairs.find(static_cast<uint32_t>(d.src[0].reg.n & ~1u));
-            if (sw != writes_at->pairs.end()) {
-                const std::size_t k = LastBefore(sw->second, at);
+            const std::size_t spi = static_cast<std::size_t>(d.src[0].reg.n >> 1);
+            if (spi < writes_at->pairs.size() && !writes_at->pairs[spi].empty()) {
+                const std::size_t k = LastBefore(writes_at->pairs[spi], at);
                 if (k != SIZE_MAX && k > j) {
                     return std::nullopt;
                 }
@@ -3782,7 +3814,7 @@ void Lowering::LoadSources() {
     insts.swap(kept);
 }
 
-void Lowering::InternalRegisters() {
+bool Lowering::InternalRegisters() {
     // The emitters name i0-i2 by hand and clobber one while another sits idle, then load
     // the same operand again. Within a block, each full write starts a range that ends at
     // its last read; the ranges are placed again over the three registers, keeping a
@@ -4037,6 +4069,7 @@ void Lowering::InternalRegisters() {
         }
     }
 
+    bool changed = false;
     std::vector<Inst> kept;
     kept.reserve(n);
     for (std::size_t i = 0; i < n; i++) {
@@ -4045,14 +4078,20 @@ void Lowering::InternalRegisters() {
         for (int x = 0; x < static_cast<int>(refs.size()); x++) {
             const int name = new_name[i * 8 + x];
             if (name >= 0) {
+                if (refs[x].reg->n != static_cast<uint16_t>(name)) {
+                    changed = true;
+                }
                 refs[x].reg->n = static_cast<uint16_t>(name);
             }
         }
         if (!drop[i]) {
             kept.push_back(inst);
+        } else {
+            changed = true;
         }
     }
     insts.swap(kept);
+    return changed;
 }
 
 void Lowering::Dump(const char* stage) const {
@@ -4177,7 +4216,7 @@ void Lowering::CheckInternals() const {
     }
 }
 
-void Lowering::ResultsIntoInternal() {
+bool Lowering::ResultsIntoInternal() {
     // A quad assembled lane by lane (dots, single-lane moves) only to be loaded whole into
     // an internal register, and dead afterwards, is assembled in that register instead:
     // `dot.f32 i1.x, sa12.xyzw, i0.xyzw` is how the compiler writes a matrix multiply.
@@ -4192,7 +4231,7 @@ void Lowering::ResultsIntoInternal() {
         }
     }
     if (!has_cand) {
-        return;
+        return false;
     }
     Liveness();
     RefList refs;
@@ -4290,13 +4329,20 @@ void Lowering::ResultsIntoInternal() {
         }
         drop[m] = true;
     }
+    bool changed = false;
     std::vector<Inst> kept;
+    kept.reserve(insts.size());
     for (std::size_t i = 0; i < insts.size(); i++) {
         if (!drop[i]) {
             kept.push_back(insts[i]);
+        } else {
+            changed = true;
         }
     }
-    insts.swap(kept);
+    if (changed) {
+        insts.swap(kept);
+    }
+    return changed;
 }
 
 void Lowering::CoalesceOutputs() {
@@ -4417,13 +4463,19 @@ void Lowering::CoalesceOutputs() {
         drop[m] = true;
         coalesced_outputs.insert(o / 4);
     }
+    bool changed = false;
     std::vector<Inst> kept;
+    kept.reserve(insts.size());
     for (std::size_t i = 0; i < insts.size(); i++) {
         if (!drop[i]) {
             kept.push_back(insts[i]);
+        } else {
+            changed = true;
         }
     }
-    insts.swap(kept);
+    if (changed) {
+        insts.swap(kept);
+    }
 }
 
 void Lowering::SinkSampleWaits() {
@@ -7276,11 +7328,29 @@ void Lowering::AllocateGraph() {
         }
         wdeg[u] = wd;
     }
-    for (const MoveEdge& m : work_moves) {
+    std::vector<std::vector<uint32_t>> node_moves(N);
+    for (uint32_t mi = 0; mi < work_moves.size(); mi++) {
+        const MoveEdge& m = work_moves[mi];
         move_cnt[m.a]++;
         move_cnt[m.b]++;
         move_wt[m.a] += m.weight;
         move_wt[m.b] += m.weight;
+        node_moves[m.a].push_back(mi);
+        node_moves[m.b].push_back(mi);
+    }
+
+    std::array<std::vector<uint32_t>, 6> simplify_buckets;
+    std::vector<uint8_t> in_simplify(N, 0);
+    auto try_enqueue_simplify = [&](uint32_t x) {
+        if (state[x] == StActive && move_cnt[x] == 0 && wdeg[x] < K[x] && !in_simplify[x]) {
+            in_simplify[x] = 1;
+            const unsigned b = (nodes[x].temp_only ? 3u : 0u) +
+                               (nodes[x].regs <= 1 ? 0u : (nodes[x].regs == 2 ? 1u : 2u));
+            simplify_buckets[b].push_back(x);
+        }
+    };
+    for (std::size_t u = 0; u < N; u++) {
+        try_enqueue_simplify(static_cast<uint32_t>(u));
     }
 
     std::vector<uint32_t> select_stack;
@@ -7288,6 +7358,8 @@ void Lowering::AllocateGraph() {
     std::size_t active_count = N;
     std::vector<uint32_t> mark_stamp(N, 0);
     uint32_t cur_mark = 0;
+    std::vector<uint32_t> move_stamp(work_moves.size(), 0);
+    uint32_t cur_move_mark = 0;
     std::vector<uint64_t> tmp_bad(phys_words);
 
     auto remove_to_stack = [&](uint32_t u) {
@@ -7301,12 +7373,14 @@ void Lowering::AllocateGraph() {
                 mark_stamp[v] = cur_mark;
                 const uint32_t sq = squeeze(nodes[v].regs, nodes[u].regs);
                 wdeg[v] = (wdeg[v] > sq) ? (wdeg[v] - sq) : 0u;
+                try_enqueue_simplify(v);
             }
         }
     };
 
     auto deactivate_node_moves = [&](uint32_t u) {
-        for (MoveEdge& m : work_moves) {
+        for (uint32_t mi : node_moves[u]) {
+            MoveEdge& m = work_moves[mi];
             if (!m.active) {
                 continue;
             }
@@ -7317,32 +7391,42 @@ void Lowering::AllocateGraph() {
                 if (move_cnt[a] > 0) {
                     move_cnt[a]--;
                     move_wt[a] -= m.weight;
+                    if (move_cnt[a] == 0) {
+                        try_enqueue_simplify(a);
+                    }
                 }
                 if (b != a && move_cnt[b] > 0) {
                     move_cnt[b]--;
                     move_wt[b] -= m.weight;
+                    if (move_cnt[b] == 0) {
+                        try_enqueue_simplify(b);
+                    }
                 }
             }
         }
+        node_moves[u].clear();
     };
 
     while (active_count > 0) {
-        // 7a. Simplify: push trivially colorable, non-move-related nodes.
-        // Push non-temp_only and narrower nodes first so temp_only & 4-wide quads
-        // are popped & colored first in Select (minimizing fragmentation).
+        // 7a. Simplify: push trivially colorable, non-move-related nodes in O(1) amortized
+        // using 6 priority buckets (non-temp_only & narrower nodes first so temp_only & 4-wide
+        // quads are popped & colored first in Select).
         bool simplified = false;
         for (;;) {
             uint32_t pick = UINT32_MAX;
-            for (std::size_t u = 0; u < N; u++) {
-                if (state[u] != StActive || move_cnt[u] != 0 || wdeg[u] >= K[u]) {
-                    continue;
+            for (unsigned b = 0; b < 6; b++) {
+                auto& wl = simplify_buckets[b];
+                while (!wl.empty()) {
+                    const uint32_t u = wl.back();
+                    wl.pop_back();
+                    in_simplify[u] = 0;
+                    if (state[u] == StActive && move_cnt[u] == 0 && wdeg[u] < K[u]) {
+                        pick = u;
+                        break;
+                    }
                 }
-                if (pick == UINT32_MAX ||
-                    nodes[u].temp_only < nodes[pick].temp_only ||
-                    (nodes[u].temp_only == nodes[pick].temp_only &&
-                     (nodes[u].regs < nodes[pick].regs ||
-                      (nodes[u].regs == nodes[pick].regs && wdeg[u] < wdeg[pick])))) {
-                    pick = static_cast<uint32_t>(u);
+                if (pick != UINT32_MAX) {
+                    break;
                 }
             }
             if (pick == UINT32_MAX) {
@@ -7371,10 +7455,16 @@ void Lowering::AllocateGraph() {
                 if (state[u] == StActive && move_cnt[u] > 0) {
                     move_cnt[u]--;
                     move_wt[u] -= m.weight;
+                    if (move_cnt[u] == 0) {
+                        try_enqueue_simplify(u);
+                    }
                 }
                 if (v != u && state[v] == StActive && move_cnt[v] > 0) {
                     move_cnt[v]--;
                     move_wt[v] -= m.weight;
+                    if (move_cnt[v] == 0) {
+                        try_enqueue_simplify(v);
+                    }
                 }
                 continue;
             }
@@ -7387,8 +7477,14 @@ void Lowering::AllocateGraph() {
                 m.active = false;
                 move_cnt[u]--;
                 move_wt[u] -= m.weight;
+                if (move_cnt[u] == 0) {
+                    try_enqueue_simplify(u);
+                }
                 move_cnt[v]--;
                 move_wt[v] -= m.weight;
+                if (move_cnt[v] == 0) {
+                    try_enqueue_simplify(v);
+                }
                 continue;
             }
             // Briggs test over union of active neighbors of u and v.
@@ -7448,6 +7544,7 @@ void Lowering::AllocateGraph() {
                     if (state[w] == StActive) {
                         const uint32_t sq = squeeze(nodes[w].regs, nodes[v].regs);
                         wdeg[w] = (wdeg[w] > sq) ? (wdeg[w] - sq) : 0u;
+                        try_enqueue_simplify(w);
                     }
                 } else {
                     add_edge(u, w);
@@ -7456,10 +7553,19 @@ void Lowering::AllocateGraph() {
                     }
                 }
             }
-            // Recompute move counts for u and prune any newly self-looping/interfering moves.
+            // Merge incident move lists of v into u, pruning self-looping/interfering moves.
+            node_moves[u].insert(node_moves[u].end(), node_moves[v].begin(), node_moves[v].end());
+            node_moves[v].clear();
+            cur_move_mark++;
             move_cnt[u] = 0;
             move_wt[u] = 0;
-            for (MoveEdge& om : work_moves) {
+            std::size_t keep_m = 0;
+            for (uint32_t mi : node_moves[u]) {
+                if (move_stamp[mi] == cur_move_mark) {
+                    continue;
+                }
+                move_stamp[mi] = cur_move_mark;
+                MoveEdge& om = work_moves[mi];
                 if (!om.active) {
                     continue;
                 }
@@ -7474,14 +7580,20 @@ void Lowering::AllocateGraph() {
                     if (other != u && state[other] == StActive && move_cnt[other] > 0) {
                         move_cnt[other]--;
                         move_wt[other] -= om.weight;
+                        if (move_cnt[other] == 0) {
+                            try_enqueue_simplify(other);
+                        }
                     }
                 } else {
+                    node_moves[u][keep_m++] = mi;
                     move_cnt[u]++;
                     move_wt[u] += om.weight;
                 }
             }
+            node_moves[u].resize(keep_m);
             move_cnt[v] = 0;
             move_wt[v] = 0;
+            try_enqueue_simplify(u);
             coalesced = true;
             break;
         }
@@ -9095,49 +9207,75 @@ LowerResult Lowering::Run(Encoder& e, int level) {
             Dump("two-wide");
             LoadSources();
             Dump("load sources");
-            ResultsIntoInternal();
+            bool ir_changed = ResultsIntoInternal();
             Dump("results into internal");
-            InternalRegisters();
+            ir_changed |= InternalRegisters();
             Dump("internal registers");
             // The chains that pass forms (a mad reading the previous mad's register) end
-            // in a mad plus its moves out: the two-wide pass again for those tails.
-            DirectTwoWide();
-            Dump("two-wide again");
+            // in a mad plus its moves out: run the two-wide pass again only when changed.
+            if (ir_changed) {
+                DirectTwoWide();
+                Dump("two-wide again");
+            }
             InternalDeadWrites();
             Liveness(true);
             bool dirty = DeadStores();
             dirty |= InternalDeadWrites();
             CoalesceVirtualMoves(!dirty);
             Dump("final");
-        }
-        // The first tier spills in place (it runs no passes); the second lowers again from
-        // its input with the quad added to the spill set.
-        bool again = false;
-        bool liveness_ready = (level >= 2 && split_pairs);
-        for (;;) {
-            if (level < 2) {
-                Hulls();
-            } else if (!liveness_ready) {
-                Liveness(split_pairs);
+            // The first tier spills in place (it runs no passes); the second lowers again from
+            // its input with the quad added to the spill set.
+            bool again = false;
+            bool liveness_ready = (level >= 2 && split_pairs);
+            for (;;) {
+                if (level < 2) {
+                    Hulls();
+                } else if (!liveness_ready) {
+                    Liveness(split_pairs);
+                }
+                liveness_ready = false;
+                try {
+                    if (split_pairs) {
+                        if (level >= 2) {
+                            AllocateGraph();
+                        } else {
+                            AllocatePairs();
+                        }
+                    } else {
+                        Allocate();
+                    }
+                } catch (const SpillRequest& r) {
+                    temp_count = pa_count = spilled = 0;
+                    if (level >= 2) {
+                        spill_set.insert(spill_set.end(), r.quads.begin(), r.quads.end());
+                        again = true;
+                        break;
+                    }
+                    for (const uint32_t sq : r.quads) {
+                        SpillQuad(sq);
+                    }
+                    continue;
+                }
+                break;
             }
-            liveness_ready = false;
+            if (!again) {
+                break;
+            }
+            reset();
+            continue;
+        }
+        // The first tier spills in place (it runs no passes).
+        bool again = false;
+        for (;;) {
+            Hulls();
             try {
                 if (split_pairs) {
-                    if (level >= 2) {
-                        AllocateGraph();
-                    } else {
-                        AllocatePairs();
-                    }
+                    AllocatePairs();
                 } else {
                     Allocate();
                 }
             } catch (const SpillRequest& r) {
                 temp_count = pa_count = spilled = 0;
-                if (level >= 2) {
-                    spill_set.insert(spill_set.end(), r.quads.begin(), r.quads.end());
-                    again = true;
-                    break;
-                }
                 for (const uint32_t sq : r.quads) {
                     SpillQuad(sq);
                 }

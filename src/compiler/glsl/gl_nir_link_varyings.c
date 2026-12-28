@@ -2882,6 +2882,35 @@ varying_matches_assign_locations(struct varying_matches *vm,
        prog->TransformFeedback.NumVarying > 0) ||
       vm->prefer_pot_aligned_varyings;
 
+   /* When the driver prefers power-of-two aligned varyings (SGX543 PDS DOUTT
+    * can only prefetch .xy of each TC slot) and all varyings fit unpacked
+    * within the hardware TC limit without XFB, keep vec2 varyings in their own
+    * 2D-iterated slots instead of packing pairs into vec4 .xy/.zw. */
+   bool dont_pack_vec2 = false;
+   if (vm->prefer_pot_aligned_varyings && prog->TransformFeedback.NumVarying == 0 &&
+       vm->consumer_stage == MESA_SHADER_FRAGMENT) {
+      unsigned unpacked_slots = util_bitcount64(reserved_slots);
+      bool all_smooth_float = true;
+      for (unsigned i = 0; i < vm->num_matches; i++) {
+         const nir_variable *v = vm->matches[i].consumer_var ? vm->matches[i].consumer_var
+                                                             : vm->matches[i].producer_var;
+         if (!v || v->data.patch)
+            continue;
+         mesa_shader_stage st = vm->matches[i].consumer_var ? vm->consumer_stage
+                                                            : vm->producer_stage;
+         const struct glsl_type *t = get_varying_type(v, st);
+         if (v->data.interpolation == INTERP_MODE_FLAT ||
+             !glsl_type_is_float(glsl_without_array(t))) {
+            all_smooth_float = false;
+            break;
+         }
+         unpacked_slots += glsl_count_attribute_slots(t, false);
+      }
+      if (all_smooth_float && unpacked_slots <= 5)
+         dont_pack_vec2 = true;
+   }
+   bool previous_var_vec2 = false;
+
    for (unsigned i = 0; i < vm->num_matches; i++) {
       unsigned *location = &generic_location;
       const nir_variable *var;
@@ -2925,13 +2954,16 @@ varying_matches_assign_locations(struct varying_matches *vm,
            !(previous_var_xfb_only && var->data.is_xfb_only)) ||
           (previous_packing_class != vm->matches[i].packing_class) ||
           (vm->matches[i].packing_order == PACKING_ORDER_VEC3 &&
-           dont_pack_vec3)) {
+           dont_pack_vec3) ||
+          (dont_pack_vec2 &&
+           (previous_var_vec2 || vm->matches[i].packing_order == PACKING_ORDER_VEC2))) {
          *location = align(*location, 4);
       }
 
       previous_var_xfb = var->data.is_xfb;
       previous_var_xfb_only = var->data.is_xfb_only;
       previous_packing_class = vm->matches[i].packing_class;
+      previous_var_vec2 = (vm->matches[i].packing_order == PACKING_ORDER_VEC2);
 
       /* The number of components taken up by this variable. For vertex shader
        * inputs, we use the number of slots * 4, as they have different

@@ -480,8 +480,14 @@ doutu0(struct psp2sgx_screen *screen, unsigned stage, uint32_t va,
 uint32_t
 psp2sgx_pixel_dms(unsigned pa, unsigned temps, unsigned sa)
 {
-   unsigned size = align(pa + align(temps, 2), 4), regs = size * 4;
+   unsigned size = align(pa + align(temps, 2), 4), regs;
    unsigned sa_chunks = DIV_ROUND_UP(sa, 32), use, pds;
+
+   /* Avoid unified-store bank-stride collisions when per-pixel allocation is a
+    * multiple of 16 registers (same BRN28249 stride hazard as vertex DMS). */
+   if (size && size % 16 == 0 && size < 124)
+      size += 4;
+   regs = size * 4;
 
    /* the size in fours has five bits: the compiler keeps a pixel to 124 (sgx_vec.cpp) */
    assert(size <= 124);
@@ -720,48 +726,57 @@ psp2sgx_job_draw(struct psp2sgx_job *job, const struct psp2sgx_draw *d)
     *    docs/sgx/tsp.md); its four state words in the DOUTT after it, as
     *    the DDK orders them, the texel converted to F16 or F32 as the
     *    program takes it */
-   const bool pds_tex = fs->pds_tex_unit >= 0;
-   const unsigned uses = fs->num_varyings - (pds_tex && !fs->pds_tex_coord_read);
+   const unsigned num_pds_tex = fs->num_pds_tex;
+   const uint32_t used_mask = fs->pds_varying_used_mask;
+   const unsigned uses = util_bitcount(used_mask);
 
    if (job->last_fs_variant == d->fs && job->last_fs_prim &&
        (!fs->num_varyings || memcmp(job->last_fs_link, d->fs_link, fs->num_varyings) == 0) &&
-       (!pds_tex || memcmp(job->last_pds_tex, d->pds_tex, sizeof(job->last_pds_tex)) == 0)) {
+       (!num_pds_tex || memcmp(job->last_pds_tex, d->pds_tex,
+                               num_pds_tex * sizeof(d->pds_tex[0])) == 0)) {
       fs_prim = job->last_fs_prim;
       fs_prim_units = job->last_fs_prim_units;
    } else {
       pds_init(&b);
       k = pds_pair(&b, 0, doutu0(screen, 1, d->fs->code_va, fs->num_temps),
                    DOUTU1_SDSOFT | (uses ? DOUTU1_ITERATORSDEP : 0) |
-                   (pds_tex ? DOUTU1_TEXTUREDEP : 0) |
+                   (num_pds_tex ? DOUTU1_TEXTUREDEP : 0) |
                    (fs->per_instance ? DOUTU1_PERINSTANCE : 0));
       pds_word(&b, 1, 0);                  /* DOUTU word 2 */
       pds_emit(&b, pds_doutu(k, 0));
+      int last_use = -1;
       for (i = 0; i < fs->num_varyings; i++) {
-         const unsigned words = fs->varyings[i].components;
-         const bool tex = pds_tex && i == 0;
-         const bool use = !tex || fs->pds_tex_coord_read;
-         uint32_t douti = DOUTI_USEISSUE_NONE;
-
-         if (use) {
-            douti = (d->fs_link[i] == PSP2SGX_LINK_POSITION ?
-                     DOUTI_USEISSUE_POSITION : DOUTI_USEISSUE_TC(d->fs_link[i])) |
-                    (words == 2 ? DOUTI_USEDIM_2D : DOUTI_USEDIM_4D) |
-                    DOUTI_USEPERSPECTIVE | DOUTI_GOURAUD;
-            if (i == fs->num_varyings - 1)
-               douti |= DOUTI_USELASTISSUE;
-         }
-         if (!tex) {
-            douti |= DOUTI_TEXISSUE_NONE;
-            pds_emit(&b, pds_douti(1, pds_word(&b, 1, douti), words));
+         if (used_mask & (1u << i))
+            last_use = (int)i;
+      }
+      for (i = 0; i < fs->num_varyings; i++) {
+         if (!(used_mask & (1u << i)))
             continue;
-         }
-         douti |= DOUTI_TEXISSUE_TC(d->fs_link[i]) | DOUTI_TEXPROJ_RHW | DOUTI_TEXLASTISSUE;
+         const unsigned words = fs->varyings[i].components;
+         uint32_t douti =
+            (d->fs_link[i] == PSP2SGX_LINK_POSITION ?
+             DOUTI_USEISSUE_POSITION : DOUTI_USEISSUE_TC(d->fs_link[i])) |
+            (words == 2 ? DOUTI_USEDIM_2D : DOUTI_USEDIM_4D) |
+            DOUTI_USEPERSPECTIVE | DOUTI_GOURAUD | DOUTI_TEXISSUE_NONE;
+         if ((int)i == last_use)
+            douti |= DOUTI_USELASTISSUE;
+         pds_emit(&b, pds_douti(1, pds_word(&b, 1, douti), words));
+      }
+      for (unsigned t = 0; t < num_pds_tex; t++) {
+         const struct sgx_fs_pds_tex *pt = &fs->pds_tex[t];
+         uint32_t douti = DOUTI_USEISSUE_NONE |
+                          DOUTI_TEXISSUE_TC(d->fs_link[pt->varying]) |
+                          DOUTI_TEXPROJ_RHW;
+         if (t == num_pds_tex - 1)
+            douti |= DOUTI_TEXLASTISSUE;
          const unsigned w = pds_word(&b, 1, douti);
-         const unsigned t01 = pds_pair(&b, 0, d->pds_tex[0], d->pds_tex[1]);
-         const unsigned t23 = pds_pair(&b, 1, d->pds_tex[2], d->pds_tex[3]);
+         const unsigned t01 = pds_pair(&b, 0, d->pds_tex[t][0], d->pds_tex[t][1]);
+         const unsigned t23 = pds_pair(&b, 1, d->pds_tex[t][2], d->pds_tex[t][3]);
 
-         pds_emit(&b, pds_douti_issue(1, w, use ? words : 0, fs->pds_tex_f16 ? 2 : 4));
-         pds_emit(&b, pds_doutt(t01, t23, fs->pds_tex_f16 ? PDS_FCONV_F16 : PDS_FCONV_F32));
+         pds_emit(&b, pds_douti_tex(1, w, pt->raw ? 1 : (pt->f16 ? 2 : 4)));
+         pds_emit(&b, pds_doutt(t01, t23,
+                                pt->raw ? PDS_FCONV_NONE :
+                                (pt->f16 ? PDS_FCONV_F16 : PDS_FCONV_F32)));
       }
       pds_emit(&b, PDS_HALT);
       fs_prim = put_pds(job, &b, 16, &fs_prim_units);
@@ -769,8 +784,9 @@ psp2sgx_job_draw(struct psp2sgx_job *job, const struct psp2sgx_draw *d)
          job->last_fs_variant = d->fs;
          if (fs->num_varyings)
             memcpy(job->last_fs_link, d->fs_link, fs->num_varyings);
-         if (pds_tex)
-            memcpy(job->last_pds_tex, d->pds_tex, sizeof(job->last_pds_tex));
+         if (num_pds_tex)
+            memcpy(job->last_pds_tex, d->pds_tex,
+                   num_pds_tex * sizeof(d->pds_tex[0]));
          job->last_fs_prim = fs_prim;
          job->last_fs_prim_units = fs_prim_units;
       }

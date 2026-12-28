@@ -232,6 +232,12 @@ typedef enum {
     */
    nir_io_compact_to_higher_16 = BITFIELD_BIT(13),
 
+   /**
+    * Skip FS varying compaction when all generic varyings already fit unpacked
+    * in VAR0..VAR9 (SGX543 PDS DOUTT can only prefetch .xy of each TC slot).
+    */
+   nir_io_prefer_unpacked_fs_varyings = BITFIELD_BIT(14),
+
    /* Options affecting the GLSL compiler or Gallium are below. */
 
    /**
