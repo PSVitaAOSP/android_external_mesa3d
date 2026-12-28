@@ -96,8 +96,10 @@ struct psp2sgx_draw {
    uint32_t vs_sa_address, fs_sa_address;
    bool vs_sa_fresh, fs_sa_fresh;
    /* fragment varying k is the vertex program's varying fs_link[k], or
-    * gl_FragCoord (PSP2SGX_LINK_POSITION) */
-   uint8_t fs_link[SGX_MAX_VARYINGS];
+    * gl_FragCoord (PSP2SGX_LINK_POSITION); zero-copy pointer + monotonic gen
+    * (0 for stack buffers such as mask_draw) */
+   const uint8_t *fs_link;
+   uint32_t fs_link_gen;
    /* the state words of the textures the PDS reads (sgx_shader::pds_tex[]) */
    uint32_t pds_tex[SGX_MAX_FS_PDS_TEX][4];
 
@@ -185,6 +187,7 @@ struct psp2sgx_job {
 
    /* per-job draw PDS / MTE state packet memoization */
    struct psp2sgx_variant *last_fs_variant;
+   uint32_t last_fs_link_gen;
    uint8_t last_fs_link[SGX_MAX_VARYINGS];
    uint32_t last_pds_tex[SGX_MAX_FS_PDS_TEX][4];
    uint32_t last_fs_prim, last_fs_prim_units;
@@ -205,20 +208,19 @@ struct psp2sgx_job {
    uint32_t last_emitted_copy_pds;
    uint32_t last_emitted_vs_sec;
    unsigned last_emitted_vs_sa_regs;
-   /* 4-entry per-job vertex fetch PDS (vs_pds) memoization cache */
+   /* 4-entry per-job vertex fetch PDS (vs_pds) memoization cache:
+    * compact 24 B hot tags (96 B total) separated from full fetch arrays */
 #define PSP2SGX_VS_PDS_CACHE 4
    struct {
-      bool valid;
-      uint32_t code_va;
-      uint8_t num_temps;
-      uint8_t sysval_pa;
-      uint8_t flags;
-      uint8_t num_fetch;
-      struct psp2sgx_fetch fetch[SGX_MAX_ATTRIBS];
+      uint32_t code_va;        /* 0 means empty */
+      uint32_t meta;           /* num_temps | sysval_pa<<8 | flags<<16 | num_fetch<<24 */
+      uint32_t f0_addr;
+      uint32_t f0_stride;
       uint32_t vs_pds;
-      unsigned vs_units;
-      unsigned vs_pa;
-   } vs_pds_cache[PSP2SGX_VS_PDS_CACHE];
+      uint16_t vs_units;
+      uint16_t vs_pa;
+   } vs_pds_tag[PSP2SGX_VS_PDS_CACHE];
+   struct psp2sgx_fetch vs_pds_fetch[PSP2SGX_VS_PDS_CACHE][SGX_MAX_ATTRIBS];
    unsigned vs_pds_next;
    uint8_t last_vs_pds_slot;
    uint32_t last_sa_va[2];
@@ -229,8 +231,13 @@ struct psp2sgx_job {
 
 struct psp2sgx_job *psp2sgx_job_create(struct psp2sgx_context *ctx);
 void psp2sgx_job_destroy(struct psp2sgx_job *job);
+struct psp2sgx_job *psp2sgx_get_job_slow(struct psp2sgx_context *ctx);
 /* The job of the current framebuffer, created on first use */
-struct psp2sgx_job *psp2sgx_get_job(struct psp2sgx_context *ctx);
+static inline struct psp2sgx_job *
+psp2sgx_get_job(struct psp2sgx_context *ctx)
+{
+   return likely(ctx->job) ? ctx->job : psp2sgx_get_job_slow(ctx);
+}
 
 void psp2sgx_job_add_bo_flags_slow(struct psp2sgx_job *job,
                                    struct psp2sgx_bo *bo, uint8_t flags);

@@ -36,6 +36,7 @@
 
 #include "psp2sgx_context.h"
 #include "psp2sgx_pds.h"
+#include "psp2sgx_render.h"
 #include "psp2sgx_screen.h"
 #include "sgx_compiler.h"
 
@@ -1077,6 +1078,17 @@ upload:
                v->fs_pass_vis = v->shader->uses_kill ? 2 : 0;
             }
             v->fs_uses = (uint8_t)util_bitcount(v->shader->pds_varying_used_mask);
+            const unsigned fs_pa = MAX2(v->shader->num_pa, v->shader->num_pa_issued);
+            const unsigned fs_sa_regs = MAX2(v->shader->num_sa, v->shader->gxp_sec_regs);
+            v->fs_dms_word = psp2sgx_pixel_dms(fs_pa, v->shader->pixel_temps, fs_sa_regs);
+         } else {
+            v->vs_outselects =
+               (4u + v->shader->num_varying_words + (v->shader->writes_psiz ? 1u : 0u)) << 24 |
+               OUTSELECTS_WPRESENT | (v->shader->writes_psiz ? OUTSELECTS_SIZE : 0u);
+            uint32_t texsize = 0;
+            for (unsigned k = 0; k < v->shader->num_varyings; k++)
+               texsize |= (v->shader->varyings[k].components == 2 ? 1u : 7u) << (3 * k);
+            v->vs_texsize = texsize;
          }
       }
    }

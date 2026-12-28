@@ -23,27 +23,30 @@
 struct psp2sgx_screen;
 
 struct psp2sgx_bo {
+   /* Cache line 0 (0..31 B): hot draw/submit lookup and mapping fields. */
    struct pipe_reference reference;
-   struct psp2sgx_screen *screen;
+   uint32_t gpu_va;
    uint32_t handle;
    uint32_t size;
-   uint32_t gpu_va;
+   uint32_t last_job_tag;
+   void *map;
+   bool gpu_written;            /* written by a GPU job or PTLA blit since last CPU wait */
+   bool shared;                 /* exported or imported: never cached */
+   bool cdram;                  /* the kernel placed it in CDRAM */
+
+   /* Cold metadata, idle-cache links, and slow-path job hint. */
+   struct psp2sgx_screen *screen;
    uint32_t heap;               /* PSP2SGX_BO_HEAP_* */
    uint32_t flags;              /* as created: heap | PSP2SGX_BO_CDRAM */
-   bool cdram;                  /* the kernel placed it in CDRAM */
-   void *map;
    const char *name;
-   bool shared;                 /* exported or imported: never cached */
-   bool gpu_written;            /* written by a GPU job or PTLA blit since last CPU wait */
 
    /* in the screen's cache of idle BOs */
    struct list_head cache_link;
    struct list_head bucket_link;
    int64_t cache_time;
-   /* O(1) hint for psp2sgx_job find_bo() and single-word atomic job+flags tag */
+   /* O(1) hint for psp2sgx_job find_bo() */
    void *last_job;
    uint32_t last_job_idx;
-   uint32_t last_job_tag;
 };
 
 struct psp2sgx_bo *psp2sgx_bo_create(struct psp2sgx_screen *screen,

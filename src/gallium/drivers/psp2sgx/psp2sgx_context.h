@@ -34,13 +34,12 @@ struct psp2sgx_variant {
    uint32_t sec_size;           /* uploaded secondary byte size (for free_code) */
    struct psp2sgx_bo *sec_bo;   /* the window's chunk holding sec_va */
    bool sa_per_draw;            /* SA contains per-draw dynamic values (first_vertex/index/xfb/etc.) */
-   /* Cached pixel/vertex DMS words (avoid per-draw integer division on Cortex-A9). */
-   bool fs_dms_valid;
-   uint32_t fs_dms_pa, fs_dms_sa_regs, fs_dms_word;
+   /* Precomputed pixel DMS word and vertex OUTSELECTS/TEXSIZE words. */
+   uint32_t fs_dms_word;
    bool vs_dms_valid, vs_dms_one;
    uint32_t vs_dms_pa, vs_dms_sa_regs, vs_dms_out;
    uint32_t vs_dms_w2, vs_dms_w4, vs_dms_w5;
-   bool vs_texsize_valid;
+   uint32_t vs_outselects;
    uint32_t vs_texsize;
    /* Precomputed DOUTU word 0 and static fragment ISP pass/depth-only properties. */
    uint32_t code_doutu0;
@@ -227,12 +226,12 @@ struct psp2sgx_sampler_state {
 
 struct psp2sgx_sampler_view {
    struct pipe_sampler_view base;
-   uint64_t key_sig;
    uint32_t cached_sampler_id;
    uint32_t cached_bo_handle;
    uint32_t cached_bo_va;
    bool cached_valid;
    uint32_t cached_words[4];
+   uint64_t key_sig;
 };
 
 struct psp2sgx_vertex_elements {
@@ -399,6 +398,7 @@ struct psp2sgx_context {
    const struct psp2sgx_program *zs_check_fs;
    bool zs_sampled;
    bool last_link_valid;
+   uint32_t last_link_gen;
    struct psp2sgx_variant *last_link_vs, *last_link_fs;
    uint8_t last_link_map[SGX_MAX_VARYINGS];
 #define PSP2SGX_VCACHE_SIZE 4

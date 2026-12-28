@@ -396,7 +396,7 @@ _mesa_Uniform2f(GLint location, GLfloat v0, GLfloat v1)
    uniform_2f_slow(ctx, location, u0, u1);
 }
 
-void GLAPIENTRY
+void GLAPIENTRY __attribute__((section(".text.hot._mesa_Uniform3f")))
 _mesa_Uniform3f(GLint location, GLfloat v0, GLfloat v1, GLfloat v2)
 {
    GET_CURRENT_CONTEXT(ctx);

@@ -154,16 +154,14 @@ psp2sgx_job_destroy(struct psp2sgx_job *job)
    FREE(job);
 }
 
-struct psp2sgx_job *
-psp2sgx_get_job(struct psp2sgx_context *ctx)
+struct psp2sgx_job * __attribute__((noinline))
+psp2sgx_get_job_slow(struct psp2sgx_context *ctx)
 {
-   if (!ctx->job) {
-      /* a colour buffer, a depth one alone or none (a framebuffer without
-       * attachments: its size) */
-      if (!ctx->framebuffer.width || !ctx->framebuffer.height)
-         return NULL;
-      ctx->job = psp2sgx_job_create(ctx);
-   }
+   /* a colour buffer, a depth one alone or none (a framebuffer without
+    * attachments: its size) */
+   if (!ctx->framebuffer.width || !ctx->framebuffer.height)
+      return NULL;
+   ctx->job = psp2sgx_job_create(ctx);
    return ctx->job;
 }
 

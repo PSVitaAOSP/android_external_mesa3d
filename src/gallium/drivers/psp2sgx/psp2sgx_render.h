@@ -38,6 +38,9 @@ bool psp2sgx_render_emit(struct psp2sgx_job *job, struct util_dynarray *ops);
 /* After the submit: syncobj (or fence_fd fallback) covers the scene memory the job used */
 void psp2sgx_render_submitted(struct psp2sgx_job *job, int fence_fd, uint32_t syncobj);
 
+#define OUTSELECTS_WPRESENT     (1u << 12)
+#define OUTSELECTS_SIZE         (1u << 8)
+
 /*
  * The data master words, as the DDK computes them (dmscalc.c) for this
  * core's 0x1000 attribute registers: the pixel DMS word of the MTE state

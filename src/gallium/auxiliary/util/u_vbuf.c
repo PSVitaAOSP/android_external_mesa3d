@@ -1457,6 +1457,14 @@ u_vbuf_split_indexed_multidraw(struct u_vbuf *mgr, struct pipe_draw_info *info,
    }
 }
 
+static void __attribute__((noinline))
+u_vbuf_draw_vbo_slow(struct u_vbuf *mgr, struct pipe_context *pipe,
+                     const struct pipe_draw_info *info,
+                     unsigned drawid_offset,
+                     const struct pipe_draw_indirect_info *indirect,
+                     const struct pipe_draw_start_count_bias *draws,
+                     unsigned num_draws);
+
 void u_vbuf_draw_vbo(struct pipe_context *pipe, const struct pipe_draw_info *info,
                      unsigned drawid_offset,
                      const struct pipe_draw_indirect_info *indirect,
@@ -1484,6 +1492,18 @@ void u_vbuf_draw_vbo(struct pipe_context *pipe, const struct pipe_draw_info *inf
       pipe->draw_vbo(pipe, info, drawid_offset, indirect, draws, num_draws);
       return;
    }
+
+   u_vbuf_draw_vbo_slow(mgr, pipe, info, drawid_offset, indirect, draws, num_draws);
+}
+
+static void __attribute__((noinline))
+u_vbuf_draw_vbo_slow(struct u_vbuf *mgr, struct pipe_context *pipe,
+                     const struct pipe_draw_info *info,
+                     unsigned drawid_offset,
+                     const struct pipe_draw_indirect_info *indirect,
+                     const struct pipe_draw_start_count_bias *draws,
+                     unsigned num_draws)
+{
 
    int start_vertex;
    unsigned min_index;

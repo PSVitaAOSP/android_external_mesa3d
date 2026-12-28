@@ -917,14 +917,15 @@ build_sa(struct psp2sgx_context *ctx, struct psp2sgx_job *job,
 
                if (sp.len == 2) {
                   const uint32_t v0 = src[0], v1 = src[1];
-                  if (v0 != dst[0] || v1 != dst[1]) {
+                  if (((v0 ^ dst[0]) | (v1 ^ dst[1])) != 0) {
                      same = false;
                      in_place = true;
                      dst[0] = v0;
                      dst[1] = v1;
-                     for (s++; s < nspans; s++)
-                        copy_sa_span(prev + spans[s].dst, uconsts + spans[s].src,
-                                     spans[s].len);
+                     for (s++; s < nspans; s++) {
+                        const struct sgx_sa_span sp2 = spans[s];
+                        copy_sa_span(prev + sp2.dst, uconsts + sp2.src, sp2.len);
+                     }
                      break;
                   }
                } else if (sp.len == 4) {
@@ -936,9 +937,10 @@ build_sa(struct psp2sgx_context *ctx, struct psp2sgx_job *job,
                      dst[1] = v1;
                      dst[2] = v2;
                      dst[3] = v3;
-                     for (s++; s < nspans; s++)
-                        copy_sa_span(prev + spans[s].dst, uconsts + spans[s].src,
-                                     spans[s].len);
+                     for (s++; s < nspans; s++) {
+                        const struct sgx_sa_span sp2 = spans[s];
+                        copy_sa_span(prev + sp2.dst, uconsts + sp2.src, sp2.len);
+                     }
                      break;
                   }
                } else {
@@ -955,9 +957,10 @@ build_sa(struct psp2sgx_context *ctx, struct psp2sgx_job *job,
                   if (diff) {
                      same = false;
                      in_place = true;
-                     for (s++; s < nspans; s++)
-                        copy_sa_span(prev + spans[s].dst, uconsts + spans[s].src,
-                                     spans[s].len);
+                     for (s++; s < nspans; s++) {
+                        const struct sgx_sa_span sp2 = spans[s];
+                        copy_sa_span(prev + sp2.dst, uconsts + sp2.src, sp2.len);
+                     }
                      break;
                   }
                }
@@ -1769,20 +1772,22 @@ prepare_fetch(struct psp2sgx_context *ctx, struct psp2sgx_job *job,
 }
 
 static bool
-link_varyings(struct psp2sgx_context *ctx, struct psp2sgx_draw *d)
+link_varyings(struct psp2sgx_context *ctx, struct psp2sgx_draw *d,
+              uint8_t *out_map)
 {
    const struct sgx_shader *vs = d->vs->shader, *fs = d->fs->shader;
+   uint8_t map[SGX_MAX_VARYINGS];
    unsigned k, j;
 
    if (ctx && ctx->last_link_valid &&
        ctx->last_link_vs == d->vs && ctx->last_link_fs == d->fs) {
-      if (fs->num_varyings)
-         memcpy(d->fs_link, ctx->last_link_map, fs->num_varyings);
+      d->fs_link = ctx->last_link_map;
+      d->fs_link_gen = ctx->last_link_gen;
       return true;
    }
    for (k = 0; k < fs->num_varyings; k++) {
       if (fs->varyings[k].slot == VARYING_SLOT_POS) {
-         d->fs_link[k] = PSP2SGX_LINK_POSITION;
+         map[k] = PSP2SGX_LINK_POSITION;
          continue;
       }
       for (j = 0; j < vs->num_varyings; j++)
@@ -1805,14 +1810,23 @@ link_varyings(struct psp2sgx_context *ctx, struct psp2sgx_draw *d)
                         vs->varyings[j].components, fs->varyings[k].components);
          return false;
       }
-      d->fs_link[k] = (uint8_t)j;
+      map[k] = (uint8_t)j;
    }
    if (ctx) {
       ctx->last_link_vs = d->vs;
       ctx->last_link_fs = d->fs;
       if (fs->num_varyings)
-         memcpy(ctx->last_link_map, d->fs_link, fs->num_varyings);
+         memcpy(ctx->last_link_map, map, fs->num_varyings);
+      if (++ctx->last_link_gen == 0)
+         ctx->last_link_gen = 1;
       ctx->last_link_valid = true;
+      d->fs_link = ctx->last_link_map;
+      d->fs_link_gen = ctx->last_link_gen;
+   } else {
+      if (fs->num_varyings)
+         memcpy(out_map, map, fs->num_varyings);
+      d->fs_link = out_map;
+      d->fs_link_gen = 0;
    }
    return true;
 }
@@ -1991,6 +2005,7 @@ mask_draw(struct psp2sgx_context *ctx, struct psp2sgx_job *job, uint8_t op,
    uint16_t *idx;
    unsigned i, k;
 
+   uint8_t mask_fs_link[SGX_MAX_VARYINGS];
    memset(&d, 0, sizeof(d));
    memset(&key, 0, sizeof(key));
    key.stage = SGX_STAGE_VERTEX;
@@ -2000,7 +2015,8 @@ mask_draw(struct psp2sgx_context *ctx, struct psp2sgx_job *job, uint8_t op,
    key.stage = SGX_STAGE_FRAGMENT;
    key.fs.color_fmt = SGX_COLOR_U8888;
    d.fs = psp2sgx_get_variant(ctx, (struct psp2sgx_program *)ctx->mask_fs, &key);
-   if (!d.vs || !d.vs->shader || !d.fs || !d.fs->shader || !link_varyings(NULL, &d))
+   if (!d.vs || !d.vs->shader || !d.fs || !d.fs->shader ||
+       !link_varyings(NULL, &d, mask_fs_link))
       return false;
    v = psp2sgx_job_alloc(job, false, n * 6 * 2 * 4, 16, &va);
    idx = psp2sgx_job_alloc(job, false, n * 6 * 2, 16, &iva);
@@ -3291,7 +3307,7 @@ draw_single(struct psp2sgx_context *ctx, const struct pipe_draw_info *info,
                    PSP2SGX_DIRTY_VS_TEX | PSP2SGX_DIRTY_FS_TEX);
    if (!d.vs || !d.vs->shader || !d.fs || !d.fs->shader)
       return;           /* reported when the variant failed to compile */
-   if (!link_varyings(ctx, &d))
+   if (!link_varyings(ctx, &d, NULL))
       return;           /* reported there */
 
    /* the depth-stencil buffer the pending render wrote, sampled (a Vulkan input attachment
