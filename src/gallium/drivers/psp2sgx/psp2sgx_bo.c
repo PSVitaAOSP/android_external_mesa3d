@@ -11,6 +11,7 @@
 #include <string.h>
 #include <time.h>
 
+#include "util/bitscan.h"
 #include "util/log.h"
 #include "util/hash_table.h"
 #include "util/os_time.h"
@@ -36,6 +37,17 @@ bo_free(struct psp2sgx_bo *bo)
    FREE(bo);
 }
 
+static inline struct list_head *
+bo_bucket(struct psp2sgx_screen *screen, uint32_t size, uint32_t heap)
+{
+   unsigned h = (heap == PSP2SGX_BO_HEAP_PDS) ? 1 : 0;
+   unsigned pages = size >> 12;
+   unsigned b = pages ? util_logbase2(pages) : 0;
+   if (b >= PSP2SGX_BO_CACHE_BUCKETS)
+      b = PSP2SGX_BO_CACHE_BUCKETS - 1;
+   return &screen->bo_buckets[h][b];
+}
+
 static void
 cache_trim(struct psp2sgx_screen *screen, int64_t now)
 {
@@ -45,6 +57,7 @@ cache_trim(struct psp2sgx_screen *screen, int64_t now)
           screen->bo_cache_bytes <= CACHE_BYTES)
          break;
       list_del(&bo->cache_link);
+      list_del(&bo->bucket_link);
       screen->bo_cache_bytes -= bo->size;
       bo_free(bo);
    }
@@ -54,11 +67,12 @@ cache_trim(struct psp2sgx_screen *screen, int64_t now)
 static struct psp2sgx_bo *
 cache_get(struct psp2sgx_screen *screen, uint32_t size, uint32_t flags)
 {
+   struct list_head *bucket = bo_bucket(screen, size, flags & PSP2SGX_BO_HEAP_MASK);
    struct psp2sgx_bo *found = NULL;
    int checked = 0;
 
    simple_mtx_lock(&screen->bo_lock);
-   list_for_each_entry(struct psp2sgx_bo, bo, &screen->bo_cache, cache_link) {
+   list_for_each_entry(struct psp2sgx_bo, bo, bucket, bucket_link) {
       if (bo->size != size || bo->flags != flags)
          continue;
       if ((flags & PSP2SGX_BO_CDRAM) && !bo->cdram)
@@ -69,6 +83,7 @@ cache_get(struct psp2sgx_screen *screen, uint32_t size, uint32_t flags)
          continue;
       }
       list_del(&bo->cache_link);
+      list_del(&bo->bucket_link);
       screen->bo_cache_bytes -= bo->size;
       found = bo;
       break;
@@ -142,6 +157,7 @@ psp2sgx_bo_create(struct psp2sgx_screen *screen, uint32_t size, uint32_t flags,
    bo->cdram = create.placement == PSP2SGX_BO_PLACEMENT_CDRAM;
    bo->name = name;
    list_inithead(&bo->cache_link);
+   list_inithead(&bo->bucket_link);
    return bo;
 }
 
@@ -282,6 +298,7 @@ psp2sgx_bo_last_unreference(struct psp2sgx_bo *bo)
    simple_mtx_lock(&screen->bo_lock);
    bo->cache_time = now;
    list_addtail(&bo->cache_link, &screen->bo_cache);
+   list_addtail(&bo->bucket_link, bo_bucket(screen, bo->size, bo->heap));
    screen->bo_cache_bytes += bo->size;
    cache_trim(screen, now);
    simple_mtx_unlock(&screen->bo_lock);

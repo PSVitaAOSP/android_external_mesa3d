@@ -54,8 +54,11 @@ struct psp2sgx_screen {
    uint32_t max_reg_ops;
    uint32_t cdram_size;         /* 0: no CDRAM (every BO in system memory) */
 
+#define PSP2SGX_BO_CACHE_BUCKETS 16
+
    simple_mtx_t bo_lock;
-   struct list_head bo_cache;   /* idle BOs of the general and PDS heaps */
+   struct list_head bo_cache;   /* idle BOs of the general and PDS heaps (LRU order) */
+   struct list_head bo_buckets[2][PSP2SGX_BO_CACHE_BUCKETS];
    uint32_t bo_cache_bytes;
 
    /* exported and imported BOs by GEM handle: an import of a buffer this

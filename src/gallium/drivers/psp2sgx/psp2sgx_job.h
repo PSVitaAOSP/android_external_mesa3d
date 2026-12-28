@@ -182,6 +182,20 @@ struct psp2sgx_job {
 
    /* the scene's background record slot the render uses, or -1 */
    int bg_slot, bg_slot2;       /* the background records' slots (bg_slot2: the reload) */
+
+   /* per-job draw PDS / MTE state packet memoization */
+   struct psp2sgx_variant *last_fs_variant;
+   uint8_t last_fs_link[SGX_MAX_VARYINGS];
+   uint32_t last_pds_tex[4];
+   uint32_t last_fs_prim, last_fs_prim_units;
+   uint32_t last_fs_sa, last_fs_num_sa, last_fs_sec, last_fs_sec_units;
+   uint32_t last_vs_sa, last_vs_num_sa, last_vs_sec, last_vs_sec_units;
+   bool has_last_state;
+   uint32_t last_state[24];
+   uint32_t last_copy_pds, last_copy_units;
+   uint32_t last_sa_va[2];
+   uint32_t last_sa_len[2];
+   uint32_t last_sa_img[2][128];
 };
 
 struct psp2sgx_job *psp2sgx_job_create(struct psp2sgx_context *ctx);
