@@ -68,7 +68,7 @@ prog_meta_cache_key(struct disk_cache *cache, const void *raw_nir, size_t raw_si
    struct blob b;
 
    blob_init(&b);
-   blob_write_bytes(&b, "sgx_meta_v4", 11);
+   blob_write_bytes(&b, "sgx_meta_v5", 11);
    blob_write_uint8(&b, stage);
    blob_write_bytes(&b, raw_nir, raw_size);
    disk_cache_compute_key(cache, b.data, b.size, ckey);
@@ -175,7 +175,7 @@ program_create(struct pipe_context *pctx, const struct pipe_shader_state *cso,
          size_t msize = 0;
 
          blob_init(&blob);
-         nir_serialize(&blob, nir, false);
+         nir_serialize(&blob, nir, true);
          if (blob.out_of_memory) {
             blob_finish(&blob);
             ralloc_free(nir);
@@ -343,7 +343,7 @@ program_create(struct pipe_context *pctx, const struct pipe_shader_state *cso,
       nir_print_shader(nir, ctx->screen->debug_out);
    if (!prog->nir_blob) {
       blob_init(&blob);
-      nir_serialize(&blob, nir, false);
+      nir_serialize(&blob, nir, true);
       ralloc_free(nir);
       if (blob.out_of_memory) {
          blob_finish(&blob);
@@ -596,7 +596,7 @@ dump_variant(const struct psp2sgx_program *prog, const struct nir_shader *nir,
 
 /* A compiled variant's flat form: everything the draws and the upload read,
  * without the debug listing. Bump the version when the layout changes. */
-#define SHADER_CACHE_VERSION 36
+#define SHADER_CACHE_VERSION 37
 
 static void
 shader_serialize(struct blob *b, const struct sgx_shader *sh)
@@ -1447,8 +1447,8 @@ psp2sgx_link_shader(struct pipe_context *pctx, void **handles)
       struct blob bf, bv;
       blob_init(&bf);
       blob_init(&bv);
-      nir_serialize(&bf, fs, false);
-      nir_serialize(&bv, vs, false);
+      nir_serialize(&bf, fs, true);
+      nir_serialize(&bv, vs, true);
       if (!bf.out_of_memory && !bv.out_of_memory) {
          free(fs_prog->nir_blob);
          blob_finish_get_buffer(&bf, &fs_prog->nir_blob, &fs_prog->nir_size);
