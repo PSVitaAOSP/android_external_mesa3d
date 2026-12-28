@@ -1160,6 +1160,7 @@ void Encoder::VecWord(VecOp op, Dst dst, Src src1, Src src2, Pred pred, bool nos
         Fail("usse: the second source of a vector operation cannot be negated");
     }
     const uint64_t swz1 = Swizzle12(src1.swz);
+    const uint8_t rmask = op == VecOp::Dp ? uint8_t{0xf} : dst.mask;
     Push(Pack(PatV32Nmad, {
         {'p', ExtVecPred(pred)}, {'s', skip_invalid ? 1u : 0u}, {'r', (swz1 >> 10) & 3},
         {'y', sync_start ? 1u : 0u}, {'d', dext},
@@ -1169,7 +1170,7 @@ void Encoder::VecWord(VecOp op, Dst dst, Src src1, Src src2, Pred pred, bool nos
         {'l', s2b}, {'f', DoubledNum(dst.reg, 7)}, {'z', swz1 & 0x7f},
         {'g', static_cast<uint64_t>(op)}, {'h', DoubledNum(src1.reg, 7)},
         {'j', DoubledNum(src2.reg, 7)},
-    }), 43, Reads(src1, dst.mask) | Reads(src2, dst.mask), Writes(dst, pred));
+    }), 43, Reads(src1, rmask) | Reads(src2, rmask), Writes(dst, pred));
     sync_start = false;
 }
 
@@ -1237,13 +1238,15 @@ void Encoder::Mad16(Dst dst, Src src0, Src src1, Src src2) {
     const auto [s1b, s1ext] = Src12Bank(src1.reg.bank);
     const auto [s2b, s2ext] = Src12Bank(src2.reg.bank);
     const uint64_t mask = ((dst.mask & 1) ? 0x3 : 0) | ((dst.mask & 2) ? 0xc : 0);
+    const uint8_t m4 = static_cast<uint8_t>(mask);
+    const Dst d4 = {dst.reg, m4};
     Push(Pack(PatVmad2, {
         {'d', 1}, {'p', 0}, {'s', skip_invalid ? 1u : 0u}, {'r', sw0 >> 2}, {'y', 0},
         {'c', 0}, {'b', s1ext}, {'a', s2ext}, {'w', sw2},
         {'i', sw1 >> 2}, {'n', 0}, {'e', mask}, {'m', 0}, {'o', 0}, {'k', s0b}, {'t', db},
         {'f', s1b}, {'g', s2b}, {'h', DoubledNum(dst.reg, 7)}, {'z', sw1 & 3}, {'j', sw0 & 3},
         {'l', DoubledNum(src0.reg, 7)}, {'q', DoubledNum(src1.reg, 7)}, {'u', DoubledNum(src2.reg, 7)},
-    }), 43, 0, 0);
+    }), 43, Reads(src0, m4) | Reads(src1, m4) | Reads(src2, m4), Writes(d4, Pred::None));
 }
 
 void Encoder::Comp16(CompOp op, Dst dst, Src src, uint8_t src_comp, bool f16_src, bool f16_dst) {

@@ -533,7 +533,8 @@ fs_key(struct psp2sgx_context *ctx, struct sgx_key *key)
                           ctx->framebuffer.samples;
 
       const unsigned drop = ns > 1 ? ~ctx->sample_mask & ((1u << ns) - 1) : 0;
-      const bool a2c = ns > 1 && ctx->blend->alpha_to_coverage;
+      const bool a2c = ns > 1 && ctx->blend->alpha_to_coverage &&
+                       cbuf->texture && !(key->fs.rt_int & 1u);
       /* a texture keeping its samples is stored at pixel rate, each covered sample, but
        * for a blend, a colour mask or a read of the target: each sample's own texel */
       const bool kept_per_sample = key->fs.rt_samples &&
@@ -3054,26 +3055,31 @@ clear(struct pipe_context *pctx, unsigned buffers, uint32_t color_clear_mask,
       return;
    }
 
-   /* Depth and stencil start from the background's values only beside a
-    * colour clear, whose quad reaches every tile, and only both of them:
-    * a tile no primitive reaches keeps its memory, and a render that
-    * loads (one of the two kept) overwrites the background's. Any other
-    * depth or stencil clear is a quad that writes them. */
+   /* Depth and stencil start from the background's values beside a colour clear
+    * or on a depth-only framebuffer (PROCESSEMPTY writes every tile via ZLS),
+    * when all present depth/stencil channels are cleared. Any other clear is a
+    * quad that writes them. */
    if (zs) {
       bool has_s = util_format_has_stencil(
          util_format_description(ctx->framebuffer.zsbuf.texture->format));
+      bool has_cbuf = false;
+      for (unsigned i = 0; i < ctx->framebuffer.nr_cbufs && i < SGX_MAX_RTS; i++) {
+         if (ctx->framebuffer.cbufs[i].texture) {
+            has_cbuf = true;
+            break;
+         }
+      }
 
-      zs_background = colour && (zs & PIPE_CLEAR_DEPTH) &&
+      zs_background = (colour || !has_cbuf) && (zs & PIPE_CLEAR_DEPTH) &&
                       (!has_s || (zs & PIPE_CLEAR_STENCIL));
    }
-   /* A colour clear is the render's start: after draws it begins a new
-    * render, and so does a second colour clear (the first one's quad is
-    * drawn) */
-   if (colour && ctx->job && (ctx->job->num_draws > ctx->job->clear_draws ||
-                              ctx->job->clear_draws ||
-                              (ctx->job->clear_color &&
-                               ((color_clear_mask & 0xfu) != 0xfu ||
-                                colours != PIPE_CLEAR_COLOR0))))
+   /* A full-target background clear starts a new render after prior draws. */
+   if ((colour || zs_background) && ctx->job &&
+       (ctx->job->num_draws > ctx->job->clear_draws ||
+        ctx->job->clear_draws ||
+        (colour && ctx->job->clear_color &&
+         ((color_clear_mask & 0xfu) != 0xfu ||
+          colours != PIPE_CLEAR_COLOR0))))
       psp2sgx_flush(ctx, NULL);
    job = psp2sgx_get_job(ctx);
    if (!job)

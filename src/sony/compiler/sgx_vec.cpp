@@ -576,6 +576,7 @@ private:
    bool tex_mem = false;
    std::vector<sgx_sa_word> mem_tex;
    bool ubo_const = false;           /* one read at a constant offset */
+   bool ubo_const_far = false;       /* one constant-offset read > 508B (needs sixteen) */
 
    /* GXP Secondary Program uniform hoisting */
    enum class SecState : uint8_t { None, Internal, Output };
@@ -2026,6 +2027,7 @@ Tx::TryAlu16(nir_alu_instr *alu)
                tmps.push_back(a);
          }
          const Src sb = Materialize16(b, 4, tmps);
+         FlushWait();
          Operand r = Fresh(2);
          r.f16 = true;
          r.swz = XXXX;
@@ -2034,6 +2036,38 @@ Tx::TryAlu16(nir_alu_instr *alu)
             Unref(t);
          Define(d, r);
          return true;
+      }
+      if (dn == 3) {
+         Operand a = AluSrc16(alu, 0, 3);
+         Operand b = AluSrc16(alu, 1, 3);
+         /* Vec4Std[15] is {X, Y, Z, One}: put Zero in lane w of src1 and One in
+          * lane w of src2 so lane w evaluates 0.0 * 1.0 = +0.0 (never reads b.w,
+          * so 100% IEEE-safe even if b.w holds uninitialized NaN/Inf). */
+         auto can_dot3_src2 = [](const Operand &o) {
+            return o.f16 && o.mod == Mod::None && o.reg.bank != Bank::Const &&
+                   o.swz[0] == Ch::X && o.swz[1] == Ch::Y && o.swz[2] == Ch::Z;
+         };
+         if (!can_dot3_src2(b) && can_dot3_src2(a))
+            std::swap(a, b);
+         if (can_dot3_src2(b)) {
+            std::vector<Operand> tmps;
+            if (!a.f16) {
+               a = ToF16(a, 3);
+               if (a.quad >= 0)
+                  tmps.push_back(a);
+            }
+            a.swz[3] = Ch::Zero;
+            b.swz[3] = Ch::One;
+            FlushWait();
+            Operand r = Fresh(2);
+            r.f16 = true;
+            r.swz = XXXX;
+            e.Vec16(VecOp::Dp, {Pair(r.reg, 0), 0x1}, Direct16(a), Direct16(b));
+            for (Operand &t : tmps)
+               Unref(t);
+            Define(d, r);
+            return true;
+         }
       }
       Operand a = AluSrc16(alu, 0, dn);
       Operand b = AluSrc16(alu, 1, dn);
@@ -4965,7 +4999,7 @@ Tx::MemLoad(int base_sa, unsigned offset, unsigned comps)
       Refuse("a load at an offset not a multiple of four bytes");
    FlushWait();
    r = Fresh(4, false, true);
-   if (in_secondary && offset / 4 <= 127) {
+   if (offset / 4 <= 127) {
       e.Lda32(r.reg, from, nullptr, static_cast<uint8_t>(offset / 4), 4, 0);
       wait_pending = true;
       const unsigned pad = comps == 3 ? 2u : 0u;
@@ -8218,6 +8252,7 @@ Tx::Scan()
             if (bi && slot < SGX_MAX_UBOS)
                ubo_blocks |= 1u << slot;
             ubo_const |= (oc != nullptr);
+            ubo_const_far |= (oc != nullptr && oc[0].u32 / 4u > 127u);
             break;
          }
          /* SsboAddress's words: the base less one word for a load, the base for a store or
@@ -10294,8 +10329,46 @@ Tx::FindSecHoist()
 
    std::vector<bool> is_uniform(n_defs, false);
    std::vector<bool> has_real_alu(n_defs, false);
+   std::vector<bool> is_f16_root(n_defs, false);
    std::vector<nir_instr *> def_instr(n_defs, nullptr);
    std::vector<nir_instr *> all_instrs;
+
+   auto is_sec_f16_alu = [](nir_op op) -> bool {
+      switch (op) {
+      case nir_op_mov:
+      case nir_op_fneg:
+      case nir_op_fabs:
+      case nir_op_vec2:
+      case nir_op_vec3:
+      case nir_op_vec4:
+      case nir_op_f2f16:
+      case nir_op_f2f16_rtne:
+      case nir_op_f2f16_rtz:
+      case nir_op_fadd:
+      case nir_op_fsub:
+      case nir_op_fmul:
+      case nir_op_ffma:
+      case nir_op_fmin:
+      case nir_op_fmax:
+      case nir_op_fsat:
+      case nir_op_ffloor:
+      case nir_op_fceil:
+      case nir_op_ftrunc:
+      case nir_op_ffract:
+      case nir_op_fsign:
+      case nir_op_fdot2:
+      case nir_op_fdot3:
+      case nir_op_fdot4:
+      case nir_op_bcsel:
+      case nir_op_frcp:
+      case nir_op_frsq:
+      case nir_op_fexp2:
+      case nir_op_flog2:
+         return true;
+      default:
+         return false;
+      }
+   };
 
    auto sec_alu_kind = [](nir_op op) -> int {
       /* 0 = unsupported, 1 = trivial (mov/neg/abs/vec), 2 = real ALU */
@@ -10330,6 +10403,7 @@ Tx::FindSecHoist()
       case nir_op_f2f16:
       case nir_op_f2f16_rtne:
       case nir_op_f2f16_rtz:
+      case nir_op_f2f32:
       case nir_op_b2i32:
       case nir_op_b2b32:
       case nir_op_b2b1:
@@ -10339,6 +10413,7 @@ Tx::FindSecHoist()
       case nir_op_ffma:
       case nir_op_fmin:
       case nir_op_fmax:
+      case nir_op_fsat:
       case nir_op_frcp:
       case nir_op_frsq:
       case nir_op_ffloor:
@@ -10378,7 +10453,9 @@ Tx::FindSecHoist()
          def_instr[d->index] = instr;
          if (instr->type == nir_instr_type_load_const) {
             nir_load_const_instr *lc = nir_instr_as_load_const(instr);
-            if (d->bit_size != 32 && d->bit_size != 1)
+            if (d->bit_size != 32 && d->bit_size != 16 && d->bit_size != 1)
+               continue;
+            if (d->bit_size == 16 && LoadConstIsInt16(lc))
                continue;
             float v[4];
             uint32_t bits[4];
@@ -10396,17 +10473,20 @@ Tx::FindSecHoist()
                nir_const_value *cv = nir_src_as_const_value(in->src[0]);
                if (cv) {
                   const unsigned slot = static_cast<unsigned>(nir_intrinsic_base(in)) + cv[0].u32;
-                  if (slot < 256 && !uniform_mem[slot] &&
-                      !(!key->gxp_mode && uniform_f16_only[slot] && !uniform_dynamic))
+                  if (slot < 256 && !uniform_mem[slot]) {
                      is_uniform[d->index] = true;
+                     if (!key->gxp_mode && uniform_f16_only[slot] && !uniform_dynamic)
+                        is_f16_root[d->index] = true;
+                  }
                }
             } else if (in->intrinsic == nir_intrinsic_load_ubo) {
                int psa = -1;
                unsigned plane = 0;
                bool pf16 = false;
                if (FindPromotedUbo(in, psa, plane, &pf16)) {
-                  if (!pf16)
-                     is_uniform[d->index] = true;
+                  is_uniform[d->index] = true;
+                  if (pf16)
+                     is_f16_root[d->index] = true;
                } else if (!key->gxp_mode && d->bit_size == 32 && d->num_components <= 4 &&
                           block->cf_node.parent == &impl->cf_node) {
                   /* Non-promoted static-offset UBO load (past CPU SA cap or GPU-written BO):
@@ -10429,8 +10509,8 @@ Tx::FindSecHoist()
                                   alu->op == nir_op_f2f16_rtz;
             if (!kind || d->num_components > 4)
                continue;
-            if (is_f2f16) {
-               if (d->bit_size != 16 || d->num_components != 1)
+            if (d->bit_size == 16) {
+               if (!is_sec_f16_alu(alu->op))
                   continue;
             } else if (d->bit_size != 32 && d->bit_size != 1) {
                continue;
@@ -10439,12 +10519,17 @@ Tx::FindSecHoist()
                continue;
             bool ok = true;
             bool any_real = (kind == 2);
+            if (is_f2f16) {
+               nir_def *sd = alu->src[0].src.ssa;
+               if (sd->index < n_defs && is_f16_root[sd->index])
+                  any_real = false;
+            }
             bool any_uniform_root = false;
             const unsigned nsrc = nir_op_infos[alu->op].num_inputs;
             for (unsigned i = 0; i < nsrc && ok; i++) {
                nir_def *sd = alu->src[i].src.ssa;
                if (sd->index >= n_defs || !is_uniform[sd->index] ||
-                   (sd->bit_size != 32 && sd->bit_size != 1)) {
+                   (sd->bit_size != 32 && sd->bit_size != 16 && sd->bit_size != 1)) {
                   ok = false;
                } else {
                   any_real |= has_real_alu[sd->index];
@@ -10492,12 +10577,24 @@ Tx::FindSecHoist()
    }
 
    bool any_ubo_cand = false;
+   bool sec_need_sixteen_est = false;
+   uint32_t sec_ubo_slots = 0;
    for (nir_instr *instr : all_instrs) {
       nir_def *d = nir_instr_def(instr);
       if (d && cand[d->index] && instr->type == nir_instr_type_intrinsic &&
           nir_instr_as_intrinsic(instr)->intrinsic == nir_intrinsic_load_ubo) {
-         any_ubo_cand = true;
-         break;
+         nir_intrinsic_instr *in = nir_instr_as_intrinsic(instr);
+         int psa = -1;
+         unsigned plane = 0;
+         if (!FindPromotedUbo(in, psa, plane)) {
+            any_ubo_cand = true;
+            nir_const_value *bc = nir_src_as_const_value(in->src[0]);
+            if (bc && bc[0].u32 < 32u)
+               sec_ubo_slots |= 1u << bc[0].u32;
+            nir_const_value *oc = nir_src_as_const_value(in->src[1]);
+            if (oc && oc[0].u32 / 4u > 127u)
+               sec_need_sixteen_est = true;
+         }
       }
    }
 
@@ -10505,13 +10602,17 @@ Tx::FindSecHoist()
    const unsigned gxp_cwords =
       (s->constant_data && s->constant_data_size > 0 && s->constant_data_size <= 256)
          ? ((s->constant_data_size + 3u) / 4u) : 0u;
+   const unsigned distinct_ubo_slots =
+      static_cast<unsigned>(__builtin_popcount(sec_ubo_slots));
+   const unsigned min_scratch =
+      any_ubo_cand ? (sec_need_sixteen_est ? 10u : 8u) : 6u;
    const unsigned est_used = key->gxp_mode
       ? (sh->num_sa + gxp_cwords +
          4u * static_cast<unsigned>(__builtin_popcount(samplers_used)) +
          2u * static_cast<unsigned>(__builtin_popcount(ubo_blocks)) +
          static_cast<unsigned>(lits.size()) + 12u)
-      : (plan[3] + plan[1] + 4u);
-   const unsigned sa_limit = key->gxp_mode ? 116u : (any_ubo_cand ? 114u : 120u);
+      : (std::max<unsigned>(sh->num_sa, plan[3] + plan[1]) + distinct_ubo_slots + 8u);
+   const unsigned sa_limit = key->gxp_mode ? 116u : (124u - min_scratch);
    const unsigned max_words =
       key->gxp_mode
          ? ((est_used + 16u < sa_limit) ? (sa_limit - est_used - 16u) : 0u)
@@ -10531,8 +10632,8 @@ Tx::FindSecHoist()
       nir_def *d = nir_instr_def(instr);
       if (!d || !cand[d->index])
          continue;
-      const bool is_f16_scalar = (d->bit_size == 16 && d->num_components == 1);
-      if (d->bit_size != 32 && !is_f16_scalar)
+      const bool is_f16 = (d->bit_size == 16 && d->num_components <= 4);
+      if (d->bit_size != 32 && !is_f16)
          continue;
       bool primary_use = false;
       nir_foreach_use_including_if(src, d) {
@@ -10552,7 +10653,7 @@ Tx::FindSecHoist()
       const uint8_t comps = d->num_components;
       unsigned slot, next_words;
       Operand o{};
-      if (is_f16_scalar) {
+      if (is_f16 && comps == 1) {
          if (cur_f16_pair < 0 || cur_f16_lane == 4) {
             slot = (sec_out_words + 1u) & ~1u;
             next_words = slot + 2u;
@@ -10568,6 +10669,19 @@ Tx::FindSecHoist()
          o.f16 = true;
          o.swz = {ch, ch, ch, ch};
          sec_outs.push_back({d, sym, 1, true, static_cast<uint8_t>(cur_f16_lane++)});
+      } else if (is_f16) {
+         slot = (sec_out_words + 1u) & ~1u;
+         next_words = slot + 2u;
+         if (next_words > max_words || SecSymBase + slot + 2u >= 254u)
+            continue;
+         const uint16_t sym = static_cast<uint16_t>(SecSymBase + slot);
+         o.reg = Reg::Sa(static_cast<uint8_t>(sym));
+         o.f16 = true;
+         const unsigned pad = comps == 3 ? 2u : 0u;
+         for (unsigned c = 0; c < 4; c++)
+            o.swz[c] = static_cast<Ch>(c < comps ? c : pad);
+         sec_outs.push_back({d, sym, comps, true, 0});
+         sec_out_words = next_words;
       } else if (comps == 1) {
          slot = sec_out_words;
          next_words = slot + 1u;
@@ -10748,10 +10862,60 @@ Tx::EmitSecondary()
       out_idx[sec_outs[i].def->index] = static_cast<int>(i);
    std::vector<bool> flushed(sec_outs.size(), false);
 
+   auto emit_sec_out = [&](const SecOut &so) {
+      Operand v = Value(so.def);
+      FlushWait();
+      if (so.f16) {
+         const Reg dst = Reg::Sa(static_cast<uint8_t>(so.sym_sa));
+         if (so.comps == 1) {
+            const uint8_t bit = static_cast<uint8_t>(1u << so.f16_lane);
+            if (v.f16) {
+               const Ch ch = v.swz[0];
+               e.Vec16(VecOp::Add, {dst, 0x3}, {v.reg, {ch, ch, ch, ch}, v.mod},
+                       {Reg::C(0), XXXX}, Pred::None, false, bit);
+            } else if (v.mod != Mod::None || IsConst(v.swz[0]) ||
+                       v.reg.bank == Bank::Const || v.reg.bank == Bank::Internal) {
+               Operand tmp = Fresh(1);
+               MoveLane(tmp.reg, 1, v, 0, Pred::None);
+               e.PackF16X({dst, bit}, tmp.reg, 0);
+               Unref(tmp);
+            } else {
+               const Ch ch = v.swz[0];
+               e.PackF16X({dst, bit}, PairOf(v.reg, ch),
+                          static_cast<uint8_t>(static_cast<unsigned>(ch) & 1u));
+            }
+         } else {
+            const uint8_t m16 = so.comps > 2 ? 3u : 1u;
+            if (v.f16) {
+               e.Vec16(VecOp::Add, {dst, m16}, Direct16(v), {Reg::C(0), XXXX});
+            } else {
+               Operand p = ToF16(v, so.comps);
+               e.Vec16(VecOp::Add, {dst, m16}, Direct16(p), {Reg::C(0), XXXX});
+               Unref(p);
+            }
+         }
+      } else if (so.comps == 1) {
+         const Reg pair = Reg::Sa(static_cast<uint8_t>(so.sym_sa & ~1u));
+         const uint8_t bit = (so.sym_sa & 1u) ? 2u : 1u;
+         MoveLane(pair, bit, v, 0, Pred::None);
+      } else {
+         StoreOperand(Reg::Sa(static_cast<uint8_t>(so.sym_sa)),
+                      static_cast<uint8_t>((1u << so.comps) - 1), v);
+      }
+      Release(so.def);
+   };
+
    for (nir_instr *instr : sec_instrs) {
       nir_def *d = nir_instr_def(instr);
       const int oi = (d && d->index < out_idx.size()) ? out_idx[d->index] : -1;
-      if (oi >= 0 && sec_outs[oi].f16 && instr->type == nir_instr_type_alu) {
+      const bool direct_f2f16_scalar =
+         oi >= 0 && sec_outs[oi].f16 && sec_outs[oi].comps == 1 &&
+         vals[d->index].uses == 1 && instr->type == nir_instr_type_alu &&
+         (nir_instr_as_alu(instr)->op == nir_op_f2f16 ||
+          nir_instr_as_alu(instr)->op == nir_op_f2f16_rtne ||
+          nir_instr_as_alu(instr)->op == nir_op_f2f16_rtz) &&
+         !AluSrcRaw(nir_instr_as_alu(instr), 0, 1).f16;
+      if (direct_f2f16_scalar) {
          const SecOut &so = sec_outs[oi];
          Operand lv = AluSrc(nir_instr_as_alu(instr), 0, 1);
          FlushWait();
@@ -10782,19 +10946,8 @@ Tx::EmitSecondary()
          default:
             break;
          }
-         if (oi >= 0 && !sec_outs[oi].f16 && vals[d->index].uses == 1) {
-            const SecOut &so = sec_outs[oi];
-            Operand v = Value(so.def);
-            FlushWait();
-            if (so.comps == 1) {
-               const Reg pair = Reg::Sa(static_cast<uint8_t>(so.sym_sa & ~1u));
-               const uint8_t bit = (so.sym_sa & 1u) ? 2u : 1u;
-               MoveLane(pair, bit, v, 0, Pred::None);
-            } else {
-               StoreOperand(Reg::Sa(static_cast<uint8_t>(so.sym_sa)),
-                            static_cast<uint8_t>((1u << so.comps) - 1), v);
-            }
-            Release(so.def);
+         if (oi >= 0 && vals[d->index].uses == 1) {
+            emit_sec_out(sec_outs[oi]);
             flushed[oi] = true;
          }
       }
@@ -10807,18 +10960,7 @@ Tx::EmitSecondary()
    for (size_t i = 0; i < sec_outs.size(); i++) {
       if (flushed[i])
          continue;
-      const SecOut &so = sec_outs[i];
-      Operand v = Value(so.def);
-      FlushWait();
-      if (so.comps == 1) {
-         const Reg pair = Reg::Sa(static_cast<uint8_t>(so.sym_sa & ~1u));
-         const uint8_t bit = (so.sym_sa & 1u) ? 2u : 1u;
-         MoveLane(pair, bit, v, 0, Pred::None);
-      } else {
-         StoreOperand(Reg::Sa(static_cast<uint8_t>(so.sym_sa)),
-                      static_cast<uint8_t>((1u << so.comps) - 1), v);
-      }
-      Release(so.def);
+      emit_sec_out(sec_outs[i]);
       for (Operand &t : read_temps)
          Unref(t);
       read_temps.clear();
@@ -10848,7 +10990,8 @@ Tx::EmitSecondary()
    const uint16_t hoist_base = static_cast<uint16_t>((sh->num_sa + 1u) & ~1u);
    const uint16_t scratch_base = static_cast<uint16_t>((hoist_base + sec_out_words + 1u) & ~1u);
    const uint8_t sec_cap = key->gxp_mode ? 120u : 124u;
-   if (scratch_base + 4u > sec_cap)
+   const unsigned req_scratch = sec_has_ubo_load ? (sec_need_sixteen ? 8u : 6u) : 4u;
+   if (scratch_base + req_scratch > sec_cap)
       Refuse("secondary program SA budget exceeded");
 
    e.RemapSecAttr(SecSymBase, hoist_base, false);
@@ -10857,7 +11000,7 @@ Tx::EmitSecondary()
    sec_e.secondary = true;
    sec_e.skip_invalid = true;
    sec_e.split_pairs = true;
-   sec_e.dual_issue = false;
+   sec_e.dual_issue = true;
    sec_e.AddClass({Bank::PrimAttr, static_cast<uint8_t>(scratch_base), sec_cap});
 
    Encoder sec_enc;
@@ -11044,9 +11187,9 @@ Tx::Run()
       p1_inited = true;
       has_kill = true;
    }
-   if (std::any_of(uniform_mem, uniform_mem + 256, [](bool m) { return m; }) ||
-       sh->num_mem_literals || ubo_const || tex_mem) {
-      /* the loads at constant offsets (MemLoad) multiply it by their rows,
+   if (std::any_of(uniform_mem + 32, uniform_mem + 256, [](bool m) { return m; }) ||
+       sh->num_mem_literals > 32u || ubo_const_far) {
+      /* the loads at constant offsets > 508 bytes (MemLoad) multiply it by their rows,
        * for the whole program: defined here, before any branch */
       sixteen = Fresh(1);
       e.Bitwise(BwOp::Or, sixteen.reg, IOp::Imm(0), IOp::Imm(16));

@@ -905,67 +905,99 @@ psp2sgx_job_draw(struct psp2sgx_job *job, const struct psp2sgx_draw *d)
       r = tx - 1;
       bt = ty - 1;
    }
-   i = 0;
-   state[i++] = 0xdfff;
-   state[i++] = isp_a;                                  /* ISPA front */
-   state[i++] = isp_b;                                  /* ISPB (a) */
-   state[i++] = isp_c;                                  /* ISPC */
-   state[i++] = isp_a_back;                             /* back face */
-   state[i++] = isp_b;
-   state[i++] = isp_c_back;
-   state[i++] = pds_ptr(fs_sec, fs_sec_units);
-   state[i++] = psp2sgx_pixel_dms(fs_pa, fs->pixel_temps, fs_sa_regs) |
-                pds_msbs(fs_sec, fs_prim);
-   state[i++] = pds_ptr(fs_prim, fs_prim_units);
-   /* region clip: draw only inside the tiles l..r x t..bt (b: OUTSIDE
-    * mode).  Tile-granular: the pixel-exact scissor is not done yet (c) */
-   state[i++] = 2u << 30 | (l & 0xff) << 16 | (r & 0xff);
-   state[i++] = (t & 0xff) << 16 | (bt & 0xff);
-   state[i++] = fui_(d->viewport_translate[0]);         /* (a) order */
-   state[i++] = fui_(d->viewport_scale[0]);
-   state[i++] = fui_(d->viewport_translate[1]);
-   state[i++] = fui_(d->viewport_scale[1]);
-   state[i++] = fui_(d->viewport_translate[2]);
-   state[i++] = fui_(d->viewport_scale[2]);
-   state[i++] = 0;                                      /* WRAP */
-   /* position and a texture coordinate set per varying, of its words */
-   state[i++] = (4 + vs->num_varying_words + (vs->writes_psiz ? 1 : 0)) << 24 |
-                OUTSELECTS_WPRESENT | (vs->writes_psiz ? OUTSELECTS_SIZE : 0);
-   state[i++] = 0x3727c5ac;                             /* WCLAMP 1e-5 (a) */
-   state[i++] = MTECTRL_WCLAMPEN | cull;                /* (a) */
-   {
-      uint32_t texsize = 0;
+   const uint32_t clip0 = 2u << 30 | (l & 0xff) << 16 | (r & 0xff);
+   const uint32_t clip1 = (t & 0xff) << 16 | (bt & 0xff);
+   const uint32_t mte_ctrl = MTECTRL_WCLAMPEN | cull;
 
-      for (k = 0; k < vs->num_varyings; k++)            /* UV or UVST */
-         texsize |= (vs->varyings[k].components == 2 ? 1u : 7u) << (3 * k);
-      state[i++] = texsize;
-   }
-   state[i++] = 0;                                      /* TEXFLOAT: F32 */
-   assert(i == STATE_WORDS);
-
-   /* ... and the program that loads it (b: the runtime state copy
-    *    program; 32 bytes of data as Sony's (a)) */
-   if (job->has_last_state && memcmp(state_buf, job->last_state, sizeof(state_buf)) == 0) {
+   if (job->has_last_state &&
+       job->last_state_vs == d->vs && job->last_state_fs == d->fs &&
+       job->last_state_fs_sec == fs_sec && job->last_state_fs_prim == fs_prim &&
+       job->last_state_fs_sec_units == fs_sec_units &&
+       job->last_state_fs_prim_units == fs_prim_units &&
+       job->last_state[1] == isp_a && job->last_state[2] == isp_b &&
+       job->last_state[3] == isp_c && job->last_state[4] == isp_a_back &&
+       job->last_state[6] == isp_c_back &&
+       job->last_state[10] == clip0 && job->last_state[11] == clip1 &&
+       job->last_state[21] == mte_ctrl &&
+       job->last_state[12] == fui_(d->viewport_translate[0]) &&
+       job->last_state[13] == fui_(d->viewport_scale[0]) &&
+       job->last_state[14] == fui_(d->viewport_translate[1]) &&
+       job->last_state[15] == fui_(d->viewport_scale[1]) &&
+       job->last_state[16] == fui_(d->viewport_translate[2]) &&
+       job->last_state[17] == fui_(d->viewport_scale[2])) {
       copy_pds = job->last_copy_pds;
       copy_units = job->last_copy_units;
    } else {
-      state = psp2sgx_job_alloc(job, false, STATE_WORDS * 4, 16, &state_va);
-      if (!state)
-         return false;
-      memcpy(state, state_buf, sizeof(state_buf));
-      pds_init(&b);
-      k = pds_pair(&b, 0, state_va, pds_doutd1(0, STATE_WORDS));
-      i = pds_pair(&b, 0, doutu0(screen, 0, st->copy_state, 0), 0);
-      pds_word(&b, 1, 0);
-      pds_emit(&b, pds_doutd(k));
-      pds_emit(&b, pds_doutu(i, 0));
-      pds_emit(&b, PDS_HALT);
-      copy_pds = put_pds(job, &b, 16, &copy_units);
-      if (copy_pds) {
-         memcpy(job->last_state, state_buf, sizeof(state_buf));
-         job->last_copy_pds = copy_pds;
-         job->last_copy_units = copy_units;
-         job->has_last_state = true;
+      i = 0;
+      state[i++] = 0xdfff;
+      state[i++] = isp_a;                                  /* ISPA front */
+      state[i++] = isp_b;                                  /* ISPB (a) */
+      state[i++] = isp_c;                                  /* ISPC */
+      state[i++] = isp_a_back;                             /* back face */
+      state[i++] = isp_b;
+      state[i++] = isp_c_back;
+      state[i++] = pds_ptr(fs_sec, fs_sec_units);
+      state[i++] = psp2sgx_pixel_dms(fs_pa, fs->pixel_temps, fs_sa_regs) |
+                   pds_msbs(fs_sec, fs_prim);
+      state[i++] = pds_ptr(fs_prim, fs_prim_units);
+      /* region clip: draw only inside the tiles l..r x t..bt (b: OUTSIDE
+       * mode).  Tile-granular: the pixel-exact scissor is not done yet (c) */
+      state[i++] = clip0;
+      state[i++] = clip1;
+      state[i++] = fui_(d->viewport_translate[0]);         /* (a) order */
+      state[i++] = fui_(d->viewport_scale[0]);
+      state[i++] = fui_(d->viewport_translate[1]);
+      state[i++] = fui_(d->viewport_scale[1]);
+      state[i++] = fui_(d->viewport_translate[2]);
+      state[i++] = fui_(d->viewport_scale[2]);
+      state[i++] = 0;                                      /* WRAP */
+      /* position and a texture coordinate set per varying, of its words */
+      state[i++] = (4 + vs->num_varying_words + (vs->writes_psiz ? 1 : 0)) << 24 |
+                   OUTSELECTS_WPRESENT | (vs->writes_psiz ? OUTSELECTS_SIZE : 0);
+      state[i++] = 0x3727c5ac;                             /* WCLAMP 1e-5 (a) */
+      state[i++] = mte_ctrl;                               /* (a) */
+      {
+         uint32_t texsize = 0;
+
+         for (k = 0; k < vs->num_varyings; k++)            /* UV or UVST */
+            texsize |= (vs->varyings[k].components == 2 ? 1u : 7u) << (3 * k);
+         state[i++] = texsize;
+      }
+      state[i++] = 0;                                      /* TEXFLOAT: F32 */
+      assert(i == STATE_WORDS);
+
+      /* ... and the program that loads it (b: the runtime state copy
+       *    program; 32 bytes of data as Sony's (a)) */
+      if (job->has_last_state && memcmp(state_buf, job->last_state, sizeof(state_buf)) == 0) {
+         copy_pds = job->last_copy_pds;
+         copy_units = job->last_copy_units;
+      } else {
+         state = psp2sgx_job_alloc(job, false, STATE_WORDS * 4, 16, &state_va);
+         if (!state)
+            return false;
+         memcpy(state, state_buf, sizeof(state_buf));
+         pds_init(&b);
+         k = pds_pair(&b, 0, state_va, pds_doutd1(0, STATE_WORDS));
+         i = pds_pair(&b, 0, doutu0(screen, 0, st->copy_state, 0), 0);
+         pds_word(&b, 1, 0);
+         pds_emit(&b, pds_doutd(k));
+         pds_emit(&b, pds_doutu(i, 0));
+         pds_emit(&b, PDS_HALT);
+         copy_pds = put_pds(job, &b, 16, &copy_units);
+         if (copy_pds) {
+            memcpy(job->last_state, state_buf, sizeof(state_buf));
+            job->last_copy_pds = copy_pds;
+            job->last_copy_units = copy_units;
+            job->has_last_state = true;
+         }
+      }
+      if (job->has_last_state) {
+         job->last_state_vs = d->vs;
+         job->last_state_fs = d->fs;
+         job->last_state_fs_sec = fs_sec;
+         job->last_state_fs_prim = fs_prim;
+         job->last_state_fs_sec_units = fs_sec_units;
+         job->last_state_fs_prim_units = fs_prim_units;
       }
    }
 
@@ -1239,6 +1271,7 @@ struct psp2sgx_scene {
    uint32_t *bg_map;
    int bg_fence[BG_SLOTS];
    uint32_t bg_syncobj[BG_SLOTS];
+   uint64_t bg_seq[BG_SLOTS];
    unsigned bg_next;
 };
 
@@ -1397,21 +1430,30 @@ get_scene(struct psp2sgx_context *ctx, const struct tiling *t)
 
 /* A background record slot the GPU is done with */
 static unsigned
-get_bg_slot(struct psp2sgx_screen *screen, struct psp2sgx_scene *sc)
+get_bg_slot(struct psp2sgx_context *ctx, struct psp2sgx_scene *sc)
 {
+   struct psp2sgx_screen *screen = ctx->screen;
    unsigned slot = sc->bg_next;
 
    sc->bg_next = (slot + 1) % BG_SLOTS;
    if (sc->bg_syncobj[slot]) {
-      uint32_t handle = sc->bg_syncobj[slot];
-      struct drm_syncobj_wait w = {
-         .handles = (uintptr_t)&handle,
-         .timeout_nsec = INT64_MAX,
-         .count_handles = 1,
-         .flags = DRM_SYNCOBJ_WAIT_FLAGS_WAIT_ALL,
-      };
-      psp2sgx_ioctl(screen, DRM_IOCTL_SYNCOBJ_WAIT, &w);
+      if (ctx->submit_seq - sc->bg_seq[slot] >= PSP2SGX_SYNCOBJ_RING) {
+         /* The ring handle was recycled for a newer submit; wait on the scene
+          * BO's own dma_resv (almost always already idle). */
+         psp2sgx_bo_wait(sc->bo, PSP2SGX_BO_WAIT_WRITE, UINT64_MAX);
+      } else {
+         uint32_t handle = sc->bg_syncobj[slot];
+         struct drm_syncobj_wait w = {
+            .handles = (uintptr_t)&handle,
+            .timeout_nsec = INT64_MAX,
+            .count_handles = 1,
+            .flags = DRM_SYNCOBJ_WAIT_FLAGS_WAIT_ALL,
+         };
+         if (psp2sgx_ioctl(screen, DRM_IOCTL_SYNCOBJ_WAIT, &w) < 0)
+            psp2sgx_bo_wait(sc->bo, PSP2SGX_BO_WAIT_WRITE, UINT64_MAX);
+      }
       sc->bg_syncobj[slot] = 0;
+      sc->bg_seq[slot] = 0;
    }
    if (sc->bg_fence[slot] >= 0) {
       wait_fence(sc->bg_fence[slot]);
@@ -1439,8 +1481,10 @@ psp2sgx_render_submitted(struct psp2sgx_job *job, int fence_fd, uint32_t syncobj
       }
       if (syncobj) {
          sc->bg_syncobj[slot] = syncobj;
+         sc->bg_seq[slot] = job->ctx->submit_seq;
       } else {
          sc->bg_syncobj[slot] = 0;
+         sc->bg_seq[slot] = 0;
          sc->bg_fence[slot] = dup(fence_fd);
       }
    }
@@ -1566,7 +1610,7 @@ bg_object(struct psp2sgx_job *job, struct psp2sgx_scene *sc, bool load, const ui
    }
    if (!bg_sec || !bg_prim)
       return 0;
-   *slot = (int)get_bg_slot(screen, sc);
+   *slot = (int)get_bg_slot(job->ctx, sc);
    rec = sc->bg_map + *slot * (BG_SLOT_BYTES / 4);
    bg_rec_va = sc->bg_va + *slot * BG_SLOT_BYTES;
    /* the record (a: gpu_es4.c FUN_8100c008): PDS state, the UVs of the
@@ -1926,8 +1970,9 @@ psp2sgx_render_emit(struct psp2sgx_job *job, struct util_dynarray *ops)
       op_write(ops, R_MASTER_ISP_RGN_BASE(i), sc->rgn_va[i]);
    op_write(ops, R_MASTER_ISP_RGN, t.rgn_size);
    /* PROCESSEMPTY (bit 8) invokes the background shader on tiles with no TA
-    * primitives, letting full-screen single-RT clears skip clear_quad(). */
-   const bool pe = job->clear_color && !job->clear_draws && job->cbuf.texture != NULL;
+    * primitives, letting full-screen single-RT and depth-only clears skip clear_quad(). */
+   const bool pe = (job->clear_color && !job->clear_draws && job->cbuf.texture != NULL) ||
+                   (job->clear_depth && !job->cbuf.texture && job->zsbuf.texture != NULL);
    op_write(ops, R_ISP_IPFMISC, pe ? 0x100u : 0u);
    op_write(ops, R_ISP_OGL_MODE, 1);
    op_write(ops, R_ISP_PERPENDICULAR, 0x1e3ce508);      /* 1e-20 */

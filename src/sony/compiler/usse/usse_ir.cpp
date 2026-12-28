@@ -970,6 +970,7 @@ private:
     void CoalesceOutputs();
     void CoalesceVirtualMoves(bool liveness_valid = false);
     void FoldOutputCopy();
+    void ColorDualDrc();
     void HoistSample2D();
     void SinkSampleWaits();
     bool ResultsIntoInternal();
@@ -1290,7 +1291,13 @@ uint8_t InternalWriteLanes(const Inst& inst) {
     case Op::UnpackU8:
         return inst.dst.mask;
     case Op::Vec16:
-        return inst.u[1] != 0 ? 0 : inst.dst.mask;
+        return inst.u[1] != 0
+                   ? 0
+                   : static_cast<uint8_t>(((inst.dst.mask & 1) ? 0x3u : 0u) |
+                                          ((inst.dst.mask & 2) ? 0xcu : 0u));
+    case Op::Mad16:
+        return static_cast<uint8_t>(((inst.dst.mask & 1) ? 0x3u : 0u) |
+                                    ((inst.dst.mask & 2) ? 0xcu : 0u));
     default:
         return 0xf;
     }
@@ -3509,10 +3516,30 @@ void ForEachRead(Inst& inst, RefList& refs, F&& f) {
         f(inst.src[1].reg, LanesRead(inst, inst.src[1], inst.dst.mask));
         break;
     case Op::Vec16: {
-        const uint8_t lanes =
-            static_cast<VecOp>(inst.u[0]) == VecOp::Dp ? uint8_t{0x3} : inst.dst.mask;
-        f(inst.src[0].reg, SwizzleRegs16(inst.src[0], lanes));
-        f(inst.src[1].reg, SwizzleRegs16(inst.src[1], lanes));
+        const bool is_dp = static_cast<VecOp>(inst.u[0]) == VecOp::Dp;
+        const uint8_t regs = is_dp ? uint8_t{0x3} : inst.dst.mask;
+        const uint8_t dmask =
+            is_dp ? uint8_t{0xf}
+                  : (inst.u[1] != 0
+                         ? static_cast<uint8_t>(inst.u[1] & 0xfu)
+                         : static_cast<uint8_t>(((inst.dst.mask & 1) ? 0x3u : 0u) |
+                                                ((inst.dst.mask & 2) ? 0xcu : 0u)));
+        f(inst.src[0].reg, inst.src[0].reg.bank == Bank::Internal
+                               ? SwizzleRegs(inst.src[0], dmask)
+                               : SwizzleRegs16(inst.src[0], regs));
+        f(inst.src[1].reg, inst.src[1].reg.bank == Bank::Internal
+                               ? SwizzleRegs(inst.src[1], dmask)
+                               : SwizzleRegs16(inst.src[1], regs));
+        break;
+    }
+    case Op::Mad16: {
+        const uint8_t dmask = static_cast<uint8_t>(((inst.dst.mask & 1) ? 0x3u : 0u) |
+                                                   ((inst.dst.mask & 2) ? 0xcu : 0u));
+        for (int k = 0; k < 3; k++) {
+            f(inst.src[k].reg, inst.src[k].reg.bank == Bank::Internal
+                                   ? SwizzleRegs(inst.src[k], dmask)
+                                   : SwizzleRegs16(inst.src[k], inst.dst.mask));
+        }
         break;
     }
     case Op::Mad: // component-wise: the destination mask selects the lanes read
@@ -4572,8 +4599,9 @@ void Lowering::HoistSample2D() {
             }
             return false;
         };
-        auto blocks_hoist = [&](const Inst& inst) {
-            if (inst.sync || IsBarrier(inst) || inst.op == Op::KillUnlessP1 ||
+        auto blocks_hoist = [&](std::size_t k) {
+            const Inst& inst = insts[k];
+            if (inst.sync || inst.op == Op::KillUnlessP1 ||
                 inst.op == Op::DepthF || inst.op == Op::NopAfterKill ||
                 inst.op == Op::EndVertex || inst.op == Op::EndSecondary) {
                 return true;
@@ -4581,6 +4609,44 @@ void Lowering::HoistSample2D() {
             if (inst.op == Op::Wdf || inst.op == Op::WdfVertex) {
                 if (inst.u[0] == drc) {
                     return true;
+                }
+                const uint8_t other_drc = inst.u[0];
+                for (std::size_t m = k; m-- > 0;) {
+                    const Inst& prev = insts[m];
+                    if (prev.op == Op::Sample2D) {
+                        if (prev.u[1] == other_drc) {
+                            const uint16_t dw = (prev.ctl == 2) ? 2 : 4;
+                            if (overlaps(src_regs, prev.reg[0], dw) ||
+                                overlaps(dst_regs, prev.reg[0], dw) ||
+                                overlaps(dst_regs, prev.reg[1], 4) ||
+                                (prev.b[0] && overlaps(dst_regs, prev.src[0].reg, 4)) ||
+                                (prev.reg_state && overlaps(dst_regs, prev.xreg[0], 4))) {
+                                return true;
+                            }
+                        }
+                        continue;
+                    }
+                    if (prev.op == Op::Lda32) {
+                        if (prev.u[2] == other_drc) {
+                            const uint16_t dw = prev.u[1] ? prev.u[1] : 4;
+                            if (overlaps(src_regs, prev.reg[0], dw) ||
+                                overlaps(dst_regs, prev.reg[0], dw) ||
+                                overlaps(dst_regs, prev.reg[1], 1) ||
+                                (prev.b[0] && overlaps(dst_regs, prev.src[0].reg, 1))) {
+                                return true;
+                            }
+                        }
+                        continue;
+                    }
+                    if (prev.op == Op::Wdf || prev.op == Op::WdfVertex) {
+                        if (prev.u[0] == other_drc) {
+                            break;
+                        }
+                        continue;
+                    }
+                    if (prev.op == Op::Sta32 || prev.op == Op::Idf || IsBarrier(prev)) {
+                        break;
+                    }
                 }
             } else if (inst.op == Op::Sample2D) {
                 if (inst.u[1] == drc) {
@@ -4590,6 +4656,8 @@ void Lowering::HoistSample2D() {
                 if (inst.u[2] == drc) {
                     return true;
                 }
+            } else if (IsBarrier(inst)) {
+                return true;
             }
             Refs(const_cast<Inst&>(inst), refs);
             for (const Ref& r : refs) {
@@ -4608,7 +4676,7 @@ void Lowering::HoistSample2D() {
         };
         std::size_t best_k = i;
         for (std::size_t k = i; k-- > 0;) {
-            if (blocks_hoist(insts[k])) {
+            if (blocks_hoist(k)) {
                 break;
             }
             if (k == 0 || internal_live_after[k - 1] == 0) {
@@ -4624,62 +4692,66 @@ void Lowering::HoistSample2D() {
     }
 }
 
-void Lowering::SinkSampleWaits() {
-    // 1. Dual-DRC coloring: within each basic block, alternate drc0/drc1 across
-    //    pure Sample2D/Lda32 wait groups so independent texture/memory fetches
-    //    can overlap across Wdf(0)/Wdf(1).
-    // 2. Sink each Wdf/WdfVertex past independent ALU (including Bank::Internal
-    //    chains, landing only where internal_live_before == 0) and across
-    //    other-DRC Sample2D/Lda32/Wdf instructions.
+void Lowering::ColorDualDrc() {
+    // Dual-DRC coloring: within each basic block, alternate drc0/drc1 across
+    // pure Sample2D/Lda32 wait groups so HoistSample2D() and SinkSampleWaits()
+    // can overlap independent texture/memory fetches across Wdf(0)/Wdf(1).
     if (insts.size() < 3) {
         return;
     }
-    {
-        uint8_t next_drc = 0;
-        std::vector<std::size_t> pending;
-        for (std::size_t idx = 0; idx < insts.size(); idx++) {
-            const Inst& p = insts[idx];
-            if (p.op == Op::Sample2D && !p.sync) {
-                if (p.u[1] == 0) {
-                    pending.push_back(idx);
-                } else {
-                    pending.clear();
-                    next_drc = 0;
-                }
-                continue;
-            }
-            if (p.op == Op::Lda32 && !p.sync) {
-                if (p.u[2] == 0) {
-                    pending.push_back(idx);
-                } else {
-                    pending.clear();
-                    next_drc = 0;
-                }
-                continue;
-            }
-            if ((p.op == Op::Wdf || p.op == Op::WdfVertex) && !p.sync) {
-                if (p.u[0] == 0 && !pending.empty()) {
-                    for (std::size_t k : pending) {
-                        if (insts[k].op == Op::Sample2D) {
-                            insts[k].u[1] = next_drc;
-                        } else if (insts[k].op == Op::Lda32) {
-                            insts[k].u[2] = next_drc;
-                        }
-                    }
-                    insts[idx].u[0] = next_drc;
-                    next_drc ^= 1u;
-                } else {
-                    next_drc = 0;
-                }
-                pending.clear();
-                continue;
-            }
-            if (IsBarrier(p) || p.sync || p.op == Op::KillUnlessP1 || p.op == Op::DepthF ||
-                p.op == Op::NopAfterKill || p.op == Op::EndVertex || p.op == Op::EndSecondary) {
+    uint8_t next_drc = 0;
+    std::vector<std::size_t> pending;
+    for (std::size_t idx = 0; idx < insts.size(); idx++) {
+        const Inst& p = insts[idx];
+        if (p.op == Op::Sample2D && !p.sync) {
+            if (p.u[1] == 0) {
+                pending.push_back(idx);
+            } else {
                 pending.clear();
                 next_drc = 0;
             }
+            continue;
         }
+        if (p.op == Op::Lda32 && !p.sync) {
+            if (p.u[2] == 0) {
+                pending.push_back(idx);
+            } else {
+                pending.clear();
+                next_drc = 0;
+            }
+            continue;
+        }
+        if ((p.op == Op::Wdf || p.op == Op::WdfVertex) && !p.sync) {
+            if (p.u[0] == 0 && !pending.empty()) {
+                for (std::size_t k : pending) {
+                    if (insts[k].op == Op::Sample2D) {
+                        insts[k].u[1] = next_drc;
+                    } else if (insts[k].op == Op::Lda32) {
+                        insts[k].u[2] = next_drc;
+                    }
+                }
+                insts[idx].u[0] = next_drc;
+                next_drc ^= 1u;
+            } else {
+                next_drc = 0;
+            }
+            pending.clear();
+            continue;
+        }
+        if (IsBarrier(p) || p.sync || p.op == Op::KillUnlessP1 || p.op == Op::DepthF ||
+            p.op == Op::NopAfterKill || p.op == Op::EndVertex || p.op == Op::EndSecondary) {
+            pending.clear();
+            next_drc = 0;
+        }
+    }
+}
+
+void Lowering::SinkSampleWaits() {
+    // Sink each Wdf/WdfVertex past independent ALU (including Bank::Internal
+    // chains, landing only where internal_live_before == 0) and across
+    // other-DRC Sample2D/Lda32/Wdf instructions.
+    if (insts.size() < 3) {
+        return;
     }
 
     auto compute_internal_live = [&](std::vector<uint16_t>& live_after) {
@@ -9208,18 +9280,22 @@ void Lowering::Encode(Encoder& e, LowerResult& result) {
             }
             return false;
         };
-        // Pass 1: Retarget one of two adjacent Temp-writing dual-eligible F32 ops to
+        // Pass 1: Retarget one of two adjacent Temp-writing dual-eligible F32 or F16 ops to
         // a free internal register (i0..i2) when its sole remaining consumer is the
         // immediately following 1-word instruction and no internal register stays live past n+2.
         {
             bool retargeted_any = false;
-            auto is_retargetable_producer = [](Op op) {
-                return op == Op::Vec || op == Op::MoveInternal || op == Op::Comp ||
-                       op == Op::Mad2;
+            auto is_retargetable_producer = [](const Inst& ia) {
+                return ia.op == Op::Vec || ia.op == Op::MoveInternal || ia.op == Op::Comp ||
+                       ia.op == Op::Mad2 || (ia.op == Op::Vec16 && ia.u[1] == 0) ||
+                       ia.op == Op::Mad16;
             };
-            auto is_retargetable_consumer = [](Op op) {
+            auto is_retargetable_consumer = [](Op op, bool is_f16) {
+                if (is_f16) {
+                    return op == Op::Vec16 || op == Op::Mad16;
+                }
                 return op == Op::Vec || op == Op::MoveInternal || op == Op::Comp ||
-                       op == Op::Mad2;
+                       op == Op::Mad2 || op == Op::Dot || op == Op::Mad;
             };
             auto touches_ireg = [&](const Inst& ia, uint8_t ireg) {
                 Refs(const_cast<Inst&>(ia), r1);
@@ -9260,33 +9336,39 @@ void Lowering::Encode(Encoder& e, LowerResult& result) {
                 if (free_ireg == 0xff) {
                     continue;
                 }
-                Inst& c = insts[n + 2];
-                if (!is_retargetable_consumer(c.op) || !emits_one_word(c)) {
-                    continue;
-                }
                 DualOp d0, d1;
                 if (!dual_of(insts[n], d0) || !dual_of(insts[n + 1], d1) ||
-                    d0.f16 || d1.f16 ||
+                    d0.f16 != d1.f16 ||
                     d0.dst.reg.bank != Bank::Temp || d1.dst.reg.bank != Bank::Temp ||
                     !dual_apart(d0, d1) || !dual_apart(d1, d0) || e.CanDual(d0, d1)) {
                     continue;
                 }
-                const unsigned c_nsrc = c.op == Op::Mad2 ? 3u
-                                        : c.op == Op::Vec ? 2u
-                                                          : 1u;
+                const bool is_f16 = d0.f16;
+                Inst& c = insts[n + 2];
+                if (!is_retargetable_consumer(c.op, is_f16) || !emits_one_word(c)) {
+                    continue;
+                }
+                const unsigned c_nsrc =
+                    (c.op == Op::Mad2 || c.op == Op::Mad || c.op == Op::Mad16) ? 3u
+                    : (c.op == Op::Vec || c.op == Op::Vec16 || c.op == Op::Dot) ? 2u
+                                                                                : 1u;
                 bool done = false;
                 for (int side = 0; side < 2 && !done; side++) {
                     Inst& t = insts[n + static_cast<std::size_t>(side)];
-                    if (!is_retargetable_producer(t.op)) {
+                    if (!is_retargetable_producer(t)) {
                         continue;
                     }
                     const DualOp& dt = side == 0 ? d0 : d1;
                     const DualOp& other = side == 0 ? d1 : d0;
                     const uint16_t tn = dt.dst.reg.n;
-                    const uint8_t tm = dt.dst.mask & 0xfu;
+                    const uint8_t tm = dt.dst.mask & (is_f16 ? 0x3u : 0xfu);
                     if (tm == 0) {
                         continue;
                     }
+                    const uint8_t tm_internal =
+                        is_f16 ? static_cast<uint8_t>(((tm & 1) ? 0x3u : 0u) |
+                                                      ((tm & 2) ? 0xcu : 0u))
+                               : tm;
                     DualOp dt_i0 = dt;
                     dt_i0.dst.reg = Reg::I(free_ireg);
                     if (!e.CanDual(side == 0 ? dt_i0 : other, side == 0 ? other : dt_i0)) {
@@ -9301,15 +9383,36 @@ void Lowering::Encode(Encoder& e, LowerResult& result) {
                             continue;
                         }
                         if (sr.n == tn) {
-                            if (c.op == Op::Mad2 && k == 0) {
-                                c_ok = false; // Mad2 src0 cannot be Bank::Internal
+                            if ((c.op == Op::Mad2 || c.op == Op::Mad16) && k == 0) {
+                                c_ok = false; // Mad2/Mad16 src0 cannot be Bank::Internal
                                 break;
                             }
                             uint8_t used_lanes = 0;
-                            if (c.op == Op::Comp) {
+                            if (is_f16) {
+                                const uint8_t c_f16_lanes =
+                                    (c.op == Op::Vec16 && static_cast<VecOp>(c.u[0]) == VecOp::Dp)
+                                        ? uint8_t{0xf}
+                                        : ((c.op == Op::Vec16 && c.u[1] != 0)
+                                               ? static_cast<uint8_t>(c.u[1] & 0xfu)
+                                               : static_cast<uint8_t>(
+                                                     ((c.dst.mask & 1) ? 0x3u : 0u) |
+                                                     ((c.dst.mask & 2) ? 0xcu : 0u)));
+                                for (unsigned l = 0; l < 4; l++) {
+                                    if ((c_f16_lanes >> l & 1) && c.src[k].swz[l] <= Ch::W) {
+                                        used_lanes |= static_cast<uint8_t>(
+                                            1u << (static_cast<unsigned>(c.src[k].swz[l]) >> 1));
+                                    }
+                                }
+                            } else if (c.op == Op::Comp) {
                                 used_lanes = static_cast<uint8_t>(1u << (c.u[1] & 3u));
                             } else {
-                                const uint8_t cm = c.dst.mask & 0xfu;
+                                const uint8_t cm =
+                                    c.op == Op::Dot
+                                        ? (c.b[0] ? uint8_t{0xf} : uint8_t{0x7})
+                                        : (c.op == Op::Mad
+                                               ? static_cast<uint8_t>(c.dst.mask &
+                                                                      (c.b[0] ? 0xfu : 0x7u))
+                                               : static_cast<uint8_t>(c.dst.mask & 0xfu));
                                 for (unsigned l = 0; l < 4; l++) {
                                     if ((cm >> l & 1) && c.src[k].swz[l] <= Ch::W) {
                                         used_lanes |= static_cast<uint8_t>(
@@ -9325,9 +9428,10 @@ void Lowering::Encode(Encoder& e, LowerResult& result) {
                                 c_uses_tn = true;
                             }
                         } else {
-                            // Reject partial/shifted alias into tn..tn+3.
-                            for (unsigned l = 0; l < 4; l++) {
-                                if ((tm >> l & 1) && tn + l >= sr.n && tn + l < sr.n + 4) {
+                            // Reject partial/shifted alias into tn..tn+(span-1).
+                            const unsigned span = is_f16 ? 2u : 4u;
+                            for (unsigned l = 0; l < span; l++) {
+                                if ((tm >> l & 1) && tn + l >= sr.n && tn + l < sr.n + span) {
                                     c_ok = false;
                                     break;
                                 }
@@ -9339,7 +9443,8 @@ void Lowering::Encode(Encoder& e, LowerResult& result) {
                     }
                     // Check that all written temp words {tn + l : tm >> l & 1} are dead after C.
                     uint8_t alive = tm;
-                    if (Map(c.dst.reg).bank == Bank::Temp) {
+                    if (Map(c.dst.reg).bank == Bank::Temp &&
+                        !(c.op == Op::Vec16 && c.u[1] != 0)) {
                         const uint16_t cd = Map(c.dst.reg).n;
                         const uint8_t cwm = WriteLanes(c, Reg{Bank::Temp, 0});
                         for (unsigned l = 0; l < 4; l++) {
@@ -9417,9 +9522,9 @@ void Lowering::Encode(Encoder& e, LowerResult& result) {
                         }
                     }
                     internal_live_after[n] = static_cast<uint16_t>(
-                        internal_live_after[n] | (tm << (free_ireg * 4)));
+                        internal_live_after[n] | (tm_internal << (free_ireg * 4)));
                     internal_live_after[n + 1] = static_cast<uint16_t>(
-                        internal_live_after[n + 1] | (tm << (free_ireg * 4)));
+                        internal_live_after[n + 1] | (tm_internal << (free_ireg * 4)));
                     retargeted_any = true;
                     done = true;
                     n += 2;
@@ -10122,6 +10227,7 @@ LowerResult Lowering::Run(Encoder& e, int level) {
       }
         if (level >= 2) {
             FoldOutputCopy();
+            ColorDualDrc();
             HoistSample2D();
             SinkSampleWaits();
         }

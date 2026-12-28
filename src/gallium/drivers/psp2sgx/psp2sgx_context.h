@@ -361,7 +361,7 @@ struct psp2sgx_context {
    int in_fence_fd;
    /* the last submitted job's fence (or persistent DRM syncobj ring) */
    struct pipe_fence_handle *last_fence;
-#define PSP2SGX_SYNCOBJ_RING 32
+#define PSP2SGX_SYNCOBJ_RING 64
    uint32_t syncobjs[PSP2SGX_SYNCOBJ_RING];
    unsigned syncobj_next;
    bool has_syncobjs;

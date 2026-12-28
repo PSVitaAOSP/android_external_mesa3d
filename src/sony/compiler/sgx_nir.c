@@ -6329,6 +6329,8 @@ sgx_nir_alpha_to_coverage(nir_shader *s, unsigned samples)
              nir_src_is_const(in->src[1]) && nir_src_as_uint(in->src[1]) == 0);
          if (!is_color0)
             continue;
+         if (nir_alu_type_get_base_type(nir_intrinsic_src_type(in)) != nir_type_float)
+            continue;
          const unsigned comp = nir_intrinsic_component(in);
          const unsigned wmask = nir_intrinsic_write_mask(in);
          if (comp > 3 || comp + in->num_components <= 3)
