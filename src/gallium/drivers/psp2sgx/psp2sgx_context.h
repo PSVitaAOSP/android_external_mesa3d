@@ -41,6 +41,8 @@ struct psp2sgx_program {
     * in allocator slabs however small it is, and a variant is compiled once */
    void *nir_blob;
    size_t nir_size;
+   void *prepared_blob;         /* prepared NIR cached in-process to avoid repeat sgx_nir_prepare */
+   size_t prepared_size;
    struct hash_table *variants; /* sgx_key -> psp2sgx_variant */
    /* the variant the last lookup found: draws in a row mostly ask for the same, and hashing
     * the key was 5-6% of a draw's CPU time (DevKit vk20) */

@@ -9135,7 +9135,17 @@ void Lowering::Encode(Encoder& e, LowerResult& result) {
 
 LowerResult Lowering::Run(Encoder& e, int level) {
     RefList refs;
+    bool has_flow = false;
+    bool has_par_copy = false;
+    unsigned num_loads = 0;
     for (Inst& i : insts) {
+        if (i.op == Op::Br || i.op == Op::Label || i.op == Op::PhaseStart) {
+            has_flow = true;
+        } else if (i.op == Op::ParallelCopy) {
+            has_par_copy = true;
+        } else if (i.op == Op::Sample2D || i.op == Op::Lda32) {
+            num_loads++;
+        }
         Refs(i, refs);
         for (const Ref& r : refs) {
             if (IsVirtual(*r.reg)) {
@@ -9146,6 +9156,8 @@ LowerResult Lowering::Run(Encoder& e, int level) {
     if (quad_count != 0 && classes.empty()) {
         Fail("no register class");
     }
+    const bool tiny_linear = level >= 2 && !occupancy && !has_flow && !has_par_copy &&
+                             insts.size() <= 24 && quad_count <= 8;
     // The first tier only places the registers (spilling as needed): microseconds, and
     // the program the draw waits for. The second tier, off the drawing thread for programs
     // that draw a lot, runs the optimising passes first. Hoisting loads lengthens live
@@ -9181,6 +9193,14 @@ LowerResult Lowering::Run(Encoder& e, int level) {
       bool hoisted = false;
       for (;;) {
         if (level >= 2) {
+            if (quad_count == 0) {
+                bool ir_changed = ResultsIntoInternal();
+                ir_changed |= InternalRegisters();
+                if (ir_changed) {
+                    InternalDeadWrites();
+                }
+                break;
+            }
             for (const uint32_t q : spill_set) {
                 SpillQuad(q);
             }
@@ -9189,7 +9209,7 @@ LowerResult Lowering::Run(Encoder& e, int level) {
             Liveness(true);
             DeadStores();
             Dump("input");
-            if (hoist >= 2) {
+            if (hoist >= 2 && num_loads >= 2) {
                 if (hoist == 3) {
                     hoisted |= HoistLoadsGlobal();
                     Dump("hoist global");
@@ -9218,6 +9238,15 @@ LowerResult Lowering::Run(Encoder& e, int level) {
                 Dump("two-wide again");
             }
             InternalDeadWrites();
+            if (tiny_linear && spill_set.empty() && split_pairs) {
+                try {
+                    Hulls();
+                    AllocatePairs();
+                    break;
+                } catch (const SpillRequest&) {
+                    temp_count = pa_count = spilled = 0;
+                }
+            }
             Liveness(true);
             bool dirty = DeadStores();
             dirty |= InternalDeadWrites();

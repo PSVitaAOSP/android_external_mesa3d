@@ -66,7 +66,7 @@ prog_meta_cache_key(struct disk_cache *cache, const void *raw_nir, size_t raw_si
    struct blob b;
 
    blob_init(&b);
-   blob_write_bytes(&b, "sgx_meta_v2", 11);
+   blob_write_bytes(&b, "sgx_meta_v3", 11);
    blob_write_uint8(&b, stage);
    blob_write_bytes(&b, raw_nir, raw_size);
    disk_cache_compute_key(cache, b.data, b.size, ckey);
@@ -300,17 +300,25 @@ program_create(struct pipe_context *pctx, const struct pipe_shader_state *cso,
                         continue;
                      nir_intrinsic_instr *uin = nir_instr_as_intrinsic(ui);
                      if (uin->intrinsic != nir_intrinsic_load_uniform ||
-                         uin->num_components != 4 || uin->def.bit_size != 32 ||
-                         !nir_src_is_const(uin->src[0]))
+                         uin->def.bit_size != 32 || !nir_src_is_const(uin->src[0]))
                         continue;
-                     bool id_swz = true;
+                     bool tex_id = true;
                      for (unsigned c = 0; c < 4; c++)
-                        id_swz &= (alu->src[0].swizzle[c] == c && alu->src[1].swizzle[c] == c);
-                     if (!id_swz)
+                        tex_id &= (alu->src[side].swizzle[c] == c);
+                     if (!tex_id)
                         continue;
-                     unsigned slot = nir_intrinsic_base(uin) + nir_src_as_uint(uin->src[0]);
-                     if (slot < 256)
+                     const unsigned slot = nir_intrinsic_base(uin) + nir_src_as_uint(uin->src[0]);
+                     if (slot >= 256)
+                        continue;
+                     const uint8_t *uswz = alu->src[1 - side].swizzle;
+                     if (uin->num_components == 4 &&
+                         uswz[0] == 0 && uswz[1] == 1 && uswz[2] == 2 && uswz[3] == 3) {
                         prog->tint_uniform_slot = (int16_t)slot;
+                     } else if (uswz[0] == uswz[1] && uswz[0] == uswz[2] && uswz[0] == uswz[3]) {
+                        const unsigned comp = nir_intrinsic_component(uin) + uswz[0];
+                        if (comp < 4)
+                           prog->tint_uniform_slot = (int16_t)(0x1000u | (comp << 8) | slot);
+                     }
                   }
                }
             }
@@ -355,6 +363,15 @@ program_create(struct pipe_context *pctx, const struct pipe_shader_state *cso,
       prog_meta_cache_key(ctx->screen->disk_cache, prog->nir_blob, prog->nir_size,
                           (uint8_t)stage, mkey);
       disk_cache_put(ctx->screen->disk_cache, mkey, &meta, sizeof(meta), NULL);
+      /* Keep the already-prepared NIR serialized so the imminent cold variant
+       * compile (and any subsequent variants or spill retries) does not run
+       * sgx_nir_prepare() a second time while nir_blob stays raw for cache keys. */
+      blob_init(&blob);
+      nir_serialize(&blob, nir, false);
+      if (!blob.out_of_memory)
+         blob_finish_get_buffer(&blob, &prog->prepared_blob, &prog->prepared_size);
+      else
+         blob_finish(&blob);
       ralloc_free(nir);
    }
    prog->variants = _mesa_hash_table_create(NULL, key_hash, key_equal);
@@ -422,6 +439,7 @@ delete_program(struct pipe_context *pctx, void *hwcso)
       FREE(v);
    }
    _mesa_hash_table_destroy(prog->variants, NULL);
+   free(prog->prepared_blob);
    free(prog->nir_blob);
    FREE(prog);
 }
@@ -571,7 +589,7 @@ dump_variant(const struct psp2sgx_program *prog, const struct nir_shader *nir,
 
 /* A compiled variant's flat form: everything the draws and the upload read,
  * without the debug listing. Bump the version when the layout changes. */
-#define SHADER_CACHE_VERSION 7
+#define SHADER_CACHE_VERSION 8
 
 static void
 shader_serialize(struct blob *b, const struct sgx_shader *sh)
@@ -703,10 +721,8 @@ shader_deserialize(const void *data, size_t size)
    sh->writes_psiz = blob_read_uint8(&reader);
    sh->num_pds_tex = blob_read_uint8(&reader);
    sh->pds_varying_used_mask = blob_read_uint32(&reader);
-   if (sh->num_pds_tex > SGX_MAX_FS_PDS_TEX) {
-      free(sh);
-      return NULL;
-   }
+   if (sh->num_pds_tex > SGX_MAX_FS_PDS_TEX)
+      goto fail;
    if (sh->num_pds_tex)
       blob_copy_bytes(&reader, sh->pds_tex, sh->num_pds_tex * sizeof(sh->pds_tex[0]));
    sh->pds_tex_unit = (int)blob_read_uint32(&reader);
@@ -822,10 +838,23 @@ psp2sgx_get_variant(struct psp2sgx_context *ctx, struct psp2sgx_program *prog,
    }
    const int64_t compile_start = os_time_get_nano();
    for (;;) {
-      blob_reader_init(&reader, prog->nir_blob, prog->nir_size);
-      nir = nir_deserialize(NULL, sgx_nir_options(), &reader);
-      if (!prog->nir_prepared)
-         sgx_nir_prepare(nir);
+      if (prog->prepared_blob) {
+         blob_reader_init(&reader, prog->prepared_blob, prog->prepared_size);
+         nir = nir_deserialize(NULL, sgx_nir_options(), &reader);
+      } else {
+         blob_reader_init(&reader, prog->nir_blob, prog->nir_size);
+         nir = nir_deserialize(NULL, sgx_nir_options(), &reader);
+         if (!prog->nir_prepared) {
+            sgx_nir_prepare(nir);
+            struct blob pblob;
+            blob_init(&pblob);
+            nir_serialize(&pblob, nir, false);
+            if (!pblob.out_of_memory)
+               blob_finish_get_buffer(&pblob, &prog->prepared_blob, &prog->prepared_size);
+            else
+               blob_finish(&pblob);
+         }
+      }
       if (key->stage == SGX_STAGE_VERTEX && key->vs.gs_id) {
          /* the geometry program this variant runs (sgx_nir_gs.c), bound for the draw */
          assert(ctx->gs && ctx->gs->gs_id == key->vs.gs_id);
