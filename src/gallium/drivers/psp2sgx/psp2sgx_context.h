@@ -278,6 +278,25 @@ struct psp2sgx_constbuf {
 
 struct psp2sgx_query;
 
+struct psp2sgx_raster_state {
+   bool valid;
+   uint32_t w, h;
+   bool cull_front, cull_back, front_ccw;
+   uint8_t tri_obj;
+   bool depth_test, depth_write;
+   uint8_t depth_func;
+   bool scissor;
+   bool scissor_empty;
+   bool stencil;
+   bool stencil_two;
+   uint32_t cull_tri;
+   uint32_t clip0, clip1;
+   uint32_t vp_t[3], vp_s[3];
+   uint32_t stencil_c[2];
+   uint8_t stencil_ref[2];
+   uint32_t gen;
+};
+
 struct psp2sgx_context {
    struct pipe_context base;
    struct psp2sgx_screen *screen;
@@ -374,20 +393,11 @@ struct psp2sgx_context {
    bool cached_clip_scissor;
    uint16_t cached_clip_r[4];
    uint32_t cached_clip_w, cached_clip_h;
-   struct {
-      bool valid;
-      uint32_t w, h;
-      bool cull_front, cull_back, front_ccw;
-      uint8_t tri_obj;
-      bool depth_test, depth_write;
-      uint8_t depth_func;
-      bool scissor;
-      uint16_t scissor_minx, scissor_miny, scissor_maxx, scissor_maxy;
-      float viewport_scale[3], viewport_translate[3];
-      bool stencil;
-      uint32_t stencil_c[2];
-      uint8_t stencil_ref[2];
-   } cached_raster;
+   struct psp2sgx_raster_state cached_raster;
+   uint32_t raster_gen;
+   const struct pipe_resource *zs_check_tex;
+   const struct psp2sgx_program *zs_check_fs;
+   bool zs_sampled;
    bool last_link_valid;
    struct psp2sgx_variant *last_link_vs, *last_link_fs;
    uint8_t last_link_map[SGX_MAX_VARYINGS];

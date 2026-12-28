@@ -77,6 +77,7 @@
 
 
 #include "util/glheader.h"
+#include "util/u_atomic.h"
 #include "util/u_thread.h"
 
 #include "accum.h"
@@ -1061,8 +1062,8 @@ _mesa_initialize_context(struct gl_context *ctx,
    ctx->PointSizeIsSet = GL_TRUE;
 
    ctx->FirstTimeCurrent = GL_TRUE;
+   p_atomic_set_relaxed(&ctx->UniformLeafLen, 0);
    ctx->UniformLeafArray = NULL;
-   ctx->UniformLeafLen = 0;
 
    simple_mtx_lock(&ctx->Shared->Mutex);
    list_addtail(&ctx->SharedLink, &ctx->Shared->Contexts);
@@ -1154,8 +1155,8 @@ _mesa_free_context_data(struct gl_context *ctx, bool destroy_debug_output)
    free(ctx->MarshalExec);
 
    /* Shared context state (display lists, textures, etc) */
+   p_atomic_set_relaxed(&ctx->UniformLeafLen, 0);
    ctx->UniformLeafArray = NULL;
-   ctx->UniformLeafLen = 0;
    simple_mtx_lock(&ctx->Shared->Mutex);
    list_del(&ctx->SharedLink);
 
@@ -1577,8 +1578,8 @@ _mesa_share_state(struct gl_context *ctx, struct gl_context *ctxToShare)
       simple_mtx_unlock(&oldShared->Mutex);
 
       /* update ctx's Shared pointer */
+      p_atomic_set_relaxed(&ctx->UniformLeafLen, 0);
       ctx->UniformLeafArray = NULL;
-      ctx->UniformLeafLen = 0;
       _mesa_reference_shared_state(ctx, &ctx->Shared, ctxToShare->Shared);
 
       simple_mtx_lock(&ctx->Shared->Mutex);

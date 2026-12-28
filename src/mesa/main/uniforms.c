@@ -45,6 +45,7 @@
 #include "compiler/glsl_types.h"
 #include "program/program.h"
 #include "util/bitscan.h"
+#include "util/u_atomic.h"
 #include "util/u_math.h"
 #include "util/u_range_remap.h"
 #include "api_exec_decl.h"
@@ -199,6 +200,8 @@ _mesa_uniform_detach_all_driver_storage(struct gl_uniform_storage *uni)
    uni->fast_driver_data = NULL;
 }
 
+#define UNIFORM_LEAF_SLOW ((void *)(uintptr_t)-2)
+
 void
 _mesa_update_uniform_leaf_cache(struct gl_context *ctx)
 {
@@ -206,16 +209,29 @@ _mesa_update_uniform_leaf_cache(struct gl_context *ctx)
        _mesa_is_no_error_enabled(ctx) &&
        !ctx->Const.PackedDriverUniformStorage &&
        ctx->_Shader && ctx->_Shader->ActiveProgram) {
-      const struct range_remap *r = ctx->_Shader->ActiveProgram->UniformRemapTable;
+      struct range_remap *r = ctx->_Shader->ActiveProgram->UniformRemapTable;
       if (r && r->sorted_array && r->sorted_array_length > 0) {
-         ctx->UniformLeafArray = r->sorted_array;
-         ctx->UniformLeafLen = r->sorted_array_length;
-         return;
+         if (unlikely(!r->direct)) {
+            void **d = ralloc_array(r->sorted_array, void *,
+                                    r->sorted_array_length);
+            if (d) {
+               for (unsigned i = 0; i < r->sorted_array_length; i++) {
+                  const struct range_entry *e = &r->sorted_array[i];
+                  d[i] = (e->start == i) ? e->ptr : UNIFORM_LEAF_SLOW;
+               }
+               r->direct = d;
+            }
+         }
+         if (likely(r->direct)) {
+            ctx->UniformLeafArray = r->direct;
+            p_atomic_set_relaxed(&ctx->UniformLeafLen, r->sorted_array_length);
+            return;
+         }
       }
    }
    if (ctx) {
+      p_atomic_set_relaxed(&ctx->UniformLeafLen, 0);
       ctx->UniformLeafArray = NULL;
-      ctx->UniformLeafLen = 0;
    }
 }
 
@@ -239,18 +255,17 @@ uniform_leaf_lookup(struct gl_context *ctx, GLint location,
    const unsigned loc = (unsigned)location;
 
    *noop = false;
-   if (unlikely(ctx->Shared->RefCount != 1 || loc >= ctx->UniformLeafLen))
+   if (unlikely(loc >= p_atomic_read_relaxed(&ctx->UniformLeafLen)))
       return NULL;
 
-   const struct range_entry *e = &ctx->UniformLeafArray[loc];
-   if (unlikely(e->start != loc))
-      return NULL;
-
-   struct gl_uniform_storage *uni = (struct gl_uniform_storage *)e->ptr;
-   if (unlikely(!uni || uni == INACTIVE_UNIFORM_EXPLICIT_LOCATION)) {
-      *noop = true;
+   void *ptr = ctx->UniformLeafArray[loc];
+   if (unlikely((uintptr_t)ptr + 2u <= 2u)) {
+      if (ptr != UNIFORM_LEAF_SLOW)
+         *noop = true;
       return NULL;
    }
+
+   struct gl_uniform_storage *uni = (struct gl_uniform_storage *)ptr;
    if (unlikely(uni->fast_float_comps != comps || uni->unknown_src_ctx))
       return NULL;
    return uni;

@@ -459,6 +459,8 @@ delete_program(struct pipe_context *pctx, void *hwcso)
    struct psp2sgx_program *prog = hwcso;
 
    psp2sgx_evict_vcache_prog(ctx, prog);
+   if (ctx->zs_check_fs == prog)
+      ctx->zs_check_fs = NULL;
    ctx->last_link_valid = false;
 
    /* the code's chunk goes when nothing in it lives; jobs in flight that

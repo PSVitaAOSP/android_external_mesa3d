@@ -696,23 +696,6 @@ vdm_put(struct psp2sgx_job *job, const uint32_t *w, unsigned n)
    job->vdm_rem -= n;
 }
 
-/* Winding the hardware culls, gallium's: CULLMODE 1 culls clockwise and 2
- * counter-clockwise triangles as they land in memory, rows going down (c:
- * SceGxmCullMode), gallium's Y=0=top sense of front_ccw whichever way the
- * viewport turns y (GL's state tracker flips front_ccw for FBOs itself; as
- * gl_FrontFacing, fs_key) */
-static unsigned
-cull_mode(const struct psp2sgx_draw *d)
-{
-   bool cull_ccw;
-
-   if (d->cull_front == d->cull_back)
-      return 0;
-   /* culling back faces removes the winding that is not front */
-   cull_ccw = d->cull_back ? !d->front_ccw : d->front_ccw;
-   return cull_ccw ? 2 : 1;
-}
-
 static bool
 is_triangles(enum mesa_prim prim)
 {
@@ -727,6 +710,7 @@ psp2sgx_job_draw(struct psp2sgx_job *job, const struct psp2sgx_draw *d)
 {
    struct psp2sgx_screen *screen = job->ctx->screen;
    struct psp2sgx_render_statics *st = screen->render;
+   const struct psp2sgx_raster_state *rs = d->raster;
    const struct sgx_shader *vs = d->vs->shader, *fs = d->fs->shader;
    struct pds_builder b;
    uint32_t fs_sec, fs_prim, state_va, copy_pds, vs_sec = 0, vs_pds;
@@ -734,14 +718,12 @@ psp2sgx_job_draw(struct psp2sgx_job *job, const struct psp2sgx_draw *d)
    unsigned vs_units, i, k, fs_pa, vs_pa;
    uint32_t *state, w2, w4, w5, blk[6], vdm_type, isp_a, isp_c, obj, pass;
    uint32_t isp_a_back, isp_c_back, isp_b = 0;
-   unsigned cull = 0, tx = DIV_ROUND_UP(job->width, 32),
-            ty = DIV_ROUND_UP(job->height, 32);
-   unsigned l, r, t, bt, pipe;
+   unsigned cull = 0, pipe;
 
    if (is_triangles(d->prim)) {
-      cull = cull_mode(d);
-      if (d->cull_front && d->cull_back)
+      if (rs->cull_front && rs->cull_back)
          return true;           /* nothing is drawn */
+      cull = rs->cull_tri;
    }
    /* the programs' code chunks, held until the job is done (a deleted
     * program's chunk may be freed meanwhile, psp2sgx_free_code) */
@@ -932,15 +914,15 @@ psp2sgx_job_draw(struct psp2sgx_job *job, const struct psp2sgx_draw *d)
       vdm_type = 1;
       break;
    case MESA_PRIM_TRIANGLE_STRIP:
-      obj = d->tri_obj;
+      obj = rs->tri_obj;
       vdm_type = 3;
       break;
    case MESA_PRIM_TRIANGLE_FAN:
-      obj = d->tri_obj;
+      obj = rs->tri_obj;
       vdm_type = 4;
       break;
    case MESA_PRIM_TRIANGLES:
-      obj = d->tri_obj;
+      obj = rs->tri_obj;
       vdm_type = 0;
       break;
    default:
@@ -961,23 +943,20 @@ psp2sgx_job_draw(struct psp2sgx_job *job, const struct psp2sgx_draw *d)
                                               : d->fs->fs_can_depth_only_nocb);
    pass = depth_only ? 0 : (d->vis ? d->fs->fs_pass_vis : d->fs->fs_pass_novis);
    job->stores |= fs->stores_memory;
-   isp_a = ISPA_PASSTYPE(pass) | ISPA_DCMP(d->depth_test ? d->depth_func : 7) |
-           (d->depth_write ? 0 : ISPA_DWRITEDIS) | ISPA_OBJTYPE(obj) |
+   isp_a = ISPA_PASSTYPE(pass) | ISPA_DCMP(rs->depth_test ? rs->depth_func : 7) |
+           (rs->depth_write ? 0 : ISPA_DWRITEDIS) | ISPA_OBJTYPE(obj) |
            (depth_only ? ISPA_TAGWRITEDIS : 0) | ISPA_BPRES;
    isp_c = ISPC_STENCIL_OFF;
    isp_a_back = isp_a;
    isp_c_back = isp_c;
-   if (d->stencil) {
-      /* ISP C counts with CPRES; SREF is ISP A's low byte */
-      bool two = d->stencil_c[0] != d->stencil_c[1] ||
-                 d->stencil_ref[0] != d->stencil_ref[1];
-
+   if (rs->stencil) {
       /* without 2SIDED every primitive takes the front words (b:
        * opengles2/validate.c sets it in both A words) */
-      isp_a_back = isp_a | ISPA_CPRES | d->stencil_ref[1] | (two ? ISPA_2SIDED : 0);
-      isp_a |= ISPA_CPRES | d->stencil_ref[0] | (two ? ISPA_2SIDED : 0);
-      isp_c = d->stencil_c[0];
-      isp_c_back = d->stencil_c[1];
+      const uint32_t two_bit = rs->stencil_two ? ISPA_2SIDED : 0;
+      isp_a_back = isp_a | ISPA_CPRES | rs->stencil_ref[1] | two_bit;
+      isp_a |= ISPA_CPRES | rs->stencil_ref[0] | two_bit;
+      isp_c = rs->stencil_c[0];
+      isp_c_back = rs->stencil_c[1];
    }
    if (d->mask_update) {
       /* libgxm's SCE_GXM_PASS_TYPE_MASK_UPDATE */
@@ -993,21 +972,10 @@ psp2sgx_job_draw(struct psp2sgx_job *job, const struct psp2sgx_draw *d)
       isp_b = ISPB_VISREGLO(d->vis - 1u);
    }
    fs_pa = MAX2(fs->num_pa, fs->num_pa_issued);
-   if (d->scissor) {
-      l = d->scissor_minx / 32;
-      t = d->scissor_miny / 32;
-      r = d->scissor_maxx ? (d->scissor_maxx - 1) / 32 : 0;
-      bt = d->scissor_maxy ? (d->scissor_maxy - 1) / 32 : 0;
-      if (d->scissor_maxx <= d->scissor_minx ||
-          d->scissor_maxy <= d->scissor_miny)
-         return true;           /* empty scissor: nothing is drawn */
-   } else {
-      l = t = 0;
-      r = tx - 1;
-      bt = ty - 1;
-   }
-   const uint32_t clip0 = 2u << 30 | (l & 0xff) << 16 | (r & 0xff);
-   const uint32_t clip1 = (t & 0xff) << 16 | (bt & 0xff);
+   if (unlikely(rs->scissor_empty))
+      return true;              /* empty scissor: nothing is drawn */
+   const uint32_t clip0 = rs->clip0;
+   const uint32_t clip1 = rs->clip1;
    const uint32_t mte_ctrl = MTECTRL_WCLAMPEN | cull;
    uint32_t pixel_dms;
    if (d->fs->fs_dms_valid && d->fs->fs_dms_pa == fs_pa &&
@@ -1035,28 +1003,31 @@ psp2sgx_job_draw(struct psp2sgx_job *job, const struct psp2sgx_draw *d)
       d->vs->vs_texsize_valid = true;
    }
 
-   const uint32_t vp_t0 = fui_(d->viewport_translate[0]);
-   const uint32_t vp_s0 = fui_(d->viewport_scale[0]);
-   const uint32_t vp_t1 = fui_(d->viewport_translate[1]);
-   const uint32_t vp_s1 = fui_(d->viewport_scale[1]);
-   const uint32_t vp_t2 = fui_(d->viewport_translate[2]);
-   const uint32_t vp_s2 = fui_(d->viewport_scale[2]);
+   const uint32_t vp_t0 = rs->vp_t[0];
+   const uint32_t vp_s0 = rs->vp_s[0];
+   const uint32_t vp_t1 = rs->vp_t[1];
+   const uint32_t vp_s1 = rs->vp_s[1];
+   const uint32_t vp_t2 = rs->vp_t[2];
+   const uint32_t vp_s2 = rs->vp_s[2];
+   const bool raster_same = rs->gen != 0 && !d->mask_update &&
+                            job->last_state_raster_gen == rs->gen;
 
    if (job->has_last_state &&
        job->last_state_fs_sec == fs_sec && job->last_state_fs_prim == fs_prim &&
        job->last_state_fs_sec_units == fs_sec_units &&
        job->last_state_fs_prim_units == fs_prim_units &&
        job->last_state[1] == isp_a && job->last_state[2] == isp_b &&
-       job->last_state[3] == isp_c && job->last_state[4] == isp_a_back &&
-       job->last_state[6] == isp_c_back &&
+       job->last_state[4] == isp_a_back &&
        job->last_state[8] == dms_word &&
-       job->last_state[10] == clip0 && job->last_state[11] == clip1 &&
        job->last_state[19] == outselects &&
        job->last_state[21] == mte_ctrl &&
        job->last_state[22] == texsize &&
-       job->last_state[12] == vp_t0 && job->last_state[13] == vp_s0 &&
-       job->last_state[14] == vp_t1 && job->last_state[15] == vp_s1 &&
-       job->last_state[16] == vp_t2 && job->last_state[17] == vp_s2) {
+       (raster_same ||
+        (job->last_state[3] == isp_c && job->last_state[6] == isp_c_back &&
+         job->last_state[10] == clip0 && job->last_state[11] == clip1 &&
+         job->last_state[12] == vp_t0 && job->last_state[13] == vp_s0 &&
+         job->last_state[14] == vp_t1 && job->last_state[15] == vp_s1 &&
+         job->last_state[16] == vp_t2 && job->last_state[17] == vp_s2))) {
       copy_pds = job->last_copy_pds;
       copy_units = job->last_copy_units;
    } else {
@@ -1128,6 +1099,7 @@ psp2sgx_job_draw(struct psp2sgx_job *job, const struct psp2sgx_draw *d)
          job->last_state_fs_prim_units = fs_prim_units;
          job->last_copy_pds = copy_pds;
          job->last_copy_units = copy_units;
+         job->last_state_raster_gen = rs->gen;
          job->has_last_state = true;
       }
    }
@@ -1334,7 +1306,7 @@ psp2sgx_job_draw(struct psp2sgx_job *job, const struct psp2sgx_draw *d)
    /* 6. the control stream blocks: state copy on a rotating pipe (b),
     *    vertex secondaries on all pipes, the index list.  Skip redundant
     *    VDM_STATE blocks when MTE state / vertex secondaries are unchanged. */
-   if (d->indirect || !job->has_emitted_copy_pds || job->last_emitted_copy_pds != copy_pds) {
+   if (unlikely(job->last_emitted_copy_pds != copy_pds || d->indirect)) {
       pipe = 1 + job->num_draws % 4;
       blk[0] = VDM_STATE | (copy_pds >> 4);
       blk[1] = (uint32_t)copy_units << 27 | VDMS_SD | VDMS_MTE_EMIT |
@@ -1343,9 +1315,8 @@ psp2sgx_job_draw(struct psp2sgx_job *job, const struct psp2sgx_draw *d)
       vdm_put(job, blk, 2);
       if (d->indirect) {
          memcpy(d->indirect->state, blk, sizeof(d->indirect->state));
-         job->has_emitted_copy_pds = false;
+         job->last_emitted_copy_pds = 0;
       } else {
-         job->has_emitted_copy_pds = true;
          job->last_emitted_copy_pds = copy_pds;
       }
    }

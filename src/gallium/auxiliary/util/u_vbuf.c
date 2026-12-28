@@ -176,6 +176,7 @@ struct u_vbuf {
    bool vertex_buffers_dirty;
    uint32_t enabled_vb_mask;
    bool fast_path_vb_ok;
+   bool fast_path_no_restart;
 
    uint32_t unaligned_vb_mask[2]; //16/32bit
 
@@ -428,6 +429,7 @@ u_vbuf_update_fast_path(struct u_vbuf *mgr)
 {
    if (!mgr->ve) {
       mgr->fast_path_vb_ok = false;
+      mgr->fast_path_no_restart = false;
       return;
    }
    const uint32_t used_vb_mask = mgr->ve->used_vb_mask;
@@ -442,6 +444,7 @@ u_vbuf_update_fast_path(struct u_vbuf *mgr)
    mgr->fast_path_vb_ok = !incompatible_vb_mask &&
                           !mgr->ve->incompatible_elem_mask &&
                           !(mgr->user_vb_mask & used_vb_mask);
+   mgr->fast_path_no_restart = mgr->fast_path_vb_ok && !mgr->caps.rewrite_ubyte_ibs;
 }
 
 void u_vbuf_set_vertex_elements(struct u_vbuf *mgr,
@@ -460,6 +463,7 @@ void u_vbuf_unset_vertex_elements(struct u_vbuf *mgr)
 {
    mgr->ve = NULL;
    mgr->fast_path_vb_ok = false;
+   mgr->fast_path_no_restart = false;
 }
 
 void u_vbuf_destroy(struct u_vbuf *mgr)
@@ -1462,13 +1466,15 @@ void u_vbuf_draw_vbo(struct pipe_context *pipe, const struct pipe_draw_info *inf
    struct u_vbuf *mgr = pipe->vbuf;
 
    /* Normal draw. No fallback and no user buffers. */
-   if (likely(mgr->fast_path_vb_ok &&
-              (info->index_size != 1 || !mgr->caps.rewrite_ubyte_ibs) &&
-              (!info->primitive_restart ||
-               (info->restart_index == util_prim_restart_index_from_size(info->index_size) ||
-                !mgr->caps.rewrite_restart_index) &&
-               (mgr->caps.supported_restart_modes & BITFIELD_BIT(info->mode))) &&
-              (mgr->caps.supported_prim_modes & BITFIELD_BIT(info->mode)))) {
+   if (likely((mgr->fast_path_no_restart && !info->primitive_restart &&
+               (mgr->caps.supported_prim_modes & BITFIELD_BIT(info->mode))) ||
+              (mgr->fast_path_vb_ok &&
+               (info->index_size != 1 || !mgr->caps.rewrite_ubyte_ibs) &&
+               (!info->primitive_restart ||
+                (info->restart_index == util_prim_restart_index_from_size(info->index_size) ||
+                 !mgr->caps.rewrite_restart_index) &&
+                (mgr->caps.supported_restart_modes & BITFIELD_BIT(info->mode))) &&
+               (mgr->caps.supported_prim_modes & BITFIELD_BIT(info->mode))))) {
 
       /* Set vertex buffers if needed. */
       if (unlikely(mgr->vertex_buffers_dirty)) {

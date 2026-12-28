@@ -295,6 +295,8 @@ static void __attribute__((noinline))
 blend_func_no_error_slow(struct gl_context *ctx,
                          GLenum sfactor, GLenum dfactor)
 {
+   if (skip_blend_state_update(ctx, sfactor, dfactor, sfactor, dfactor))
+      return;
    blend_func_separate(ctx, sfactor, dfactor, sfactor, dfactor);
 }
 
@@ -304,7 +306,11 @@ _mesa_BlendFunc_no_error(GLenum sfactor, GLenum dfactor)
 {
    GET_CURRENT_CONTEXT(ctx);
 
-   if (skip_blend_state_update(ctx, sfactor, dfactor, sfactor, dfactor))
+   if (likely(!ctx->Color._BlendFuncPerBuffer) &&
+       ctx->Color.Blend[0].SrcRGB == sfactor &&
+       ctx->Color.Blend[0].DstRGB == dfactor &&
+       ctx->Color.Blend[0].SrcA == sfactor &&
+       ctx->Color.Blend[0].DstA == dfactor)
       return;
 
    blend_func_no_error_slow(ctx, sfactor, dfactor);

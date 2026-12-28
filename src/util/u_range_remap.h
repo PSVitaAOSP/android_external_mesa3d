@@ -35,6 +35,7 @@ struct range_remap {
 
    /* Sorted array built from the linked list for fast binary searches */
    struct range_entry *sorted_array;
+   void **direct;
    unsigned sorted_array_length;
 };
 

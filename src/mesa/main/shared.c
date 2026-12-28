@@ -46,6 +46,7 @@
 
 #include "util/hash_table.h"
 #include "util/set.h"
+#include "util/u_atomic.h"
 #include "util/u_memory.h"
 #include "util/u_process.h"
 #include "util/u_threaded_context.h"
@@ -467,12 +468,11 @@ _mesa_reference_shared_state(struct gl_context *ctx,
       state->RefCount++;
       if (state->RefCount > 1) {
          list_for_each_entry(struct gl_context, shared_ctx, &state->Contexts, SharedLink) {
-            shared_ctx->UniformLeafArray = NULL;
-            shared_ctx->UniformLeafLen = 0;
+            p_atomic_set_relaxed(&shared_ctx->UniformLeafLen, 0);
          }
          if (ctx) {
+            p_atomic_set_relaxed(&ctx->UniformLeafLen, 0);
             ctx->UniformLeafArray = NULL;
-            ctx->UniformLeafLen = 0;
          }
       }
       *ptr = state;

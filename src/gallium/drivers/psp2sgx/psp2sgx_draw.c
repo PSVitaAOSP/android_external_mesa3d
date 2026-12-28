@@ -607,15 +607,25 @@ texture_state(struct psp2sgx_context *ctx, struct psp2sgx_job *job, unsigned sta
 
 /* whether a fragment program samples a view of the texture */
 static bool
-samples_texture(const struct psp2sgx_context *ctx,
+samples_texture(struct psp2sgx_context *ctx,
                 const struct pipe_resource *tex)
 {
+   if (!tex)
+      return false;
+   if (likely(ctx->zs_check_fs == ctx->fs && ctx->zs_check_tex == tex))
+      return ctx->zs_sampled;
+   bool sampled = false;
    u_foreach_bit(unit, ctx->fs->tex_units) {
       if (unit < SGX_MAX_SAMPLERS && ctx->views[1][unit] &&
-          ctx->views[1][unit]->texture == tex)
-         return true;
+          ctx->views[1][unit]->texture == tex) {
+         sampled = true;
+         break;
+      }
    }
-   return false;
+   ctx->zs_check_fs = ctx->fs;
+   ctx->zs_check_tex = tex;
+   ctx->zs_sampled = sampled;
+   return sampled;
 }
 
 /* A 3D view's levels for its program (sgx_vec.cpp SliceRead), in the job's
@@ -1855,109 +1865,103 @@ stencil_op(unsigned op)
    }
 }
 
+static inline uint32_t
+fui_bits(float f)
+{
+   uint32_t u;
+   memcpy(&u, &f, sizeof(u));
+   return u;
+}
+
 static void
 raster_state(struct psp2sgx_context *ctx, struct psp2sgx_draw *d)
 {
    struct psp2sgx_job *job = ctx->job;
+   struct psp2sgx_raster_state *cr = &ctx->cached_raster;
 
-   if (!ctx->raster_dirty && ctx->cached_raster.valid &&
-       ctx->cached_raster.w == job->width && ctx->cached_raster.h == job->height) {
-      d->front_ccw = ctx->cached_raster.front_ccw;
-      d->tri_obj = ctx->cached_raster.tri_obj;
-      d->cull_front = ctx->cached_raster.cull_front;
-      d->cull_back = ctx->cached_raster.cull_back;
-      d->depth_test = ctx->cached_raster.depth_test;
-      d->depth_write = ctx->cached_raster.depth_write;
-      d->depth_func = ctx->cached_raster.depth_func;
-      d->scissor = ctx->cached_raster.scissor;
-      d->scissor_minx = ctx->cached_raster.scissor_minx;
-      d->scissor_miny = ctx->cached_raster.scissor_miny;
-      d->scissor_maxx = ctx->cached_raster.scissor_maxx;
-      d->scissor_maxy = ctx->cached_raster.scissor_maxy;
-      memcpy(d->viewport_scale, ctx->cached_raster.viewport_scale,
-             sizeof(d->viewport_scale));
-      memcpy(d->viewport_translate, ctx->cached_raster.viewport_translate,
-             sizeof(d->viewport_translate));
-      d->stencil = ctx->cached_raster.stencil;
-      if (d->stencil) {
-         d->stencil_c[0] = ctx->cached_raster.stencil_c[0];
-         d->stencil_c[1] = ctx->cached_raster.stencil_c[1];
-         d->stencil_ref[0] = ctx->cached_raster.stencil_ref[0];
-         d->stencil_ref[1] = ctx->cached_raster.stencil_ref[1];
-      }
+   if (likely(!ctx->raster_dirty && cr->valid &&
+              cr->w == job->width && cr->h == job->height)) {
+      d->raster = cr;
       return;
    }
    const struct pipe_rasterizer_state *rs = &ctx->rasterizer->base;
    const struct pipe_depth_stencil_alpha_state *zsa = ctx->zsa;
    unsigned i;
 
-   d->front_ccw = rs->front_ccw;
+   cr->valid = true;
+   cr->w = job->width;
+   cr->h = job->height;
+   cr->front_ccw = rs->front_ccw;
    assert(rs->fill_front == rs->fill_back && rs->fill_front != PIPE_POLYGON_MODE_FILL_RECTANGLE);
-   d->tri_obj = rs->fill_front == PIPE_POLYGON_MODE_LINE ? PSP2SGX_TRI_LINE :
-                rs->fill_front == PIPE_POLYGON_MODE_POINT ? PSP2SGX_TRI_POINT : 0;
-   d->cull_front = rs->cull_face & PIPE_FACE_FRONT;
-   d->cull_back = rs->cull_face & PIPE_FACE_BACK;
-   d->depth_test = ctx->framebuffer.zsbuf.texture && zsa && zsa->depth_enabled;
-   d->depth_write = d->depth_test && zsa->depth_writemask;
-   d->depth_func = d->depth_test ? (uint8_t)zsa->depth_func : PIPE_FUNC_ALWAYS;
+   cr->tri_obj = rs->fill_front == PIPE_POLYGON_MODE_LINE ? PSP2SGX_TRI_LINE :
+                 rs->fill_front == PIPE_POLYGON_MODE_POINT ? PSP2SGX_TRI_POINT : 0;
+   cr->cull_front = (rs->cull_face & PIPE_FACE_FRONT) != 0;
+   cr->cull_back = (rs->cull_face & PIPE_FACE_BACK) != 0;
+   if (cr->cull_front == cr->cull_back) {
+      cr->cull_tri = 0;
+   } else {
+      const bool cull_ccw = cr->cull_back ? !cr->front_ccw : cr->front_ccw;
+      cr->cull_tri = cull_ccw ? 2u : 1u;
+   }
+   cr->depth_test = ctx->framebuffer.zsbuf.texture && zsa && zsa->depth_enabled;
+   cr->depth_write = cr->depth_test && zsa->depth_writemask;
+   cr->depth_func = cr->depth_test ? (uint8_t)zsa->depth_func : PIPE_FUNC_ALWAYS;
    {
       uint16_t r[4];
 
       /* region clip on the clip rectangle's tiles (scissor_mask the rest) */
-      d->scissor = clip_rect(ctx, job, r);
-      d->scissor_minx = r[0];
-      d->scissor_miny = r[1];
-      d->scissor_maxx = r[2];
-      d->scissor_maxy = r[3];
+      cr->scissor = clip_rect(ctx, job, r);
+      if (cr->scissor) {
+         if (r[2] <= r[0] || r[3] <= r[1]) {
+            cr->scissor_empty = true;
+            cr->clip0 = 0;
+            cr->clip1 = 0;
+         } else {
+            const unsigned l = r[0] / 32;
+            const unsigned t = r[1] / 32;
+            const unsigned rr = r[2] ? (r[2] - 1) / 32 : 0;
+            const unsigned bt = r[3] ? (r[3] - 1) / 32 : 0;
+            cr->scissor_empty = false;
+            cr->clip0 = 2u << 30 | (l & 0xff) << 16 | (rr & 0xff);
+            cr->clip1 = (t & 0xff) << 16 | (bt & 0xff);
+         }
+      } else {
+         const unsigned tx = DIV_ROUND_UP(job->width, 32);
+         const unsigned ty = DIV_ROUND_UP(job->height, 32);
+         cr->scissor_empty = false;
+         cr->clip0 = 2u << 30 | ((tx - 1) & 0xff);
+         cr->clip1 = (ty - 1) & 0xff;
+      }
    }
    for (i = 0; i < 3; i++) {
-      d->viewport_scale[i] = ctx->viewport.scale[i];
-      d->viewport_translate[i] = ctx->viewport.translate[i];
+      cr->vp_s[i] = fui_bits(ctx->viewport.scale[i]);
+      cr->vp_t[i] = fui_bits(ctx->viewport.translate[i]);
    }
-   d->stencil = zsa && zsa->stencil[0].enabled && ctx->zs_has_stencil;
-   if (d->stencil) {
+   cr->stencil = zsa && zsa->stencil[0].enabled && ctx->zs_has_stencil;
+   if (cr->stencil) {
       /* GL's back faces are the hardware's back words when culling them
-       * takes cull mode 2 (psp2sgx_render.c cull_mode), the front words
-       * otherwise */
-      const bool back_is_back = !d->front_ccw;
+       * takes cull mode 2 (psp2sgx_render.c), the front words otherwise */
+      const bool back_is_back = !cr->front_ccw;
 
       for (i = 0; i < 2; i++) {
          unsigned face = (back_is_back ? i : !i) && zsa->stencil[1].enabled;
          const struct pipe_stencil_state *s = &zsa->stencil[face];
 
-         d->stencil_c[i] = (uint32_t)s->func << 25 | stencil_op(s->fail_op) << 22 |
-                           stencil_op(s->zfail_op) << 19 | stencil_op(s->zpass_op) << 16 |
-                           (uint32_t)s->valuemask << 8 | s->writemask;
-         d->stencil_ref[i] = ctx->stencil_ref.ref_value[face];
+         cr->stencil_c[i] = (uint32_t)s->func << 25 | stencil_op(s->fail_op) << 22 |
+                            stencil_op(s->zfail_op) << 19 | stencil_op(s->zpass_op) << 16 |
+                            (uint32_t)s->valuemask << 8 | s->writemask;
+         cr->stencil_ref[i] = ctx->stencil_ref.ref_value[face];
       }
+      cr->stencil_two = cr->stencil_c[0] != cr->stencil_c[1] ||
+                        cr->stencil_ref[0] != cr->stencil_ref[1];
+   } else {
+      cr->stencil_two = false;
    }
-   ctx->cached_raster.valid = true;
-   ctx->cached_raster.w = job->width;
-   ctx->cached_raster.h = job->height;
-   ctx->cached_raster.front_ccw = d->front_ccw;
-   ctx->cached_raster.tri_obj = d->tri_obj;
-   ctx->cached_raster.cull_front = d->cull_front;
-   ctx->cached_raster.cull_back = d->cull_back;
-   ctx->cached_raster.depth_test = d->depth_test;
-   ctx->cached_raster.depth_write = d->depth_write;
-   ctx->cached_raster.depth_func = d->depth_func;
-   ctx->cached_raster.scissor = d->scissor;
-   ctx->cached_raster.scissor_minx = d->scissor_minx;
-   ctx->cached_raster.scissor_miny = d->scissor_miny;
-   ctx->cached_raster.scissor_maxx = d->scissor_maxx;
-   ctx->cached_raster.scissor_maxy = d->scissor_maxy;
-   memcpy(ctx->cached_raster.viewport_scale, d->viewport_scale,
-          sizeof(d->viewport_scale));
-   memcpy(ctx->cached_raster.viewport_translate, d->viewport_translate,
-          sizeof(d->viewport_translate));
-   ctx->cached_raster.stencil = d->stencil;
-   if (d->stencil) {
-      ctx->cached_raster.stencil_c[0] = d->stencil_c[0];
-      ctx->cached_raster.stencil_c[1] = d->stencil_c[1];
-      ctx->cached_raster.stencil_ref[0] = d->stencil_ref[0];
-      ctx->cached_raster.stencil_ref[1] = d->stencil_ref[1];
-   }
+   if (++ctx->raster_gen == 0)
+      ctx->raster_gen = 1;
+   cr->gen = ctx->raster_gen;
    ctx->raster_dirty = false;
+   d->raster = cr;
 }
 
 /*
@@ -2017,11 +2021,16 @@ mask_draw(struct psp2sgx_context *ctx, struct psp2sgx_job *job, uint8_t op,
    d.num_fetch = 1;
    d.vs_sa_address = build_sa(ctx, job, d.vs->shader, 0, &d, 0, &d.vs_sa_fresh);
    d.fs_sa_address = build_sa_images(ctx, job, d.fs->shader, 1, &d, 0, &d.fs_sa_fresh);
-   d.depth_func = PIPE_FUNC_ALWAYS;
+   struct psp2sgx_raster_state mask_raster;
+   memset(&mask_raster, 0, sizeof(mask_raster));
+   mask_raster.depth_func = PIPE_FUNC_ALWAYS;
+   mask_raster.clip0 = 2u << 30 | ((DIV_ROUND_UP(job->width, 32) - 1) & 0xff);
+   mask_raster.clip1 = (DIV_ROUND_UP(job->height, 32) - 1) & 0xff;
    /* the whole target, pixel rows down as the region clip's tiles */
-   d.viewport_scale[0] = d.viewport_translate[0] = job->width / 2.0f;
-   d.viewport_scale[1] = d.viewport_translate[1] = job->height / 2.0f;
-   d.viewport_scale[2] = d.viewport_translate[2] = 0.5f;
+   mask_raster.vp_s[0] = mask_raster.vp_t[0] = fui_bits(job->width / 2.0f);
+   mask_raster.vp_s[1] = mask_raster.vp_t[1] = fui_bits(job->height / 2.0f);
+   mask_raster.vp_s[2] = mask_raster.vp_t[2] = fui_bits(0.5f);
+   d.raster = &mask_raster;
    d.mask_update = op;
    return psp2sgx_job_draw(job, &d);
 }
@@ -3395,9 +3404,9 @@ draw_single(struct psp2sgx_context *ctx, const struct pipe_draw_info *info,
       return;
    }
    raster_state(ctx, &d);
-   if (d.depth_test || d.stencil)
+   if (d.raster->depth_test || d.raster->stencil)
       job->zs_used = job->zs_store = true;
-   if (d.depth_write || d.stencil)
+   if (d.raster->depth_write || d.raster->stencil)
       job->zs_written = true;
    if (!ctx->dispatching && psp2sgx_query_vis_slot(ctx) >= 0) {
       d.vis = (uint16_t)(psp2sgx_query_vis_slot(ctx) + 1);

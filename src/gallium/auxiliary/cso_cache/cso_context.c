@@ -123,6 +123,16 @@ struct cso_context_priv {
    unsigned min_samples, min_samples_saved;
    struct pipe_stencil_ref stencil_ref, stencil_ref_saved;
 
+   /* 4-entry ring MRU caches for hot state lookups (cleared in sanitize_hash). */
+#define CSO_MRU_SIZE 4
+   struct {
+      unsigned hash;
+      void *entry;
+   } blend_mru[CSO_MRU_SIZE], dsa_mru[CSO_MRU_SIZE], rast_mru[CSO_MRU_SIZE];
+   uint8_t blend_mru_pos, blend_mru_next;
+   uint8_t dsa_mru_pos, dsa_mru_next;
+   uint8_t rast_mru_pos, rast_mru_next;
+
    /* This should be last to keep all of the above together in memory. */
    struct cso_cache cache;
 };
@@ -183,6 +193,17 @@ sanitize_hash(struct cso_hash *hash, enum cso_cache_type type,
 
    if (to_remove == 0)
       return;
+
+   if (type == CSO_BLEND) {
+      memset(ctx->blend_mru, 0, sizeof(ctx->blend_mru));
+      ctx->blend_mru_pos = ctx->blend_mru_next = 0;
+   } else if (type == CSO_DEPTH_STENCIL_ALPHA) {
+      memset(ctx->dsa_mru, 0, sizeof(ctx->dsa_mru));
+      ctx->dsa_mru_pos = ctx->dsa_mru_next = 0;
+   } else if (type == CSO_RASTERIZER) {
+      memset(ctx->rast_mru, 0, sizeof(ctx->rast_mru));
+      ctx->rast_mru_pos = ctx->rast_mru_next = 0;
+   }
 
    if (type == CSO_SAMPLER) {
       samplers_to_restore = MALLOC((MESA_SHADER_MESH_STAGES + 2) * PIPE_MAX_SAMPLERS *
@@ -507,7 +528,7 @@ cso_set_blend(struct cso_context *cso,
 {
    struct cso_context_priv *ctx = (struct cso_context_priv *)cso;
    unsigned key_size, hash_key;
-   struct cso_hash_iter iter;
+   struct cso_blend *entry = NULL;
    void *handle;
 
    if (templ->independent_blend_enable) {
@@ -516,17 +537,59 @@ cso_set_blend(struct cso_context *cso,
        * be inlined and unrolled.
        */
       hash_key = cso_construct_key(templ, CSO_BLEND_KEY_SIZE_ALL_RT);
-      iter = cso_find_state_template(&ctx->cache, hash_key, CSO_BLEND,
-                                     templ, CSO_BLEND_KEY_SIZE_ALL_RT);
       key_size = CSO_BLEND_KEY_SIZE_ALL_RT;
+      const unsigned mru = ctx->blend_mru_pos;
+      for (unsigned off = 0; off < CSO_MRU_SIZE; off++) {
+         const unsigned c = (mru + off) & (CSO_MRU_SIZE - 1);
+         struct cso_blend *e = (struct cso_blend *)ctx->blend_mru[c].entry;
+         if (e && ctx->blend_mru[c].hash == hash_key &&
+             cso_mem_eq(&e->state, templ, CSO_BLEND_KEY_SIZE_ALL_RT)) {
+            entry = e;
+            ctx->blend_mru_pos = (uint8_t)c;
+            break;
+         }
+      }
+      if (!entry) {
+         struct cso_hash_iter iter =
+            cso_find_state_template(&ctx->cache, hash_key, CSO_BLEND,
+                                    templ, CSO_BLEND_KEY_SIZE_ALL_RT);
+         if (!cso_hash_iter_is_null(iter)) {
+            entry = (struct cso_blend *)cso_hash_iter_data(iter);
+            const unsigned slot = ctx->blend_mru_next++ & (CSO_MRU_SIZE - 1);
+            ctx->blend_mru[slot].hash = hash_key;
+            ctx->blend_mru[slot].entry = entry;
+            ctx->blend_mru_pos = (uint8_t)slot;
+         }
+      }
    } else {
       hash_key = cso_construct_key(templ, CSO_BLEND_KEY_SIZE_RT0);
-      iter = cso_find_state_template(&ctx->cache, hash_key, CSO_BLEND,
-                                     templ, CSO_BLEND_KEY_SIZE_RT0);
       key_size = CSO_BLEND_KEY_SIZE_RT0;
+      const unsigned mru = ctx->blend_mru_pos;
+      for (unsigned off = 0; off < CSO_MRU_SIZE; off++) {
+         const unsigned c = (mru + off) & (CSO_MRU_SIZE - 1);
+         struct cso_blend *e = (struct cso_blend *)ctx->blend_mru[c].entry;
+         if (e && ctx->blend_mru[c].hash == hash_key &&
+             cso_mem_eq(&e->state, templ, CSO_BLEND_KEY_SIZE_RT0)) {
+            entry = e;
+            ctx->blend_mru_pos = (uint8_t)c;
+            break;
+         }
+      }
+      if (!entry) {
+         struct cso_hash_iter iter =
+            cso_find_state_template(&ctx->cache, hash_key, CSO_BLEND,
+                                    templ, CSO_BLEND_KEY_SIZE_RT0);
+         if (!cso_hash_iter_is_null(iter)) {
+            entry = (struct cso_blend *)cso_hash_iter_data(iter);
+            const unsigned slot = ctx->blend_mru_next++ & (CSO_MRU_SIZE - 1);
+            ctx->blend_mru[slot].hash = hash_key;
+            ctx->blend_mru[slot].entry = entry;
+            ctx->blend_mru_pos = (uint8_t)slot;
+         }
+      }
    }
 
-   if (cso_hash_iter_is_null(iter)) {
+   if (!entry) {
       struct cso_blend *cso = MALLOC(sizeof(struct cso_blend));
       if (!cso)
          return PIPE_ERROR_OUT_OF_MEMORY;
@@ -535,15 +598,19 @@ cso_set_blend(struct cso_context *cso,
       memcpy(&cso->state, templ, key_size);
       cso->data = ctx->base.pipe->create_blend_state(ctx->base.pipe, &cso->state);
 
-      iter = cso_insert_state(&ctx->cache, hash_key, CSO_BLEND, cso);
+      struct cso_hash_iter iter = cso_insert_state(&ctx->cache, hash_key, CSO_BLEND, cso);
       if (cso_hash_iter_is_null(iter)) {
          FREE(cso);
          return PIPE_ERROR_OUT_OF_MEMORY;
       }
 
+      const unsigned slot = ctx->blend_mru_next++ & (CSO_MRU_SIZE - 1);
+      ctx->blend_mru[slot].hash = hash_key;
+      ctx->blend_mru[slot].entry = cso;
+      ctx->blend_mru_pos = (uint8_t)slot;
       handle = cso->data;
    } else {
-      handle = ((struct cso_blend *)cso_hash_iter_data(iter))->data;
+      handle = entry->data;
    }
 
    if (ctx->blend != handle) {
@@ -580,13 +647,39 @@ cso_set_depth_stencil_alpha(struct cso_context *cso,
    struct cso_context_priv *ctx = (struct cso_context_priv *)cso;
    const unsigned key_size = sizeof(struct pipe_depth_stencil_alpha_state);
    const unsigned hash_key = cso_construct_key(templ, key_size);
-   struct cso_hash_iter iter = cso_find_state_template(&ctx->cache,
-                                                       hash_key,
-                                                       CSO_DEPTH_STENCIL_ALPHA,
-                                                       templ, key_size);
+   struct cso_depth_stencil_alpha *entry = NULL;
    void *handle;
 
-   if (cso_hash_iter_is_null(iter)) {
+   {
+      const unsigned mru = ctx->dsa_mru_pos;
+      for (unsigned off = 0; off < CSO_MRU_SIZE; off++) {
+         const unsigned c = (mru + off) & (CSO_MRU_SIZE - 1);
+         struct cso_depth_stencil_alpha *e =
+            (struct cso_depth_stencil_alpha *)ctx->dsa_mru[c].entry;
+         if (e && ctx->dsa_mru[c].hash == hash_key &&
+             cso_mem_eq(&e->state, templ, key_size)) {
+            entry = e;
+            ctx->dsa_mru_pos = (uint8_t)c;
+            break;
+         }
+      }
+   }
+
+   if (!entry) {
+      struct cso_hash_iter iter = cso_find_state_template(&ctx->cache,
+                                                          hash_key,
+                                                          CSO_DEPTH_STENCIL_ALPHA,
+                                                          templ, key_size);
+      if (!cso_hash_iter_is_null(iter)) {
+         entry = (struct cso_depth_stencil_alpha *)cso_hash_iter_data(iter);
+         const unsigned slot = ctx->dsa_mru_next++ & (CSO_MRU_SIZE - 1);
+         ctx->dsa_mru[slot].hash = hash_key;
+         ctx->dsa_mru[slot].entry = entry;
+         ctx->dsa_mru_pos = (uint8_t)slot;
+      }
+   }
+
+   if (!entry) {
       struct cso_depth_stencil_alpha *cso =
          MALLOC(sizeof(struct cso_depth_stencil_alpha));
       if (!cso)
@@ -596,17 +689,20 @@ cso_set_depth_stencil_alpha(struct cso_context *cso,
       cso->data = ctx->base.pipe->create_depth_stencil_alpha_state(ctx->base.pipe,
                                                               &cso->state);
 
-      iter = cso_insert_state(&ctx->cache, hash_key,
-                              CSO_DEPTH_STENCIL_ALPHA, cso);
+      struct cso_hash_iter iter = cso_insert_state(&ctx->cache, hash_key,
+                                                   CSO_DEPTH_STENCIL_ALPHA, cso);
       if (cso_hash_iter_is_null(iter)) {
          FREE(cso);
          return PIPE_ERROR_OUT_OF_MEMORY;
       }
 
+      const unsigned slot = ctx->dsa_mru_next++ & (CSO_MRU_SIZE - 1);
+      ctx->dsa_mru[slot].hash = hash_key;
+      ctx->dsa_mru[slot].entry = cso;
+      ctx->dsa_mru_pos = (uint8_t)slot;
       handle = cso->data;
    } else {
-      handle = ((struct cso_depth_stencil_alpha *)
-                cso_hash_iter_data(iter))->data;
+      handle = entry->data;
    }
 
    if (ctx->depth_stencil != handle) {
@@ -644,10 +740,7 @@ cso_set_rasterizer(struct cso_context *cso,
    struct cso_context_priv *ctx = (struct cso_context_priv *)cso;
    const unsigned key_size = sizeof(struct pipe_rasterizer_state);
    const unsigned hash_key = cso_construct_key(templ, key_size);
-   struct cso_hash_iter iter = cso_find_state_template(&ctx->cache,
-                                                       hash_key,
-                                                       CSO_RASTERIZER,
-                                                       templ, key_size);
+   struct cso_rasterizer *entry = NULL;
    void *handle = NULL;
 
    /* We can't have both point_quad_rasterization (sprites) and point_smooth
@@ -655,7 +748,36 @@ cso_set_rasterizer(struct cso_context *cso,
     */
    assert(!(templ->point_quad_rasterization && templ->point_smooth));
 
-   if (cso_hash_iter_is_null(iter)) {
+   {
+      const unsigned mru = ctx->rast_mru_pos;
+      for (unsigned off = 0; off < CSO_MRU_SIZE; off++) {
+         const unsigned c = (mru + off) & (CSO_MRU_SIZE - 1);
+         struct cso_rasterizer *e =
+            (struct cso_rasterizer *)ctx->rast_mru[c].entry;
+         if (e && ctx->rast_mru[c].hash == hash_key &&
+             cso_mem_eq(&e->state, templ, key_size)) {
+            entry = e;
+            ctx->rast_mru_pos = (uint8_t)c;
+            break;
+         }
+      }
+   }
+
+   if (!entry) {
+      struct cso_hash_iter iter = cso_find_state_template(&ctx->cache,
+                                                          hash_key,
+                                                          CSO_RASTERIZER,
+                                                          templ, key_size);
+      if (!cso_hash_iter_is_null(iter)) {
+         entry = (struct cso_rasterizer *)cso_hash_iter_data(iter);
+         const unsigned slot = ctx->rast_mru_next++ & (CSO_MRU_SIZE - 1);
+         ctx->rast_mru[slot].hash = hash_key;
+         ctx->rast_mru[slot].entry = entry;
+         ctx->rast_mru_pos = (uint8_t)slot;
+      }
+   }
+
+   if (!entry) {
       struct cso_rasterizer *cso = MALLOC(sizeof(struct cso_rasterizer));
       if (!cso)
          return PIPE_ERROR_OUT_OF_MEMORY;
@@ -663,15 +785,19 @@ cso_set_rasterizer(struct cso_context *cso,
       memcpy(&cso->state, templ, sizeof(*templ));
       cso->data = ctx->base.pipe->create_rasterizer_state(ctx->base.pipe, &cso->state);
 
-      iter = cso_insert_state(&ctx->cache, hash_key, CSO_RASTERIZER, cso);
+      struct cso_hash_iter iter = cso_insert_state(&ctx->cache, hash_key, CSO_RASTERIZER, cso);
       if (cso_hash_iter_is_null(iter)) {
          FREE(cso);
          return PIPE_ERROR_OUT_OF_MEMORY;
       }
 
+      const unsigned slot = ctx->rast_mru_next++ & (CSO_MRU_SIZE - 1);
+      ctx->rast_mru[slot].hash = hash_key;
+      ctx->rast_mru[slot].entry = cso;
+      ctx->rast_mru_pos = (uint8_t)slot;
       handle = cso->data;
    } else {
-      handle = ((struct cso_rasterizer *)cso_hash_iter_data(iter))->data;
+      handle = entry->data;
    }
 
    if (ctx->rasterizer != handle) {

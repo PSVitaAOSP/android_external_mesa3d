@@ -57,6 +57,7 @@
 #include "program/prog_print.h"
 #include "program/prog_parameter.h"
 #include "util/ralloc.h"
+#include "util/u_atomic.h"
 #include "util/hash_table.h"
 #include "util/crc32.h"
 #include "util/os_file.h"
@@ -247,8 +248,8 @@ _mesa_free_shader_state(struct gl_context *ctx)
 
    /* Extended for ARB_separate_shader_objects */
    _mesa_reference_pipeline_object(ctx, &ctx->_Shader, NULL);
+   p_atomic_set_relaxed(&ctx->UniformLeafLen, 0);
    ctx->UniformLeafArray = NULL;
-   ctx->UniformLeafLen = 0;
 
    assert(ctx->Shader.RefCount == 1);
 }

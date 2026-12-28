@@ -48,6 +48,7 @@
 #include "program/program.h"
 #include "program/prog_parameter.h"
 #include "util/ralloc.h"
+#include "util/u_atomic.h"
 #include "util/bitscan.h"
 #include "api_exec_decl.h"
 
@@ -67,8 +68,8 @@ _mesa_delete_pipeline_object(struct gl_context *ctx,
 
    _mesa_reference_shader_program(ctx, &obj->ActiveProgram, NULL);
    if (ctx && obj == ctx->_Shader) {
+      p_atomic_set_relaxed(&ctx->UniformLeafLen, 0);
       ctx->UniformLeafArray = NULL;
-      ctx->UniformLeafLen = 0;
    }
    free(obj->Label);
    ralloc_free(obj);
@@ -104,8 +105,8 @@ _mesa_init_pipeline(struct gl_context *ctx)
    /* Install a default Pipeline */
    ctx->Pipeline.Default = _mesa_new_pipeline_object(ctx, 0);
    _mesa_reference_pipeline_object(ctx, &ctx->_Shader, ctx->Pipeline.Default);
+   p_atomic_set_relaxed(&ctx->UniformLeafLen, 0);
    ctx->UniformLeafArray = NULL;
-   ctx->UniformLeafLen = 0;
 }
 
 
@@ -128,8 +129,8 @@ void
 _mesa_free_pipeline_data(struct gl_context *ctx)
 {
    _mesa_reference_pipeline_object(ctx, &ctx->_Shader, NULL);
+   p_atomic_set_relaxed(&ctx->UniformLeafLen, 0);
    ctx->UniformLeafArray = NULL;
-   ctx->UniformLeafLen = 0;
    _mesa_DeinitHashTable(&ctx->Pipeline.Objects, delete_pipelineobj_cb, ctx);
    _mesa_delete_pipeline_object(ctx, ctx->Pipeline.Default);
 }

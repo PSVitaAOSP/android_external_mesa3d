@@ -172,6 +172,7 @@ util_range_switch_to_sorted_array(struct range_remap *r_remap)
    if (r_remap->sorted_array) {
       ralloc_free(r_remap->sorted_array);
       r_remap->sorted_array = NULL;
+      r_remap->direct = NULL;
    }
 
    if (r_remap->sorted_array_length == 0)

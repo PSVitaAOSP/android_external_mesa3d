@@ -299,6 +299,8 @@ set_sampler_views(struct pipe_context *pctx, mesa_shader_stage shader,
    ctx->num_views[s] = hi;
    if (key_dirty)
       ctx->dirty |= (s == 1 ? PSP2SGX_DIRTY_FS_TEX : PSP2SGX_DIRTY_VS_TEX);
+   if (s == 1)
+      ctx->zs_check_fs = NULL;
    if (s < 2)
       ctx->dirty_sa[s] = true;
 }

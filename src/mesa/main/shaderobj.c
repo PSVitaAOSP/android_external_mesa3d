@@ -330,8 +330,8 @@ _mesa_clear_shader_program_data(struct gl_context *ctx,
    }
 
    if (ctx) {
+      p_atomic_set_relaxed(&ctx->UniformLeafLen, 0);
       ctx->UniformLeafArray = NULL;
-      ctx->UniformLeafLen = 0;
    }
    shProg->UniformRemapTable =
       util_reset_range_remap(shProg->UniformRemapTable);
@@ -360,8 +360,8 @@ _mesa_free_shader_program_data(struct gl_context *ctx,
    _mesa_clear_shader_program_data(ctx, shProg);
 
    if (ctx) {
+      p_atomic_set_relaxed(&ctx->UniformLeafLen, 0);
       ctx->UniformLeafArray = NULL;
-      ctx->UniformLeafLen = 0;
    }
    if (shProg->UniformRemapTable) {
       ralloc_free(shProg->UniformRemapTable);

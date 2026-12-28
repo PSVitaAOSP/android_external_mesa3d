@@ -41,6 +41,7 @@
 
 /* The builtins with explicit memory model are available since GCC 4.7. */
 #define p_atomic_set(_v, _i) __atomic_store_n((_v), (_i), __ATOMIC_RELEASE)
+#define p_atomic_set_relaxed(_v, _i) __atomic_store_n((_v), (_i), __ATOMIC_RELAXED)
 #define p_atomic_read(_v) __atomic_load_n((_v), __ATOMIC_ACQUIRE)
 #define p_atomic_read_relaxed(_v) __atomic_load_n((_v), __ATOMIC_RELAXED)
 #define p_atomic_dec_zero(v) (__atomic_sub_fetch((v), 1, __ATOMIC_ACQ_REL) == 0)
@@ -305,6 +306,10 @@ __forceinline short _interlockedadd16(short volatile * _Addend, short _Value)
 
 #ifndef PIPE_ATOMIC
 #error "No pipe_atomic implementation selected"
+#endif
+
+#ifndef p_atomic_set_relaxed
+#define p_atomic_set_relaxed(_v, _i) p_atomic_set(_v, _i)
 #endif
 
 #ifndef PIPE_NATIVE_ATOMIC_XCHG

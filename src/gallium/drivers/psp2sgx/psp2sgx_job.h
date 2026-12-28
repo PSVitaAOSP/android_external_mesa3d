@@ -101,22 +101,8 @@ struct psp2sgx_draw {
    /* the state words of the textures the PDS reads (sgx_shader::pds_tex[]) */
    uint32_t pds_tex[SGX_MAX_FS_PDS_TEX][4];
 
-   /* raster state */
-   bool cull_front, cull_back, front_ccw;
-   /* a triangle's ISP object type: 0 filled, PSP2SGX_TRI_LINE its edges, PSP2SGX_TRI_POINT its
-    * corners (the rasterizer's fill mode, one for both faces) */
-   uint8_t tri_obj;
-   bool depth_test, depth_write;
-   uint8_t depth_func;          /* PIPE_FUNC_* */
-   bool scissor;
-   uint16_t scissor_minx, scissor_miny, scissor_maxx, scissor_maxy;
-   float viewport_scale[3], viewport_translate[3];
-   /* the stencil test, when the target has a stencil and the state enables
-    * it: ISP C and the reference of the hardware's front words (a positive
-    * area, rows going down) and back words */
-   bool stencil;
-   uint32_t stencil_c[2];
-   uint8_t stencil_ref[2];
+   /* raster state (zero-copy pointer into ctx->cached_raster or stack mask_raster) */
+   const struct psp2sgx_raster_state *raster;
    /* 0, or a mask-update object (PSP2SGX_MASK_*): no colour, the covered
     * samples' mask set or cleared */
    uint8_t mask_update;
@@ -211,11 +197,11 @@ struct psp2sgx_job {
    uint8_t last_fs_sec_slot, last_vs_sec_slot;
    bool has_last_state;
    uint32_t last_state[24];
+   uint32_t last_state_raster_gen;
    uint32_t last_state_fs_sec, last_state_fs_prim;
    unsigned last_state_fs_sec_units, last_state_fs_prim_units;
    uint32_t last_copy_pds, last_copy_units;
    /* last emitted VDM_STATE blocks in the current control stream */
-   bool has_emitted_copy_pds;
    uint32_t last_emitted_copy_pds;
    uint32_t last_emitted_vs_sec;
    unsigned last_emitted_vs_sa_regs;
@@ -254,7 +240,7 @@ psp2sgx_job_add_bo_flags(struct psp2sgx_job *job, struct psp2sgx_bo *bo,
                          uint8_t flags)
 {
    STATIC_ASSERT((PSP2SGX_SUBMIT_BO_WRITE | PSP2SGX_SUBMIT_BO_TA) <= 0xfu);
-   const uint32_t tag = p_atomic_read(&bo->last_job_tag);
+   const uint32_t tag = p_atomic_read_relaxed(&bo->last_job_tag);
 
    if (likely((tag & ~0xfu) == job->tag && (tag & flags) == flags))
       return;

@@ -195,7 +195,7 @@ psp2sgx_job_add_bo_flags_slow(struct psp2sgx_job *job, struct psp2sgx_bo *bo,
       bo->gpu_written = true;
    if (i >= 0) {
       uint8_t new_flags = (((uint8_t *)job->bo_flags.data)[i] |= flags);
-      p_atomic_set(&bo->last_job_tag, job->tag | new_flags);
+      p_atomic_set_relaxed(&bo->last_job_tag, job->tag | new_flags);
       return;
    }
    bo->last_job = job;
@@ -203,7 +203,7 @@ psp2sgx_job_add_bo_flags_slow(struct psp2sgx_job *job, struct psp2sgx_bo *bo,
    util_dynarray_append_typed(&job->bos, struct psp2sgx_bo *,
                               psp2sgx_bo_reference(bo));
    util_dynarray_append_typed(&job->bo_flags, uint8_t, flags);
-   p_atomic_set(&bo->last_job_tag, job->tag | flags);
+   p_atomic_set_relaxed(&bo->last_job_tag, job->tag | flags);
 }
 
 bool
