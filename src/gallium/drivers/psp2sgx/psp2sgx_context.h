@@ -352,8 +352,9 @@ struct psp2sgx_context {
    struct pipe_sampler_view *views[PSP2SGX_STAGES][SGX_MAX_SAMPLERS];
    unsigned num_views[PSP2SGX_STAGES];
    /* per stage: buffer 0 the default uniforms, the rest uniform blocks
-    * (SGX_MAX_UBOS). Keep dirty_sa 32B-aligned with constbuf[0][0]. */
-   __attribute__((aligned(32))) bool dirty_sa[2]; /* per-stage (VS=0, FS=1) SA image dirty flag */
+    * (SGX_MAX_UBOS). Keep dirty_sa_{cb0,other} 32B-aligned with constbuf[0][0]. */
+   __attribute__((aligned(32))) bool dirty_sa_cb0[2]; /* per-stage (VS=0, FS=1) CB0 dirty flag */
+   bool dirty_sa_other[2];                            /* per-stage non-CB0 SA dirty flag */
    struct psp2sgx_constbuf constbuf[PSP2SGX_STAGES][SGX_MAX_UBOS];
    /* per stage as the views: the storage blocks (SGX_SA_SSBO) */
    struct pipe_shader_buffer ssbo[PSP2SGX_STAGES][SGX_MAX_SSBOS];
@@ -432,6 +433,7 @@ struct psp2sgx_context {
 #define PSP2SGX_SLOW_GS        (1u << 3)
 #define PSP2SGX_SLOW_XFB       (1u << 4)
 #define PSP2SGX_SLOW_FLAT      (1u << 5)
+#define PSP2SGX_SLOW_TESS_PASS (1u << 6)
    uint8_t draw_slow_flags;
    /* a clear's rectangle while its quads are drawn (clear's scissor) */
    const struct pipe_scissor_state *clear_rect;
@@ -589,12 +591,21 @@ psp2sgx_evict_vcache_state(struct psp2sgx_context *ctx, const void *hwcso)
 }
 
 static inline void
+psp2sgx_mark_dirty_sa_all(struct psp2sgx_context *ctx)
+{
+   ctx->dirty_sa_cb0[0] = ctx->dirty_sa_cb0[1] = true;
+   ctx->dirty_sa_other[0] = ctx->dirty_sa_other[1] = true;
+}
+
+static inline void
 psp2sgx_update_draw_slow_flags(struct psp2sgx_context *ctx)
 {
    uint8_t f = 0;
 
    if (ctx->num_so_targets && ctx->vs && ctx->vs->xfb_buffers)
       f |= PSP2SGX_SLOW_XFB;
+   if (ctx->tess_pass)
+      f |= PSP2SGX_SLOW_TESS_PASS;
    if (!ctx->dispatching) {
       if (ctx->fb_layers > 1 && !ctx->layer_held)
          f |= PSP2SGX_SLOW_LAYERED;

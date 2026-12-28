@@ -1557,7 +1557,7 @@ update_buffer(struct exec *x, const struct vk_cmd_update_buffer *c)
       if (map) {
          memcpy(map + buf->offset + c->dst_offset, c->data, c->data_size);
          buf->gpu_written = false;
-         sgx->dirty_sa[0] = sgx->dirty_sa[1] = true;
+         psp2sgx_mark_dirty_sa_all(sgx);
          return VK_SUCCESS;
       }
    }
@@ -2493,7 +2493,7 @@ apply_dependency_info(struct exec *x, const VkDependencyInfo *dep)
    }
    if (dirty_sa) {
       struct psp2sgx_context *pctx = psp2sgx_context(x->pctx);
-      pctx->dirty_sa[0] = pctx->dirty_sa[1] = true;
+      psp2sgx_mark_dirty_sa_all(pctx);
    }
    if (flush_writes)
       x->pctx->memory_barrier(x->pctx, ~0u);
@@ -2555,7 +2555,7 @@ wait_events(struct exec *x, const struct vk_cmd_wait_events2 *c)
          mtx_unlock(&x->dev->event_lock);
          simple_mtx_lock(&x->dev->lock);
          /* A host thread may have written mapped UBO memory before calling vkSetEvent(). */
-         psp2sgx_context(x->pctx)->dirty_sa[0] = psp2sgx_context(x->pctx)->dirty_sa[1] = true;
+         psp2sgx_mark_dirty_sa_all(psp2sgx_context(x->pctx));
       } else {
          mtx_unlock(&x->dev->event_lock);
       }

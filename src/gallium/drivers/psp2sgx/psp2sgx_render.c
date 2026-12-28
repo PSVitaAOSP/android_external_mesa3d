@@ -601,14 +601,14 @@ static inline __attribute__((always_inline)) bool
 vs_pds_entry_eq(const struct psp2sgx_job *job, unsigned c,
                 uint32_t code_va, uint32_t meta,
                 uint32_t f0_addr, uint32_t f0_stride,
-                const struct psp2sgx_draw *d)
+                const struct psp2sgx_draw *d, bool has_fetch)
 {
    if (job->vs_pds_tag[c].code_va != code_va ||
        job->vs_pds_tag[c].meta != meta ||
        job->vs_pds_tag[c].f0_addr != f0_addr ||
        job->vs_pds_tag[c].f0_stride != f0_stride)
       return false;
-   if (!d->num_fetch)
+   if (!has_fetch)
       return true;
    STATIC_ASSERT(sizeof(d->fetch[0]) == 16);
    const uint32_t *a = (const uint32_t *)job->vs_pds_fetch[c];
@@ -632,6 +632,20 @@ vs_pds_entry_eq(const struct psp2sgx_job *job, unsigned c,
    }
    return true;
 #endif
+}
+
+static int __attribute__((noinline))
+vs_pds_cache_find(const struct psp2sgx_job *job, unsigned mru,
+                  uint32_t code_va, uint32_t meta,
+                  uint32_t f0_addr, uint32_t f0_stride,
+                  const struct psp2sgx_draw *d, bool has_fetch)
+{
+   for (unsigned off = 1; off < PSP2SGX_VS_PDS_CACHE; off++) {
+      const unsigned c = (mru + off) % PSP2SGX_VS_PDS_CACHE;
+      if (vs_pds_entry_eq(job, c, code_va, meta, f0_addr, f0_stride, d, has_fetch))
+         return (int)c;
+   }
+   return -1;
 }
 
 static uint32_t
@@ -1151,12 +1165,13 @@ psp2sgx_job_draw(struct psp2sgx_job *job, const struct psp2sgx_draw *d)
                                 &vs_sec_units);
          if (!vs_sec)
             return false;
+         STATIC_ASSERT(sizeof(job->vs_sec_cache[0]) == 16);
          unsigned slot = job->vs_sec_next++ % PSP2SGX_SEC_PDS_CACHE;
          job->vs_sec_cache[slot].sa = d->vs_sa_address;
-         job->vs_sec_cache[slot].num_sa = vs->num_sa;
+         job->vs_sec_cache[slot].num_sa = (uint16_t)vs->num_sa;
          job->vs_sec_cache[slot].sec_va = vs_sec_va;
          job->vs_sec_cache[slot].pds = vs_sec;
-         job->vs_sec_cache[slot].units = vs_sec_units;
+         job->vs_sec_cache[slot].units = (uint16_t)vs_sec_units;
          job->last_vs_sec_slot = (uint8_t)slot;
       }
    }
@@ -1177,29 +1192,27 @@ psp2sgx_job_draw(struct psp2sgx_job *job, const struct psp2sgx_draw *d)
          ((uint32_t)vs->sysval_pa << 8) |
          ((uint32_t)vs_pds_flags << 16) |
          ((uint32_t)(uint8_t)d->num_fetch << 24);
-      const uint32_t f0_addr = d->num_fetch ? d->fetch[0].address : 0u;
-      const uint32_t f0_stride = d->num_fetch ? d->fetch[0].stride : 0u;
+      const bool has_fetch = d->num_fetch != 0;
+      const uint32_t f0_addr = has_fetch ? d->fetch[0].address : 0u;
+      const uint32_t f0_stride = has_fetch ? d->fetch[0].stride : 0u;
       bool vs_pds_hit = false;
       const unsigned mru = job->last_vs_pds_slot;
 
       if (likely(vs_pds_entry_eq(job, mru, d->vs->code_va, vs_pds_meta,
-                                 f0_addr, f0_stride, d))) {
+                                 f0_addr, f0_stride, d, has_fetch))) {
          vs_pds = job->vs_pds_tag[mru].vs_pds;
          vs_units = job->vs_pds_tag[mru].vs_units;
          vs_pa = job->vs_pds_tag[mru].vs_pa;
          vs_pds_hit = true;
       } else {
-         for (unsigned off = 1; off < PSP2SGX_VS_PDS_CACHE; off++) {
-            const unsigned c = (mru + off) % PSP2SGX_VS_PDS_CACHE;
-            if (vs_pds_entry_eq(job, c, d->vs->code_va, vs_pds_meta,
-                                f0_addr, f0_stride, d)) {
-               vs_pds = job->vs_pds_tag[c].vs_pds;
-               vs_units = job->vs_pds_tag[c].vs_units;
-               vs_pa = job->vs_pds_tag[c].vs_pa;
-               job->last_vs_pds_slot = (uint8_t)c;
-               vs_pds_hit = true;
-               break;
-            }
+         const int c = vs_pds_cache_find(job, mru, d->vs->code_va, vs_pds_meta,
+                                         f0_addr, f0_stride, d, has_fetch);
+         if (c >= 0) {
+            vs_pds = job->vs_pds_tag[c].vs_pds;
+            vs_units = job->vs_pds_tag[c].vs_units;
+            vs_pa = job->vs_pds_tag[c].vs_pa;
+            job->last_vs_pds_slot = (uint8_t)c;
+            vs_pds_hit = true;
          }
       }
       if (!vs_pds_hit) {

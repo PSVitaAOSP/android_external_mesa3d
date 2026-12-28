@@ -194,7 +194,8 @@ struct psp2sgx_job {
    /* 4-entry per-job secondary PDS caches (match vs_pds_cache) */
 #define PSP2SGX_SEC_PDS_CACHE 4
    struct {
-      uint32_t sa, num_sa, sec_va, pds, units;
+      uint32_t sa, sec_va, pds;
+      uint16_t num_sa, units;
    } fs_sec_cache[PSP2SGX_SEC_PDS_CACHE], vs_sec_cache[PSP2SGX_SEC_PDS_CACHE];
    uint8_t fs_sec_next, vs_sec_next;
    uint8_t last_fs_sec_slot, last_vs_sec_slot;

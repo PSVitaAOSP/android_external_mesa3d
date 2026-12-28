@@ -385,8 +385,8 @@ _mesa_Uniform1f(GLint location, GLfloat v0)
    struct gl_uniform_storage *uni = uniform_leaf_lookup(ctx, location, 1, &noop);
 
    if (likely(uni)) {
-      uint32_t *wdst = (uint32_t *)uni->storage;
-      if (wdst[0] == u0)
+      uint32_t *ddst = uni->fast_driver_data;
+      if (unlikely(ddst[0] == u0))
          return;
       uniform_1f_update(ctx, uni, u0);
       return;
@@ -406,8 +406,8 @@ _mesa_Uniform2f(GLint location, GLfloat v0, GLfloat v1)
    struct gl_uniform_storage *uni = uniform_leaf_lookup(ctx, location, 2, &noop);
 
    if (likely(uni)) {
-      uint32_t *wdst = (uint32_t *)uni->storage;
-      if (wdst[0] == u0 && wdst[1] == u1)
+      uint32_t *ddst = uni->fast_driver_data;
+      if (unlikely(ddst[0] == u0 && ddst[1] == u1))
          return;
       uniform_2f_update(ctx, uni, u0, u1);
       return;
@@ -428,8 +428,8 @@ _mesa_Uniform3f(GLint location, GLfloat v0, GLfloat v1, GLfloat v2)
    struct gl_uniform_storage *uni = uniform_leaf_lookup(ctx, location, 3, &noop);
 
    if (likely(uni)) {
-      uint32_t *wdst = (uint32_t *)uni->storage;
-      if (wdst[0] == u0 && wdst[1] == u1 && wdst[2] == u2)
+      uint32_t *ddst = uni->fast_driver_data;
+      if (unlikely(ddst[0] == u0 && ddst[1] == u1 && ddst[2] == u2))
          return;
       const uint32_t v[3] = { u0, u1, u2 };
       uniform_3f_update(ctx, uni, v);
@@ -453,11 +453,11 @@ _mesa_Uniform4f(GLint location, GLfloat v0, GLfloat v1, GLfloat v2,
    struct gl_uniform_storage *uni = uniform_leaf_lookup(ctx, location, 4, &noop);
 
    if (likely(uni)) {
-      uint32_t *wdst = (uint32_t *)uni->storage;
-      if (wdst[0] == u0 && wdst[1] == u1 && wdst[2] == u2 && wdst[3] == u3)
+      uint32_t *ddst = uni->fast_driver_data;
+      if (unlikely(ddst[0] == u0 && ddst[1] == u1 && ddst[2] == u2 && ddst[3] == u3))
          return;
       if (likely(uniform_leaf_mark_dirty(ctx, uni))) {
-         uint32_t *ddst = uni->fast_driver_data;
+         uint32_t *wdst = (uint32_t *)uni->storage;
          wdst[0] = u0;
          wdst[1] = u1;
          wdst[2] = u2;

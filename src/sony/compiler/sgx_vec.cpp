@@ -13714,6 +13714,11 @@ sgx_shader_init_sa_dyn(struct sgx_shader *sh)
          }
       }
    }
+   bool all_len2 = (spans != NULL && num_spans > 0);
+   for (uint16_t iter = 0; all_len2 && iter < num_spans; iter++) {
+      if (spans[iter].len != 2)
+         all_len2 = false;
+   }
    sh->sa_dyn_idx = dyn;
    sh->sa_dyn_slot = slots;
    sh->sa_dyn_spans = spans;
@@ -13725,6 +13730,7 @@ sgx_shader_init_sa_dyn(struct sgx_shader *sh)
    sh->sa_dyn_base = dyn_base;
    sh->sa_dyn_all_uniform = all_uniform;
    sh->sa_dyn_contig = contig;
+   sh->sa_spans_all_len2 = all_len2;
 }
 
 /* One `or dst, src1, src2` word for hand-built programs (psp2sgx_render.c's end-of-tile

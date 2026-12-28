@@ -193,7 +193,7 @@ bind_sampler_states(struct pipe_context *pctx, mesa_shader_stage shader,
          ctx->num_samplers[s] = i + 1;
    ctx->dirty |= (s == 1 ? PSP2SGX_DIRTY_FS_TEX : PSP2SGX_DIRTY_VS_TEX);
    if (s < 2)
-      ctx->dirty_sa[s] = true;
+      ctx->dirty_sa_other[s] = true;
 }
 
 static void
@@ -305,7 +305,7 @@ set_sampler_views(struct pipe_context *pctx, mesa_shader_stage shader,
    if (s == 1)
       ctx->zs_check_fs = NULL;
    if (s < 2)
-      ctx->dirty_sa[s] = true;
+      ctx->dirty_sa_other[s] = true;
 }
 
 /* The words of `levels` levels of a linear texture at addr, rows of
@@ -716,7 +716,7 @@ set_constant_buffer(struct pipe_context *pctx, mesa_shader_stage shader,
                  c->user == cb->user_buffer &&
                  c->offset == cb->buffer_offset &&
                  c->size == cb->buffer_size)) {
-         ctx->dirty_sa[s] = true;
+         ctx->dirty_sa_cb0[s] = true;
          return;
       }
    }
@@ -732,8 +732,12 @@ set_constant_buffer(struct pipe_context *pctx, mesa_shader_stage shader,
       pipe_resource_reference(&c->buffer, NULL);
       c->user = NULL;
       c->size = 0;
-      if (s < 2)
-         ctx->dirty_sa[s] = true;
+      if (s < 2) {
+         if (index == 0)
+            ctx->dirty_sa_cb0[s] = true;
+         else
+            ctx->dirty_sa_other[s] = true;
+      }
       return;
    }
    if (c->buffer == cb->buffer && c->user == cb->user_buffer &&
@@ -745,8 +749,12 @@ set_constant_buffer(struct pipe_context *pctx, mesa_shader_stage shader,
    c->user = cb->user_buffer;
    c->offset = cb->buffer_offset;
    c->size = cb->buffer_size;
-   if (s < 2)
-      ctx->dirty_sa[s] = true;
+   if (s < 2) {
+      if (index == 0)
+         ctx->dirty_sa_cb0[s] = true;
+      else
+         ctx->dirty_sa_other[s] = true;
+   }
 }
 
 static void
@@ -828,7 +836,7 @@ set_blend_color(struct pipe_context *pctx, const struct pipe_blend_color *c)
 
    ctx->blend_color = *c;
    ctx->dirty |= PSP2SGX_DIRTY_CONSTANTS;
-   ctx->dirty_sa[1] = true;
+   ctx->dirty_sa_other[1] = true;
 }
 
 static void

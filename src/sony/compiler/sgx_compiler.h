@@ -623,6 +623,7 @@ struct sgx_shader {
    uint8_t sa_dyn_base;         /* sa_dyn_idx[0] when sa_dyn_contig */
    bool sa_dyn_all_uniform;     /* every dynamic slot in sa_dyn_idx is SGX_SA_UNIFORM */
    bool sa_dyn_contig;          /* sa_dyn_idx[k] == base+k && sa_dyn_slot[k] == slot_base+k */
+   bool sa_spans_all_len2;      /* sa_dyn_spans != NULL && num_sa_spans > 0 && all len == 2 */
    /* SGX_SA_UNIFORM_BASE: the slots of constant buffer 0 the copy in
     * memory must hold (a load reaches no further) */
    unsigned uniform_mem_slots;

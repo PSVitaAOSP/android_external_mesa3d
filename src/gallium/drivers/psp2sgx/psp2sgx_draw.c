@@ -763,133 +763,69 @@ copy_sa_span(uint32_t *dst, const uint32_t *src, unsigned len)
    }
 }
 
-static bool __attribute__((noinline))
-diff_sa_spans_slow(uint32_t *prev, const uint32_t *uconsts,
-                   const struct sgx_sa_span *spans, unsigned nspans,
-                   unsigned start_s, bool already_changed)
+static void __attribute__((noinline))
+copy_sa_spans_slow(uint32_t *prev, const uint32_t *uconsts,
+                   const struct sgx_sa_span *spans, unsigned nspans)
 {
-   bool changed = already_changed;
-   for (unsigned s = start_s; s < nspans; s++) {
-      uint32_t raw;
-      memcpy(&raw, &spans[s], 4);
-      const unsigned dst_off = raw & 0xffu;
-      const unsigned len = (raw >> 8) & 0xffu;
-      const unsigned src_off = raw >> 16;
-      const uint32_t *src = uconsts + src_off;
-      uint32_t *dst = prev + dst_off;
-
-      if (changed) {
-         copy_sa_span(dst, src, len);
-         continue;
-      }
-      if (len == 2) {
-         const uint32_t v0 = src[0], v1 = src[1];
-         if (((v0 ^ dst[0]) | (v1 ^ dst[1])) != 0) {
-            dst[0] = v0;
-            dst[1] = v1;
-            changed = true;
-         }
-      } else if (len == 4) {
-         const uint32_t v0 = src[0], v1 = src[1], v2 = src[2], v3 = src[3];
-         if (v0 != dst[0] || v1 != dst[1] || v2 != dst[2] || v3 != dst[3]) {
-            dst[0] = v0;
-            dst[1] = v1;
-            dst[2] = v2;
-            dst[3] = v3;
-            changed = true;
-         }
-      } else {
-         for (unsigned k = 0; k < len; k++) {
-            if (src[k] != dst[k]) {
-               dst[k] = src[k];
-               for (k++; k < len; k++)
-                  dst[k] = src[k];
-               changed = true;
-               break;
-            }
-         }
-      }
-   }
-   return changed;
-}
-
-static uint32_t __attribute__((noinline))
-build_sa_spans_fast(struct psp2sgx_context *ctx, struct psp2sgx_job *job,
-                    const struct sgx_shader *sh, unsigned stage,
-                    const uint32_t *uconsts, bool per_draw, bool *sa_fresh)
-{
-   STATIC_ASSERT((offsetof(struct psp2sgx_context, constbuf[0][0].size) & ~31u) ==
-                 (offsetof(struct psp2sgx_context, dirty_sa[0]) & ~31u));
-   STATIC_ASSERT(sizeof(struct sgx_sa_span) == 4 &&
-                 offsetof(struct sgx_sa_span, dst) == 0 &&
-                 offsetof(struct sgx_sa_span, len) == 1 &&
-                 offsetof(struct sgx_sa_span, src) == 2);
-   uint32_t *prev = job->last_sa_img[stage];
-   const struct sgx_sa_span *spans = sh->sa_dyn_spans;
-   const unsigned nspans = sh->num_sa_spans;
-   bool changed = false;
-
    for (unsigned s = 0; s < nspans; s++) {
       uint32_t raw;
       memcpy(&raw, &spans[s], 4);
       const unsigned dst_off = raw & 0xffu;
       const unsigned len = (raw >> 8) & 0xffu;
       const unsigned src_off = raw >> 16;
-      const uint32_t *src = uconsts + src_off;
-      uint32_t *dst = prev + dst_off;
+      copy_sa_span(prev + dst_off, uconsts + src_off, len);
+   }
+}
 
-      if (unlikely(len != 2)) {
-         changed = diff_sa_spans_slow(prev, uconsts, spans, nspans, s, false);
-         break;
+static uint32_t __attribute__((noinline))
+build_sa_spans_fast(struct psp2sgx_context *ctx, struct psp2sgx_job *job,
+                    const struct sgx_shader *sh, unsigned stage,
+                    const uint32_t *uconsts, bool *sa_fresh)
+{
+   STATIC_ASSERT((offsetof(struct psp2sgx_context, constbuf[0][0].size) & ~31u) ==
+                 (offsetof(struct psp2sgx_context, dirty_sa_cb0[0]) & ~31u));
+   STATIC_ASSERT(sizeof(struct sgx_sa_span) == 4 &&
+                 offsetof(struct sgx_sa_span, dst) == 0 &&
+                 offsetof(struct sgx_sa_span, len) == 1 &&
+                 offsetof(struct sgx_sa_span, src) == 2);
+   uint32_t *prev = job->last_sa_img[stage];
+   const struct sgx_sa_span *sp = sh->sa_dyn_spans;
+   const unsigned nspans = sh->num_sa_spans;
+
+   if (likely(sh->sa_spans_all_len2)) {
+      const struct sgx_sa_span *sp_end = sp + nspans;
+      while (sp != sp_end) {
+         uint32_t raw;
+         memcpy(&raw, sp++, 4);
+         const uint32_t *src = uconsts + (raw >> 16);
+         uint32_t *dst = prev + (raw & 0xffu);
+         dst[0] = src[0];
+         dst[1] = src[1];
       }
-      const uint32_t v0 = src[0], v1 = src[1];
-      if (((v0 ^ dst[0]) | (v1 ^ dst[1])) != 0) {
-         dst[0] = v0;
-         dst[1] = v1;
-         changed = true;
-         for (s++; s < nspans; s++) {
-            uint32_t raw2;
-            memcpy(&raw2, &spans[s], 4);
-            const unsigned len2 = (raw2 >> 8) & 0xffu;
-            if (unlikely(len2 != 2)) {
-               diff_sa_spans_slow(prev, uconsts, spans, nspans, s, true);
-               break;
-            }
-            const uint32_t *src2 = uconsts + (raw2 >> 16);
-            uint32_t *dst2 = prev + (raw2 & 0xffu);
-            dst2[0] = src2[0];
-            dst2[1] = src2[1];
-         }
-         break;
-      }
+   } else {
+      copy_sa_spans_slow(prev, uconsts, sp, nspans);
    }
 
-   if (!changed) {
-      job->last_sa_sh[stage] = sh;
-      if (!per_draw && !sh->num_images)
-         ctx->dirty_sa[stage] = false;
-      return job->last_sa_va[stage];
-   }
+   const unsigned n = sh->num_sa;
+   const unsigned n4 = (n + 3u) & ~3u;
    uint32_t va = 0;
-   uint32_t *dst = psp2sgx_job_alloc(job, false, sh->num_sa * 4, 16, &va);
-   if (!dst) {
+   uint32_t *dst = psp2sgx_job_alloc(job, false, n4 * 4, 16, &va);
+   if (unlikely(!dst)) {
       job->last_sa_va[stage] = 0;
       return 0;
    }
    *sa_fresh = true;
-   const unsigned n = sh->num_sa;
-   unsigned k = 0;
 #ifdef __ARM_NEON
-   for (; k + 4 <= n; k += 4)
+   for (unsigned k = 0; k < n4; k += 4)
       vst1q_u32(dst + k, vld1q_u32(prev + k));
+#else
+   memcpy(dst, prev, n4 * 4);
 #endif
-   for (; k < n; k++)
-      dst[k] = prev[k];
-   job->last_sa_len[stage] = sh->num_sa;
+   job->last_sa_len[stage] = n;
    job->last_sa_va[stage] = va;
    job->last_sa_sh[stage] = sh;
-   if (!per_draw && !sh->num_images)
-      ctx->dirty_sa[stage] = false;
+   if (!sh->num_images)
+      ctx->dirty_sa_cb0[stage] = false;
    return va;
 }
 
@@ -976,7 +912,10 @@ build_sa(struct psp2sgx_context *ctx, struct psp2sgx_job *job,
    const bool per_draw = (stage == 0 && d->vs && d->vs->sa_per_draw) ||
                          (stage == 1 && d->fs && d->fs->sa_per_draw);
    const uint32_t last_va = can_dedup ? job->last_sa_va[stage] : 0;
-   if (can_dedup && !per_draw && !ctx->dirty_sa[stage] && !sh->num_images &&
+   const bool dirty = sh->sa_dyn_all_uniform
+                         ? ctx->dirty_sa_cb0[stage]
+                         : (ctx->dirty_sa_cb0[stage] || ctx->dirty_sa_other[stage]);
+   if (can_dedup && !per_draw && !dirty && !sh->num_images &&
        last_va && job->last_sa_sh[stage] == sh &&
        job->last_sa_len[stage] == sh->num_sa)
       return last_va;
@@ -1047,9 +986,9 @@ build_sa(struct psp2sgx_context *ctx, struct psp2sgx_job *job,
                }
             }
          } else if (direct_consts && sh->sa_dyn_spans) {
+            assert(!per_draw);
             return build_sa_spans_fast(ctx, job, sh, stage,
-                                       (const uint32_t *)consts, per_draw,
-                                       sa_fresh);
+                                       (const uint32_t *)consts, sa_fresh);
          } else if (direct_consts) {
             const uint32_t *uconsts = (const uint32_t *)consts;
             const uint32_t *slots = sh->sa_dyn_slot;
@@ -1625,8 +1564,11 @@ finish_sa:
    if (can_dedup) {
       if (same) {
          job->last_sa_sh[stage] = sh;
-         if (!per_draw && !sh->num_images)
-            ctx->dirty_sa[stage] = false;
+         if (!per_draw && !sh->num_images) {
+            ctx->dirty_sa_cb0[stage] = false;
+            if (!sh->sa_dyn_all_uniform)
+               ctx->dirty_sa_other[stage] = false;
+         }
          return last_va;
       }
       uint32_t *dst = psp2sgx_job_alloc(job, false, sh->num_sa * 4, 16, &va);
@@ -1658,8 +1600,11 @@ finish_sa:
       job->last_sa_len[stage] = sh->num_sa;
       job->last_sa_va[stage] = va;
       job->last_sa_sh[stage] = sh;
-      if (!per_draw && !sh->num_images)
-         ctx->dirty_sa[stage] = false;
+      if (!per_draw && !sh->num_images) {
+         ctx->dirty_sa_cb0[stage] = false;
+         if (!sh->sa_dyn_all_uniform)
+            ctx->dirty_sa_other[stage] = false;
+      }
    }
    return va;
 }
@@ -1811,11 +1756,12 @@ prepare_fetch(struct psp2sgx_context *ctx, struct psp2sgx_job *job,
    const uint32_t first = info->index_size ? (uint32_t)draw->index_bias : draw->start;
 
    d->num_fetch = 0;
-   if (!ctx->vtx || !ctx->vtx->num)
+   if (unlikely(!ctx->vtx || !ctx->vtx->num))
       return true;
    const uint32_t mask = vs->attribs_read & ((1u << ctx->vtx->num) - 1u);
    struct psp2sgx_bo *last_bo = NULL;
-   u_foreach_bit(a, mask) {
+   if (likely(mask))
+      u_foreach_bit(a, mask) {
       const struct pipe_vertex_element *e;
       struct psp2sgx_resource *rsc;
       struct psp2sgx_fetch *f;
@@ -3501,14 +3447,19 @@ draw_single(struct psp2sgx_context *ctx, const struct pipe_draw_info *info,
     * the VDM lists the corners in order: no vertex shared, IR0 the place */
    uint32_t flat_indices = 0;
 
-   if (d.vs->shader->loads_indices || gs || ctx->tess_pass == 1 || (xfb && info->index_size)) {
-      /* a geometry variant's list: the output corners in order (the variant reads the
-       * draw's indices itself when it reads any) */
-      flat_indices = d.vs->shader->loads_indices ? d.index_address : 0;
-      assert(d.index_size == 2 || !(flat_indices & 3));
-      if (!sequential_indices(ctx, job, d.count, &d)) {
-         mesa_loge_once("psp2sgx: vertex input not supported");
-         return;
+   if (unlikely(d.vs->shader->loads_indices ||
+                (ctx->draw_slow_flags & (PSP2SGX_SLOW_GS | PSP2SGX_SLOW_TESS_PASS |
+                                         PSP2SGX_SLOW_XFB)))) {
+      if (d.vs->shader->loads_indices || gs || ctx->tess_pass == 1 ||
+          (xfb && info->index_size)) {
+         /* a geometry variant's list: the output corners in order (the variant reads the
+          * draw's indices itself when it reads any) */
+         flat_indices = d.vs->shader->loads_indices ? d.index_address : 0;
+         assert(d.index_size == 2 || !(flat_indices & 3));
+         if (!sequential_indices(ctx, job, d.count, &d)) {
+            mesa_loge_once("psp2sgx: vertex input not supported");
+            return;
+         }
       }
    }
    if (!prepare_fetch(ctx, job, info, draw, &d)) {

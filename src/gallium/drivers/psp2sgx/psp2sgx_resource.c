@@ -1014,7 +1014,7 @@ transfer_unmap(struct pipe_context *pctx, struct pipe_transfer *ptrans)
       psp2sgx_bo_unreference(&trans->staging);
    }
    if (ptrans->usage & PIPE_MAP_WRITE)
-      ctx->dirty_sa[0] = ctx->dirty_sa[1] = true;
+      psp2sgx_mark_dirty_sa_all(ctx);
    pipe_resource_reference(&ptrans->resource, NULL);
    slab_free(&ctx->transfer_pool, ptrans);
 }
@@ -1104,7 +1104,7 @@ psp2sgx_copy_buffer_regions(struct psp2sgx_context *ctx,
                memmove(dmap + regions[i].dst_offset, smap + regions[i].src_offset,
                        regions[i].size);
          }
-         ctx->dirty_sa[0] = ctx->dirty_sa[1] = true;
+         psp2sgx_mark_dirty_sa_all(ctx);
          return true;
       }
    }
@@ -1152,7 +1152,7 @@ psp2sgx_copy_buffer_regions(struct psp2sgx_context *ctx,
       return false;
    if (used_gpu)
       *used_gpu = true;
-   ctx->dirty_sa[0] = ctx->dirty_sa[1] = true;
+   psp2sgx_mark_dirty_sa_all(ctx);
    return true;
 }
 

@@ -184,7 +184,7 @@ set_shader_buffers(struct pipe_context *pctx, mesa_shader_stage shader, unsigned
       }
    }
    if (s < 2)
-      ctx->dirty_sa[s] = true;
+      ctx->dirty_sa_other[s] = true;
 }
 
 static void
@@ -211,7 +211,7 @@ set_shader_images(struct pipe_context *pctx, mesa_shader_stage shader, unsigned 
       }
    }
    if (s < 2) {
-      ctx->dirty_sa[s] = true;
+      ctx->dirty_sa_other[s] = true;
       if (s == 1)
          psp2sgx_inval_fs_vcache(ctx);
    }
