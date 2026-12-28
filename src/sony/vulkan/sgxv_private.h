@@ -324,6 +324,7 @@ struct sgxv_pipeline {
    /* the graphics stages it has, in order: vertex, the tessellation ones, geometry, fragment */
    mesa_shader_stage stages[MESA_SHADER_FRAGMENT + 1];
    uint8_t num_stages;
+   uint16_t workgroup_size[3];
    /* made on the queue's context at its first bind (device lock) */
    bool made;
    void *vs, *tcs, *tes, *gs, *fs, *blend, *velems;
@@ -333,7 +334,9 @@ struct sgxv_pipeline {
 VK_DEFINE_NONDISP_HANDLE_CASTS(sgxv_pipeline, base, VkPipeline, VK_OBJECT_TYPE_PIPELINE)
 
 /* SPIR-V to the NIR the GL driver's programs take */
-VkResult sgxv_shader_to_nir(struct sgxv_device *dev, const VkPipelineShaderStageCreateInfo *stage,
+struct vk_pipeline_cache;
+VkResult sgxv_shader_to_nir(struct sgxv_device *dev, struct vk_pipeline_cache *cache,
+                            const VkPipelineShaderStageCreateInfo *stage,
                             const struct vk_pipeline_layout *layout,
                             const struct vk_input_attachment_location_state *ial,
                             struct nir_shader **out, struct sgxv_tex_units *units);

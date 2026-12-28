@@ -78,8 +78,9 @@ struct exec {
 
    /* the state objects made from both, current */
    void *rast, *dsa;
-   bool dirty_pipeline, dirty_rast, dirty_dsa, dirty_viewport, dirty_vb, dirty_descriptors,
-        dirty_blend_color, dirty_stencil_ref, dirty_compute, dirty_push;
+   bool dirty_pipeline, dirty_rast, dirty_dsa, dirty_viewport, dirty_vb,
+        dirty_blend_color, dirty_stencil_ref, dirty_push;
+   uint8_t dirty_sets[BIND_POINTS];
 
    struct pipe_framebuffer_state fb;
    bool has_depth, has_stencil;
@@ -331,7 +332,8 @@ bind_pipeline(struct exec *x, struct sgxv_pipeline *pipeline)
    x->pipeline = pipeline;
    x->prim = topology(s->ia->primitive_topology);
    x->dirty_pipeline = x->dirty_rast = x->dirty_dsa = x->dirty_viewport = true;
-   x->dirty_vb = x->dirty_descriptors = x->dirty_blend_color = x->dirty_stencil_ref = true;
+   x->dirty_vb = x->dirty_blend_color = x->dirty_stencil_ref = true;
+   x->dirty_sets[BIND_GRAPHICS] = 0xff;
 }
 
 static void
@@ -523,6 +525,9 @@ bind_descriptors(struct exec *x, enum bind_point bp)
       .buffer_size = SGXV_PUSH_CONSTANTS,
    };
 
+   const uint8_t dirty = x->dirty_sets[bp];
+   bool any_ssbo = false, any_image = false;
+
    for (unsigned s = 0; s < num_stages; s++)
       x->pctx->set_constant_buffer(x->pctx, stages[s], 0, &push);
 
@@ -530,6 +535,7 @@ bind_descriptors(struct exec *x, enum bind_point bp)
       const struct sgxv_descriptor_set_layout *l = layout->set_layouts[set] ?
          container_of(layout->set_layouts[set], struct sgxv_descriptor_set_layout, vk) : NULL;
       const struct bound_set *bs = &x->sets[bp][set];
+      const bool set_dirty = (dirty & (1u << set)) != 0;
 
       for (uint32_t b = 0; l && b < l->binding_count; b++) {
          const struct sgxv_descriptor_set_binding_layout *bl = &l->bindings[b];
@@ -545,7 +551,7 @@ bind_descriptors(struct exec *x, enum bind_point bp)
             case SGXV_SLOT_UBO: {
                struct pipe_constant_buffer cb = {0};
 
-               if (!d->buffer.buffer)
+               if (!set_dirty || !d->buffer.buffer)
                   break;
                cb.buffer = d->buffer.buffer->mem->buffer;
                cb.buffer_offset = (uint32_t)(d->buffer.buffer->offset + d->buffer.offset);
@@ -561,6 +567,7 @@ bind_descriptors(struct exec *x, enum bind_point bp)
                assert(at < SGX_MAX_SSBOS);
                if (!d->buffer.buffer)
                   break;
+               any_ssbo = true;
                ssbos[at].buffer = d->buffer.buffer->mem->buffer;
                ssbos[at].buffer_offset = (unsigned)(d->buffer.buffer->offset + d->buffer.offset);
                if (dynamic)
@@ -573,8 +580,10 @@ bind_descriptors(struct exec *x, enum bind_point bp)
             case SGXV_SLOT_IMAGE:
                assert(at < SGX_MAX_IMAGES);
                if (d->image.view || (d->type == VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER &&
-                                     d->buffer_view))
+                                     d->buffer_view)) {
+                  any_image = true;
                   image_view(&images[at], d);
+               }
                break;
             default:
                UNREACHABLE("slot kind");
@@ -584,13 +593,17 @@ bind_descriptors(struct exec *x, enum bind_point bp)
       }
    }
    for (unsigned s = 0; s < num_stages; s++) {
-      VkResult result = bind_textures(x, bp, stages[s], &pipeline->units[stages[s]]);
+      if (pipeline->units[stages[s]].count) {
+         VkResult result = bind_textures(x, bp, stages[s], &pipeline->units[stages[s]]);
 
-      if (result != VK_SUCCESS)
-         return result;
-      x->pctx->set_shader_buffers(x->pctx, stages[s], 0, slot[SGXV_SLOT_SSBO], ssbos,
-                                  BITFIELD_MASK(slot[SGXV_SLOT_SSBO]));
-      x->pctx->set_shader_images(x->pctx, stages[s], 0, slot[SGXV_SLOT_IMAGE], 0, images);
+         if (result != VK_SUCCESS)
+            return result;
+      }
+      if (any_ssbo)
+         x->pctx->set_shader_buffers(x->pctx, stages[s], 0, slot[SGXV_SLOT_SSBO], ssbos,
+                                     BITFIELD_MASK(slot[SGXV_SLOT_SSBO]));
+      if (any_image)
+         x->pctx->set_shader_images(x->pctx, stages[s], 0, slot[SGXV_SLOT_IMAGE], 0, images);
    }
    return VK_SUCCESS;
 }
@@ -678,7 +691,7 @@ prepare_draw(struct exec *x)
    }
    if (x->dirty_vb)
       bind_vertex_buffers(x);
-   if (x->dirty_descriptors) {
+   if (x->dirty_sets[BIND_GRAPHICS]) {
       result = bind_descriptors(x, BIND_GRAPHICS);
    } else if (x->dirty_push) {
       /* new push constants alone: their buffer, not every descriptor again (rebinding
@@ -692,7 +705,8 @@ prepare_draw(struct exec *x)
          pctx->set_constant_buffer(pctx, p->stages[s], 0, &push);
    }
    x->dirty_pipeline = x->dirty_rast = x->dirty_dsa = x->dirty_viewport = false;
-   x->dirty_vb = x->dirty_descriptors = x->dirty_blend_color = x->dirty_stencil_ref = false;
+   x->dirty_vb = x->dirty_blend_color = x->dirty_stencil_ref = false;
+   x->dirty_sets[BIND_GRAPHICS] = 0;
    x->dirty_push = false;
    return result;
 }
@@ -903,9 +917,9 @@ bind_descriptor_sets(struct exec *x, const VkBindDescriptorSetsInfo *info)
          bs->set = set;
          for (uint32_t j = 0; set && j < set->layout->vk.dynamic_descriptor_count; j++)
             bs->dynamic_offsets[j] = info->pDynamicOffsets[dynamic++];
+         x->dirty_sets[bp] |= (uint8_t)(1u << (info->firstSet + i));
       }
    }
-   x->dirty_descriptors = x->dirty_compute = true;
 }
 
 /* The bind point's push set for the layout's set `set`, bound there */
@@ -949,8 +963,8 @@ push_descriptor_set(struct exec *x, const VkPushDescriptorSetInfo *info)
          return result;
       for (uint32_t i = 0; i < info->descriptorWriteCount; i++)
          sgxv_write_descriptors(s, &info->pDescriptorWrites[i]);
+      x->dirty_sets[bp] |= (uint8_t)(1u << info->set);
    }
-   x->dirty_descriptors = x->dirty_compute = true;
    return VK_SUCCESS;
 }
 
@@ -966,7 +980,7 @@ push_descriptor_template(struct exec *x, const VkPushDescriptorSetWithTemplateIn
    if (result != VK_SUCCESS)
       return result;
    sgxv_write_template(s, templ, info->pData);
-   x->dirty_descriptors = x->dirty_compute = true;
+   x->dirty_sets[bp] |= (uint8_t)(1u << info->set);
    return VK_SUCCESS;
 }
 
@@ -976,23 +990,21 @@ dispatch(struct exec *x, const uint32_t groups[3], struct sgxv_buffer *indirect,
          VkDeviceSize offset)
 {
    const struct sgxv_pipeline *p = x->compute;
-   const nir_shader *nir;
    struct pipe_grid_info info = {0};
 
    assert(p);
-   nir = p->nir[MESA_SHADER_COMPUTE];
    if (!p->cs)
       return vk_errorf(NULL, VK_ERROR_UNKNOWN, "a compute program the GL driver refused");
    x->pctx->bind_compute_state(x->pctx, p->cs);
-   if (x->dirty_compute) {
+   if (x->dirty_sets[BIND_COMPUTE]) {
       VkResult result = bind_descriptors(x, BIND_COMPUTE);
 
       if (result != VK_SUCCESS)
          return result;
-      x->dirty_compute = false;
+      x->dirty_sets[BIND_COMPUTE] = 0;
    }
    for (unsigned i = 0; i < 3; i++) {
-      info.block[i] = nir->info.workgroup_size[i];
+      info.block[i] = p->workgroup_size[i];
       info.grid[i] = groups ? groups[i] : 0;
    }
    info.work_dim = 3;
@@ -1272,7 +1284,7 @@ copy16(struct exec *x, struct sgxv_buffer *buf, struct sgxv_image_plane *img,
    x->pctx->set_shader_buffers(x->pctx, MESA_SHADER_COMPUTE, 0, 1, &sb, to_image ? 0 : 1);
    x->pctx->set_shader_images(x->pctx, MESA_SHADER_COMPUTE, 0, 1, 0, &iv);
    x->pctx->launch_grid(x->pctx, &info);
-   x->dirty_descriptors = x->dirty_compute = true;
+   x->dirty_sets[BIND_GRAPHICS] = x->dirty_sets[BIND_COMPUTE] = 0xff;
    return VK_SUCCESS;
 }
 
@@ -1483,7 +1495,7 @@ zs_copy(struct exec *x, struct sgxv_buffer *buf, struct sgxv_image_plane *img,
                                mode == ZS_STENCIL_OUT ? 1 : 0);
    x->pctx->set_shader_images(x->pctx, MESA_SHADER_COMPUTE, 0, 1, 0, &iv);
    x->pctx->launch_grid(x->pctx, &info);
-   x->dirty_descriptors = x->dirty_compute = true;
+   x->dirty_sets[BIND_GRAPHICS] = x->dirty_sets[BIND_COMPUTE] = 0xff;
    return VK_SUCCESS;
 }
 
@@ -1967,7 +1979,7 @@ replay(struct exec *x, struct sgxv_cmd_buffer *cmd)
          if (e->u.bind_pipeline.pipeline_bind_point == VK_PIPELINE_BIND_POINT_COMPUTE) {
             x->compute = sgxv_pipeline_from_handle(e->u.bind_pipeline.pipeline);
             sgxv_pipeline_make(x->dev, x->compute);
-            x->dirty_compute = true;
+            x->dirty_sets[BIND_COMPUTE] = 0xff;
             break;
          }
          assert(e->u.bind_pipeline.pipeline_bind_point == VK_PIPELINE_BIND_POINT_GRAPHICS);
@@ -2045,7 +2057,8 @@ replay(struct exec *x, struct sgxv_cmd_buffer *cmd)
 
          assert(p->offset + p->size <= SGXV_PUSH_CONSTANTS);
          memcpy(x->push + p->offset, p->pValues, p->size);
-         x->dirty_push = x->dirty_compute = true;
+         x->dirty_push = true;
+         x->dirty_sets[BIND_COMPUTE] = 0xff;
          break;
       }
       case VK_CMD_BIND_VERTEX_BUFFERS2: {
@@ -2184,10 +2197,26 @@ replay(struct exec *x, struct sgxv_cmd_buffer *cmd)
       case VK_CMD_WAIT_EVENTS2:
          result = wait_events(x, &e->u.wait_events2);
          break;
-      case VK_CMD_PIPELINE_BARRIER2:
-         /* Flush graphics SSBO/storage-image writes (free when ctx->job->stores is false). */
-         x->pctx->memory_barrier(x->pctx, ~0u);
+      case VK_CMD_PIPELINE_BARRIER2: {
+         const VkDependencyInfo *dep = e->u.pipeline_barrier2.dependency_info;
+         const VkAccessFlags2 write_mask =
+            VK_ACCESS_2_SHADER_WRITE_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT |
+            VK_ACCESS_2_MEMORY_WRITE_BIT;
+         bool flush_writes = false;
+
+         for (uint32_t i = 0; i < dep->memoryBarrierCount && !flush_writes; i++)
+            if (dep->pMemoryBarriers[i].srcAccessMask & write_mask)
+               flush_writes = true;
+         for (uint32_t i = 0; i < dep->bufferMemoryBarrierCount && !flush_writes; i++)
+            if (dep->pBufferMemoryBarriers[i].srcAccessMask & write_mask)
+               flush_writes = true;
+         for (uint32_t i = 0; i < dep->imageMemoryBarrierCount && !flush_writes; i++)
+            if (dep->pImageMemoryBarriers[i].srcAccessMask & write_mask)
+               flush_writes = true;
+         if (flush_writes)
+            x->pctx->memory_barrier(x->pctx, ~0u);
          break;
+      }
       case VK_CMD_WRITE_TIMESTAMP2:
          /* timestampValidBits == 0; treat as no-op instead of failing the submit. */
          break;

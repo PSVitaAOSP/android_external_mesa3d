@@ -13,6 +13,7 @@
 #include "util/u_inlines.h"
 #include "vk_format.h"
 #include "vk_pipeline.h"
+#include "vk_pipeline_cache.h"
 
 #include "sgx_compiler.h"
 #include "sgxv_private.h"
@@ -291,7 +292,8 @@ merge_tess_info(nir_shader *tcs, nir_shader *tes, VkTessellationDomainOrigin ori
 }
 
 static VkResult
-graphics_pipeline_create(struct sgxv_device *dev, const VkGraphicsPipelineCreateInfo *info,
+graphics_pipeline_create(struct sgxv_device *dev, struct vk_pipeline_cache *cache,
+                         const VkGraphicsPipelineCreateInfo *info,
                          const VkAllocationCallbacks *pAllocator, VkPipeline *pPipeline)
 {
    VK_FROM_HANDLE(vk_pipeline_layout, layout, info->layout);
@@ -312,7 +314,7 @@ graphics_pipeline_create(struct sgxv_device *dev, const VkGraphicsPipelineCreate
       const mesa_shader_stage stage = vk_to_mesa_shader_stage(info->pStages[i].stage);
 
       assert(stage <= MESA_SHADER_FRAGMENT);
-      result = sgxv_shader_to_nir(dev, &info->pStages[i], layout, pipeline->state.ial,
+      result = sgxv_shader_to_nir(dev, cache, &info->pStages[i], layout, pipeline->state.ial,
                                   &pipeline->nir[stage], &pipeline->units[stage]);
       if (result != VK_SUCCESS)
          goto fail;
@@ -379,10 +381,11 @@ sgxv_CreateGraphicsPipelines(VkDevice _device, VkPipelineCache pipelineCache, ui
                              const VkAllocationCallbacks *pAllocator, VkPipeline *pPipelines)
 {
    VK_FROM_HANDLE(sgxv_device, dev, _device);
+   VK_FROM_HANDLE(vk_pipeline_cache, cache, pipelineCache);
    VkResult result = VK_SUCCESS;
 
    for (uint32_t i = 0; i < count; i++) {
-      VkResult r = graphics_pipeline_create(dev, &pCreateInfos[i], pAllocator, &pPipelines[i]);
+      VkResult r = graphics_pipeline_create(dev, cache, &pCreateInfos[i], pAllocator, &pPipelines[i]);
 
       if (r != VK_SUCCESS) {
          pPipelines[i] = VK_NULL_HANDLE;
@@ -395,7 +398,8 @@ sgxv_CreateGraphicsPipelines(VkDevice _device, VkPipelineCache pipelineCache, ui
 /* A compute pipeline: its program the GL driver's compute program (a vertex program over a
  * 16x16 target a dispatch, psp2sgx_compute.c), made at its first bind */
 static VkResult
-compute_pipeline_create(struct sgxv_device *dev, const VkComputePipelineCreateInfo *info,
+compute_pipeline_create(struct sgxv_device *dev, struct vk_pipeline_cache *cache,
+                        const VkComputePipelineCreateInfo *info,
                         const VkAllocationCallbacks *pAllocator, VkPipeline *pPipeline)
 {
    VK_FROM_HANDLE(vk_pipeline_layout, layout, info->layout);
@@ -407,13 +411,15 @@ compute_pipeline_create(struct sgxv_device *dev, const VkComputePipelineCreateIn
       return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
    pipeline->compute = true;
    pipeline->layout = vk_pipeline_layout_ref(layout);
-   result = sgxv_shader_to_nir(dev, &info->stage, layout, NULL,
+   result = sgxv_shader_to_nir(dev, cache, &info->stage, layout, NULL,
                                &pipeline->nir[MESA_SHADER_COMPUTE],
                                &pipeline->units[MESA_SHADER_COMPUTE]);
    if (result != VK_SUCCESS) {
       pipeline_destroy(dev, pipeline, pAllocator);
       return result;
    }
+   for (unsigned i = 0; i < 3; i++)
+      pipeline->workgroup_size[i] = pipeline->nir[MESA_SHADER_COMPUTE]->info.workgroup_size[i];
    *pPipeline = sgxv_pipeline_to_handle(pipeline);
    return VK_SUCCESS;
 }
@@ -424,10 +430,11 @@ sgxv_CreateComputePipelines(VkDevice _device, VkPipelineCache pipelineCache, uin
                             const VkAllocationCallbacks *pAllocator, VkPipeline *pPipelines)
 {
    VK_FROM_HANDLE(sgxv_device, dev, _device);
+   VK_FROM_HANDLE(vk_pipeline_cache, cache, pipelineCache);
    VkResult result = VK_SUCCESS;
 
    for (uint32_t i = 0; i < count; i++) {
-      VkResult r = compute_pipeline_create(dev, &pCreateInfos[i], pAllocator, &pPipelines[i]);
+      VkResult r = compute_pipeline_create(dev, cache, &pCreateInfos[i], pAllocator, &pPipelines[i]);
 
       if (r != VK_SUCCESS) {
          pPipelines[i] = VK_NULL_HANDLE;
