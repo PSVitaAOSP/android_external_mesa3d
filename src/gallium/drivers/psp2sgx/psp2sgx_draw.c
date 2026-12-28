@@ -147,8 +147,8 @@ tex_key(struct psp2sgx_context *ctx, const struct psp2sgx_program *prog, unsigne
          const unsigned bh = u_minify(v->texture->height0, v->u.tex.first_level);
          const bool npot_dim = !util_is_power_of_two_nonzero(bw) ||
                                !util_is_power_of_two_nonzero(bh);
-         const bool npot_mip = npot_dim && so->use_mips &&
-                               v->u.tex.last_level > v->u.tex.first_level;
+         const bool has_mips = so->use_mips && v->u.tex.last_level > v->u.tex.first_level;
+         const bool npot_mip = npot_dim && has_mips;
 
          if (npot_mip ||
              ((so->npot & (SGX_NPOT_S_REPEAT | SGX_NPOT_S_MIRROR | SGX_NPOT_T_REPEAT |
@@ -158,7 +158,11 @@ tex_key(struct psp2sgx_context *ctx, const struct psp2sgx_program *prog, unsigne
              ((so->npot & (SGX_NPOT_S_MIRROR_ONCE | SGX_NPOT_T_MIRROR_ONCE)) &&
               psp2sgx_view_strided(v)) ||
              (so->npot & (SGX_NPOT_S_BORDER | SGX_NPOT_T_BORDER))) {
-            key->tex.npot_wrap[unit] = so->npot | (psp2sgx_view_strided(v) ? SGX_NPOT_STRIDED : 0);
+            uint16_t npot = so->npot | (psp2sgx_view_strided(v) ? SGX_NPOT_STRIDED : 0);
+
+            if (!has_mips)
+               npot &= ~(SGX_NPOT_MIP_NEAREST | SGX_NPOT_MIP_LINEAR);
+            key->tex.npot_wrap[unit] = npot;
             key->tex.tex3d_lod[unit] = (uint8_t)(so->lod_lo | (15 - so->lod_hi) << 4);
          }
       }
@@ -344,6 +348,7 @@ vs_key(struct psp2sgx_context *ctx, struct sgx_key *key)
       }
    }
    key->vs.flat_mask = ctx->fs ? ctx->fs->flat_mask : 0;
+   key->vs.flat_scalar_mask = ctx->fs ? ctx->fs->flat_scalar_mask : 0;
    key->vs.compute = ctx->vs && ctx->vs->compute;
    key->vs.depth_clamp = ctx->rasterizer && ctx->rasterizer->base.depth_clamp;
    key->vs.clip_halfz = ctx->rasterizer && ctx->rasterizer->base.clip_halfz;
