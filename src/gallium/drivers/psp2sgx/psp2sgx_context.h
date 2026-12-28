@@ -351,8 +351,10 @@ struct psp2sgx_context {
    void *(*variant_cache_get)(void *cookie, const uint8_t key[20], size_t *size);
    void (*variant_cache_put)(void *cookie, const uint8_t key[20], const void *data, size_t size);
    void *variant_cache_cookie;
-   /* parameter buffer and tiling memory of the renders (psp2sgx_render.c) */
-   struct psp2sgx_scene *scene;
+   /* parameter buffer and tiling memory of the renders (psp2sgx_render.c):
+    * ping-ponged across consecutive renders so job N+1's TA can overlap job N's 3D */
+   struct psp2sgx_scene *scenes[2];
+   unsigned scene_idx;
    /* the job arenas' chunks, kept as libgxm keeps its ring buffers: the
     * free ones of each arena, and those of submitted jobs with a fence each
     * (struct psp2sgx_chunk), oldest first (psp2sgx_job.c) */
