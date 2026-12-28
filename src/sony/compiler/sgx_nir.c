@@ -37,6 +37,7 @@ static const nir_shader_compiler_options sgx_options = {
    .float_mul_add32 = nir_float_muladd_support_has_ffma |
                       nir_float_muladd_support_fuse,
    .lower_fdiv = true,
+   .lower_flrp16 = true,
    .lower_flrp32 = true,
    .lower_fpow = true,
    .lower_fsat = true,
@@ -1414,10 +1415,8 @@ prepare(nir_shader *s, bool outputs_at_end)
       NIR_PASS(_, s, nir_lower_is_helper_invocation);
    }
    /* flrp is a pass of its own now, not nir_opt_algebraic's */
-   if (!s->info.flrp_lowered) {
-      NIR_PASS(_, s, nir_lower_flrp, 32 | 16, false);
-      s->info.flrp_lowered = true;
-   }
+   NIR_PASS(_, s, nir_lower_flrp, 32 | 16, false);
+   s->info.flrp_lowered = true;
    optimize(s);
    NIR_PASS(_, s, fold_io_offsets);
    /* division and remainder from the reciprocal and corrections; their
