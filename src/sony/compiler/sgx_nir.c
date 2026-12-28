@@ -1945,8 +1945,9 @@ sgx_nir_unpack_attribs(nir_shader *s, const struct sgx_key *key)
 
             f = sgn ? nir_i2f32(&b, nir_ishr_imm(&b, f, 32 - bits)) :
                       nir_u2f32(&b, nir_ushr_imm(&b, f, 32 - bits));
-            if (norm)
-               f = nir_fmul_imm(&b, f, 1.0 / ((1u << (bits - sgn)) - 1));
+            const unsigned denom = (1u << (bits - sgn)) - 1;
+            if (norm && denom > 1)
+               f = nir_fmul_imm(&b, f, 1.0 / denom);
             if (norm && sgn)
                f = nir_fmax(&b, f, nir_imm_float(&b, -1.0f));
             c[i] = f;

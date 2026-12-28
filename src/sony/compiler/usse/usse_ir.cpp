@@ -6449,6 +6449,7 @@ void Lowering::AllocatePairs() {
         }
     }
     std::vector<std::optional<Reg>> placed_home(num_pairs);
+    std::vector<std::size_t> rr_cursor(classes.size(), 0);
     for (const Unit& u : units) {
         Interval& iv = *u.iv;
         bool placed = false;
@@ -6501,28 +6502,55 @@ void Lowering::AllocatePairs() {
                 continue;
             }
             std::vector<Slot>& ss = slots[c];
-            for (std::size_t k = 0; k < ss.size() && !placed; k++) {
+            auto try_slot = [&](std::size_t k) -> bool {
                 if (u.regs == 1) {
                     for (int lane = 0; lane < 2; lane++) {
                         if (free_lane(ss[k], lane, iv)) {
                             take_lane(ss[k], lane, iv);
                             iv.home = Reg{ss[k].base.bank,
                                           static_cast<uint16_t>(ss[k].base.n + lane)};
-                            placed = true;
-                            break;
+                            return true;
                         }
                     }
                 } else if (u.regs == 2) {
                     if (free_pair(ss[k], iv)) {
                         take_pair(ss[k], iv);
                         iv.home = ss[k].base;
-                        placed = true;
+                        return true;
                     }
                 } else if (k + 1 < ss.size() && free_pair(ss[k], iv) && free_pair(ss[k + 1], iv)) {
                     take_pair(ss[k], iv);
                     take_pair(ss[k + 1], iv);
                     iv.home = ss[k].base;
+                    return true;
+                }
+                return false;
+            };
+            // Round-robin over already-allocated Temp/PrimAttr slots first (never grows
+            // temp_count / pa_count) to break artificial WAR/WAW reuse walls for dual-issue.
+            if (!ss.empty() &&
+                (classes[c].bank == Bank::Temp || classes[c].bank == Bank::PrimAttr)) {
+                const uint32_t cap = classes[c].bank == Bank::Temp ? temp_count : pa_count;
+                for (std::size_t off = 0; off < ss.size() && !placed; off++) {
+                    const std::size_t k = (rr_cursor[c] + off) % ss.size();
+                    if (ss[k].base.n + u.regs > cap) {
+                        continue;
+                    }
+                    if (u.regs == 4 && (k + 1 >= ss.size() || ss[k + 1].base.n + 2u > cap)) {
+                        continue;
+                    }
+                    if (try_slot(k)) {
+                        placed = true;
+                        rr_cursor[c] = (k + (u.regs == 4 ? 2u : 1u)) % ss.size();
+                    }
+                }
+            }
+            for (std::size_t k = 0; k < ss.size() && !placed; k++) {
+                if (try_slot(k)) {
                     placed = true;
+                    if (!ss.empty()) {
+                        rr_cursor[c] = (k + (u.regs == 4 ? 2u : 1u)) % ss.size();
+                    }
                 }
             }
             if (placed && classes[c].bank == Bank::PrimAttr && !classes[c].inputs) {
@@ -9921,6 +9949,20 @@ void Lowering::Encode(Encoder& e, LowerResult& result) {
                 (void)is_f16;
                 return hit_end || alive == 0;
             };
+            // Iterate up to 3 hops so 2-hop I -> I -> U chains (e.g. Fresnel x^2 -> x^4 -> x^5)
+            // promote the middle 0-U-read op to Bank::Internal, unlocking pairing with any
+            // 1-U-read U-writing neighbor in Pass 2.
+            auto is_zero_u_op = [&](const Inst& pi, Op op) -> bool {
+                const unsigned nsrc = op_nsrc(op);
+                for (unsigned k = 0; k < nsrc; k++) {
+                    if (is_u_bank(Map(pi.src[k].reg).bank)) {
+                        return false;
+                    }
+                }
+                return true;
+            };
+            bool any_iter_changed = false;
+            for (int iter = 0; iter < 3; iter++) {
             bool chained_any = false;
             for (std::size_t c = 2; c < insts.size(); c++) {
                 Inst& ci = insts[c];
@@ -10167,10 +10209,16 @@ void Lowering::Encode(Encoder& e, LowerResult& result) {
                     }
                     if (!found) {
                         matched_all = false;
-                        break;
                     }
                 }
-                if (!matched_all || nplans != ngroups) {
+                // Commit if all U sources dropped to 0, OR (2-hop rule) a 0-U-read producer
+                // gets promoted to Bank::Internal (dropping ci from 2 -> 1 U read).
+                bool commit = (matched_all && nplans == ngroups);
+                if (!commit && nplans == 1 && ngroups == 2 &&
+                    is_zero_u_op(insts[plans[0].p], insts[plans[0].p].op)) {
+                    commit = true;
+                }
+                if (!commit) {
                     continue;
                 }
                 for (unsigned x = 0; x < nplans; x++) {
@@ -10188,9 +10236,13 @@ void Lowering::Encode(Encoder& e, LowerResult& result) {
                 }
                 chained_any = true;
             }
-            if (chained_any) {
-                compute_internal_live(internal_live_after);
+            if (!chained_any) {
+                break;
             }
+            any_iter_changed = true;
+            compute_internal_live(internal_live_after);
+            }
+            (void)any_iter_changed;
         }
         run_retarget_pass(nullptr);
         bool packed_any = false;
@@ -10228,16 +10280,10 @@ void Lowering::Encode(Encoder& e, LowerResult& result) {
                     }
                     DualOp dj;
                     if (paired[j] || (skip_auto && skip[j] != skip[n]) ||
+                        touches_internal(insts[j]) ||
                         !dual_of(insts[j], dj) || dj.dst.reg.bank == Bank::Internal ||
                         !dual_apart(d0, dj) || !e.CanDual(d0, dj)) {
                         continue;
-                    }
-                    if (touches_internal(insts[j])) {
-                        // Allow pulling a 0-U-read consumer forward onto n+1 only if its
-                        // internal sources stay strictly dead after n+1 (safe for guarded(n)).
-                        if (internal_live_after[j] != 0) {
-                            continue;
-                        }
                     }
                     const RegSet rj = collect_regs(insts[j]);
                     bool indep = rj.ok;
@@ -10286,12 +10332,19 @@ void Lowering::Encode(Encoder& e, LowerResult& result) {
                     if (is_sched_barrier(insts[j])) {
                         break;
                     }
+                    if (n_reads_internal && (paired[j] || !can_guard_prev(insts[j]))) {
+                        break;
+                    }
                     DualOp dj;
                     if (!paired[j] && (!skip_auto || skip[j] == skip[n]) &&
                         dual_of(insts[j], dj) && dj.dst.reg.bank == Bank::Internal &&
                         internal_live_after[j + 1] == 0 && emits_one_word(insts[j + 1]) &&
                         dual_apart(d0, dj) && e.CanDual(d0, dj)) {
                         if (j > n + 1) {
+                            if (n_reads_internal &&
+                                (paired[j - 1] || !can_guard_prev(insts[j - 1]))) {
+                                continue;
+                            }
                             std::rotate(insts.begin() + static_cast<std::ptrdiff_t>(n),
                                         insts.begin() + static_cast<std::ptrdiff_t>(n + 1),
                                         insts.begin() + static_cast<std::ptrdiff_t>(j));

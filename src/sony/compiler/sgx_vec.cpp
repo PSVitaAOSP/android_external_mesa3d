@@ -595,6 +595,11 @@ private:
    unsigned sec_out_words = 0;
    bool in_secondary = false;
    std::unordered_set<const nir_instr *> pack_u8_skip;
+   struct UnpackU8Vec4 {
+      nir_def *packed;
+      uint8_t swz[4];
+   };
+   std::unordered_map<const nir_def *, UnpackU8Vec4> unpack_u8_vec4;
    std::unordered_set<const nir_instr *> pred_alu_skip;
    struct UboVec4 {
       uint8_t slot;
@@ -609,6 +614,7 @@ private:
    std::vector<UboVec4> ubo_vec4s;
    std::vector<uint8_t> sa_pad_holes;
    void ClaimPadHole(unsigned idx);
+   bool HasSaLiteralOrHole(uint32_t bit_val) const;
    bool FindPromotedUbo(const nir_intrinsic_instr *in, int &sa_base, unsigned &lane_off,
                         bool *is_f16 = nullptr) const;
    bool pds_raw_fast = false;
@@ -936,6 +942,19 @@ Tx::SaUniform(unsigned slot)
    return uniform_sa[slot];
 }
 
+bool
+Tx::HasSaLiteralOrHole(uint32_t bit_val) const
+{
+   if (!key->gxp_mode && !sa_pad_holes.empty())
+      return true;
+   const unsigned start = key->gxp_mode ? sh->gxp_data_base : 0u;
+   for (unsigned i = start; i < sh->num_sa; i++) {
+      if (sh->sa[i].kind == SGX_SA_LITERAL && sh->sa[i].value == bit_val)
+         return true;
+   }
+   return false;
+}
+
 int
 Tx::SaScalarLiteral(uint32_t bit_val)
 {
@@ -1094,7 +1113,12 @@ Tx::SaUbo(unsigned kind, unsigned slot, unsigned align)
    for (unsigned i = 0; i < sh->num_sa; i++)
       if (sh->sa[i].kind == kind && sh->sa[i].value == slot)
          return static_cast<int>(i);
-   base = SaAlloc(1, align);
+   if (align == 1 && !key->gxp_mode && !sa_pad_holes.empty()) {
+      base = static_cast<int>(sa_pad_holes.back());
+      sa_pad_holes.pop_back();
+   } else {
+      base = SaAlloc(1, align);
+   }
    sh->sa[base].kind = static_cast<uint8_t>(kind);
    sh->sa[base].value = slot;
    return base;
@@ -4255,6 +4279,23 @@ Tx::Alu(nir_alu_instr *alu)
    case nir_op_vec2:
    case nir_op_vec3:
    case nir_op_vec4: {
+      if (!in_secondary && alu->op == nir_op_vec4 && !unpack_u8_vec4.empty()) {
+         auto uit = unpack_u8_vec4.find(&alu->def);
+         if (uit != unpack_u8_vec4.end()) {
+            Operand pk = Value(uit->second.packed);
+            Operand src_even = Fresh(2);
+            MoveLane(src_even.reg, 1, pk, 0, Pred::None);
+            r = Fresh(4);
+            e.UnpackU8({Pair(r.reg, 0), 0x3}, src_even.reg);
+            e.UnpackU8({Pair(r.reg, 1), 0x3}, src_even.reg, 0xEE);
+            Unref(src_even);
+            for (unsigned ci = 0; ci < 4; ci++)
+               r.swz[ci] = static_cast<Ch>(uit->second.swz[ci]);
+            Define(d, r);
+            Release(uit->second.packed);
+            return;
+         }
+      }
       if (key->gxp_mode && key->gxp_frag_f16 && alu->op == nir_op_vec4 &&
           alu->def.bit_size == 32) {
          /* If this vec4 passes through lanes of a pa0 F16 PDS texel and replaces the
@@ -4563,6 +4604,59 @@ Tx::Alu(nir_alu_instr *alu)
          }
       }
 
+      /* Split vec2 ffma((-k, +k), x.xx, c) into one scalar multiply by +k and
+       * two adds so both lanes reuse a single positive SA literal (e.g. +1.04)
+       * instead of allocating a duplicate (-1.04, +1.04) literal pair. */
+      if (!in_secondary && !key->gxp_mode && n == 2 &&
+          !(alu->fp_math_ctrl & nir_fp_exact)) {
+         int k_idx = -1;
+         if (nir_src_is_const(alu->src[0].src) && !nir_src_is_const(alu->src[1].src))
+            k_idx = 0;
+         else if (nir_src_is_const(alu->src[1].src) && !nir_src_is_const(alu->src[0].src))
+            k_idx = 1;
+         if (k_idx >= 0) {
+            const nir_alu_src &ks = alu->src[k_idx];
+            nir_const_value *cv = nir_src_as_const_value(ks.src);
+            const uint32_t u0 = cv[ks.swizzle[0]].u32;
+            const uint32_t u1 = cv[ks.swizzle[1]].u32;
+            const Operand &x = (k_idx == 0) ? b : a;
+            if ((u0 ^ u1) == 0x80000000u &&
+                (u0 & 0x7f800000u) != 0x7f800000u &&
+                (u0 & 0x7fffffffu) != 0u &&
+                x.swz[0] == x.swz[1] &&
+                (x.mod == Mod::None || x.mod == Mod::Neg)) {
+               const uint32_t pos_bits = u0 & 0x7fffffffu;
+               float pos_f;
+               memcpy(&pos_f, &pos_bits, 4);
+               Operand xs = x;
+               xs.mod = Mod::None;
+               xs.swz = {x.swz[0], x.swz[0], x.swz[0], x.swz[0]};
+               Operand pk = ConstVec(&pos_f, 1);
+               Operand p = Binary(VecOp::Mul, xs, pk, 1);
+               Operand p0 = p, p1 = p;
+               p0.swz = XXXX;
+               p1.swz = XXXX;
+               const bool lane0_neg = ((u0 & 0x80000000u) != 0) ^ (x.mod == Mod::Neg);
+               if (lane0_neg)
+                  p0.mod = Mod::Neg;
+               else
+                  p1.mod = Mod::Neg;
+               Operand c0 = c, c1 = c;
+               c0.swz = {c.swz[0], c.swz[0], c.swz[0], c.swz[0]};
+               c1.swz = {c.swz[1], c.swz[1], c.swz[1], c.swz[1]};
+               Operand r0 = Binary(VecOp::Add, p0, c0, 1);
+               Operand r1 = Binary(VecOp::Add, p1, c1, 1);
+               Unref(p);
+               r = Fresh(2);
+               MoveLane(Pair(r.reg, 0), 1, r0, 0, Pred::None);
+               MoveLane(Pair(r.reg, 0), 2, r1, 0, Pred::None);
+               Unref(r0);
+               Unref(r1);
+               break;
+            }
+         }
+      }
+
       /* Bit-exact IEEE-754 sign folding so vmad2 can accept src0 without Mod::Neg:
        * (-a) * (-b) == a * b, and (-a) * const_b == a * (-const_b). */
       const bool sa_room_ok =
@@ -4640,6 +4734,17 @@ Tx::Alu(nir_alu_instr *alu)
             if (o.mod == Mod::Neg)
                f = -f;
             memcpy(&bits_out, &f, 4);
+            /* Avoid allocating a brand-new SA slot solely for a hardware Bank::Const
+             * value (0, 0.5, 1, 2) when the shader sits near the 64-SA chunk cliff. */
+            if (!key->gxp_mode && !HasSaLiteralOrHole(bits_out)) {
+               const unsigned est_sa =
+                  std::max<unsigned>(sh->num_sa,
+                                     plan[3] + plan[1] > sa_reserve
+                                        ? plan[3] + plan[1] - sa_reserve
+                                        : 0u);
+               if (est_sa >= 54u && est_sa <= 72u)
+                  return false;
+            }
             is_const = true;
             return true;
          };
@@ -4689,6 +4794,21 @@ Tx::Alu(nir_alu_instr *alu)
                break;
             }
          }
+      }
+      /* For non-exact scalar/vec2 negated ffma((-a)*b + c), -(a*b) + c is bit-exact
+       * in product sign and takes 2 ops (MUL + ADD) instead of 3 (i0/i1 + VMAD),
+       * freeing internal registers and exposing dual-issue on the ADD. */
+      if (!key->gxp_mode && n <= 2 && !(alu->fp_math_ctrl & nir_fp_exact) &&
+          ((a.mod == Mod::Neg && b.mod == Mod::None) ||
+           (b.mod == Mod::Neg && a.mod == Mod::None))) {
+         Operand ap = a, bp = b;
+         ap.mod = Mod::None;
+         bp.mod = Mod::None;
+         Operand p = Binary(VecOp::Mul, ap, bp, n);
+         p.mod = Mod::Neg;
+         r = Binary(VecOp::Add, p, c, n);
+         Unref(p);
+         break;
       }
       const Src sb = Materialize(I0, b);
       const Src sc = Materialize(I1, c);
@@ -8310,6 +8430,159 @@ Tx::CountUses()
    /* Extra ref for normalized texture source bypassed directly by MatchPackU8Scale,
     * and skip emitting single-purpose bypassed ffma/fmul instructions (and their 255/0.5 lits). */
    pack_u8_skip.clear();
+   unpack_u8_vec4.clear();
+   if (!key->gxp_mode) {
+      auto match_u8_byte = [](nir_def *d, unsigned comp, nir_def *&src_out, unsigned &byte_out,
+                              std::vector<const nir_instr *> &ops, nir_block *blk) -> bool {
+         nir_instr *mi = nir_def_instr(d);
+         if (mi->type != nir_instr_type_alu || mi->block != blk)
+            return false;
+         nir_alu_instr *ma = nir_instr_as_alu(mi);
+         if (ma->op != nir_op_fmul || ma->def.bit_size != 32)
+            return false;
+         int u2f_idx = -1;
+         for (int k = 0; k < 2; k++) {
+            if (!nir_src_is_const(ma->src[k].src))
+               continue;
+            const uint32_t cb = nir_src_as_const_value(ma->src[k].src)[ma->src[k].swizzle[comp]].u32;
+            if (cb == 0x3b808081u) { /* 1.0f / 255.0f */
+               u2f_idx = 1 - k;
+               break;
+            }
+         }
+         if (u2f_idx < 0)
+            return false;
+         nir_instr *ui = nir_def_instr(ma->src[u2f_idx].src.ssa);
+         if (ui->type != nir_instr_type_alu || ui->block != blk)
+            return false;
+         nir_alu_instr *ua = nir_instr_as_alu(ui);
+         if (ua->op != nir_op_u2f32)
+            return false;
+         const unsigned uc = ma->src[u2f_idx].swizzle[comp];
+         nir_instr *bi = nir_def_instr(ua->src[0].src.ssa);
+         if (bi->type != nir_instr_type_alu || bi->block != blk)
+            return false;
+         nir_alu_instr *ba = nir_instr_as_alu(bi);
+         const unsigned bc = ua->src[0].swizzle[uc];
+         nir_def *packed = nullptr;
+         unsigned byte_idx = 0;
+         if (ba->op == nir_op_ushr) {
+            if (!nir_src_is_const(ba->src[1].src))
+               return false;
+            const unsigned sh = nir_src_as_const_value(ba->src[1].src)[ba->src[1].swizzle[bc]].u32;
+            if (sh != 24u || ba->src[0].src.ssa->bit_size != 32)
+               return false;
+            packed = ba->src[0].src.ssa;
+            byte_idx = 3u;
+         } else if (ba->op == nir_op_iand) {
+            int mask_idx = -1;
+            for (int k = 0; k < 2; k++) {
+               if (!nir_src_is_const(ba->src[k].src))
+                  continue;
+               const uint32_t mv = nir_src_as_const_value(ba->src[k].src)[ba->src[k].swizzle[bc]].u32;
+               if (mv == 0xffu) {
+                  mask_idx = k;
+                  break;
+               }
+            }
+            if (mask_idx < 0)
+               return false;
+            nir_def *es = ba->src[1 - mask_idx].src.ssa;
+            const unsigned ec = ba->src[1 - mask_idx].swizzle[bc];
+            nir_instr *ei = nir_def_instr(es);
+            if (ei->type == nir_instr_type_alu && nir_instr_as_alu(ei)->op == nir_op_ushr &&
+                ei->block == blk) {
+               nir_alu_instr *ea = nir_instr_as_alu(ei);
+               if (!nir_src_is_const(ea->src[1].src))
+                  return false;
+               const unsigned sh =
+                  nir_src_as_const_value(ea->src[1].src)[ea->src[1].swizzle[ec]].u32;
+               if ((sh != 8u && sh != 16u && sh != 24u) || ea->src[0].src.ssa->bit_size != 32)
+                  return false;
+               packed = ea->src[0].src.ssa;
+               byte_idx = sh >> 3;
+               ops.push_back(ei);
+            } else if (es->bit_size == 32 && es->num_components == 1) {
+               packed = es;
+               byte_idx = 0u;
+            } else {
+               return false;
+            }
+         } else {
+            return false;
+         }
+         if (!packed || packed->num_components != 1 || packed->bit_size != 32)
+            return false;
+         ops.push_back(bi);
+         ops.push_back(ui);
+         ops.push_back(mi);
+         src_out = packed;
+         byte_out = byte_idx;
+         return true;
+      };
+      nir_foreach_block(block, nir_shader_get_entrypoint(s)) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_alu)
+               continue;
+            nir_alu_instr *vec = nir_instr_as_alu(instr);
+            if (vec->op != nir_op_vec4 || vec->def.bit_size != 32)
+               continue;
+            nir_def *packed = nullptr;
+            uint8_t swz[4]{};
+            std::vector<const nir_instr *> ops;
+            bool ok = true;
+            for (unsigned c = 0; c < 4 && ok; c++) {
+               nir_def *cur = nullptr;
+               unsigned bi = 0;
+               if (!match_u8_byte(vec->src[c].src.ssa, vec->src[c].swizzle[0], cur, bi, ops, block)) {
+                  ok = false;
+                  break;
+               }
+               if (!packed)
+                  packed = cur;
+               else if (packed != cur)
+                  ok = false;
+               swz[c] = static_cast<uint8_t>(bi);
+            }
+            if (!ok || !packed)
+               continue;
+            UnpackU8Vec4 entry{packed, {swz[0], swz[1], swz[2], swz[3]}};
+            unpack_u8_vec4[&vec->def] = entry;
+            vals[packed->index].uses++;
+            /* Iteratively mark intermediate ops in pack_u8_skip when all of their
+             * uses live strictly inside {vec} U pack_u8_skip. */
+            std::unordered_set<const nir_instr *> allowed(ops.begin(), ops.end());
+            allowed.insert(instr);
+            bool progress = true;
+            while (progress) {
+               progress = false;
+               for (const nir_instr *oi : ops) {
+                  if (pack_u8_skip.count(oi))
+                     continue;
+                  nir_def *od = nir_instr_def(const_cast<nir_instr *>(oi));
+                  if (!od)
+                     continue;
+                  bool dead_out = true;
+                  nir_foreach_use_including_if(usrc, od) {
+                     if (nir_src_is_if(usrc)) {
+                        dead_out = false;
+                        break;
+                     }
+                     const nir_instr *ui = nir_src_use_instr(usrc);
+                     if (ui != instr && !pack_u8_skip.count(ui)) {
+                        dead_out = false;
+                        break;
+                     }
+                  }
+                  if (dead_out) {
+                     pack_u8_skip.insert(oi);
+                     progress = true;
+                  }
+               }
+            }
+         }
+      }
+   }
    nir_foreach_block(block, nir_shader_get_entrypoint(s)) {
       nir_foreach_instr(instr, block) {
          if (instr->type != nir_instr_type_alu)
