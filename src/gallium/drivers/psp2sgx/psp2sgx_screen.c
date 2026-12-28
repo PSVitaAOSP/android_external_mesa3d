@@ -719,6 +719,8 @@ psp2sgx_screen_destroy(struct pipe_screen *pscreen)
    simple_mtx_destroy(&screen->handles_lock);
    simple_mtx_destroy(&screen->bo_lock);
    simple_mtx_destroy(&screen->code_lock);
+   if (screen->signalled_fd >= 0)
+      close(screen->signalled_fd);
    if (screen->ro)
       screen->ro->destroy(screen->ro);
    close(screen->fd);

@@ -55,14 +55,17 @@ static struct psp2sgx_bo *
 cache_get(struct psp2sgx_screen *screen, uint32_t size, uint32_t flags)
 {
    struct psp2sgx_bo *found = NULL;
+   int checked = 0;
 
    simple_mtx_lock(&screen->bo_lock);
    list_for_each_entry(struct psp2sgx_bo, bo, &screen->bo_cache, cache_link) {
       if (bo->size != size || bo->flags != flags)
          continue;
-      /* the oldest entries come first: once one is busy, the rest are too */
-      if (!psp2sgx_bo_wait(bo, PSP2SGX_BO_WAIT_WRITE, 0))
-         break;
+      if (!psp2sgx_bo_wait(bo, PSP2SGX_BO_WAIT_WRITE, 0)) {
+         if (++checked >= 4)
+            break;
+         continue;
+      }
       list_del(&bo->cache_link);
       screen->bo_cache_bytes -= bo->size;
       found = bo;
