@@ -12,6 +12,7 @@
  */
 #include <stddef.h>
 
+#include "c11/threads.h"
 #include "psp2sgx_etc2.h"
 #include "psp2sgx_formats.h"
 
@@ -312,25 +313,41 @@ static const struct {
      { 8, false, false, PIPE_FORMAT_NONE, false, SGX_RT_I16X4 } },
 };
 
+static const struct psp2sgx_texture_format *tex_lut[PIPE_FORMAT_COUNT];
+static const struct psp2sgx_rt_format *rt_lut[PIPE_FORMAT_COUNT];
+static once_flag format_lut_once = ONCE_FLAG_INIT;
+
+static void
+init_format_luts(void)
+{
+   for (unsigned i = 0; i < sizeof(textures) / sizeof(textures[0]); i++)
+      if ((unsigned)textures[i].pf < PIPE_FORMAT_COUNT && !tex_lut[textures[i].pf])
+         tex_lut[textures[i].pf] = &textures[i].f;
+   for (unsigned pf = 0; pf < PIPE_FORMAT_COUNT; pf++) {
+      if (!tex_lut[pf]) {
+         enum pipe_format dec = psp2sgx_etc2_decoded((enum pipe_format)pf);
+         if (dec != PIPE_FORMAT_NONE && (unsigned)dec < PIPE_FORMAT_COUNT)
+            tex_lut[pf] = tex_lut[dec];
+      }
+   }
+   for (unsigned i = 0; i < sizeof(rts) / sizeof(rts[0]); i++)
+      if ((unsigned)rts[i].pf < PIPE_FORMAT_COUNT && !rt_lut[rts[i].pf])
+         rt_lut[rts[i].pf] = &rts[i].f;
+}
+
 const struct psp2sgx_texture_format *
 psp2sgx_texture_format(enum pipe_format format)
 {
    /* ETC2 and EAC are sampled as the format they are stored decoded in;
     * ETC1 and BC are the texture unit's own unless their resource is
     * decoded (psp2sgx_view_format) */
-   for (unsigned i = 0; i < sizeof(textures) / sizeof(textures[0]); i++)
-      if (textures[i].pf == format)
-         return &textures[i].f;
-   if (psp2sgx_etc2_decoded(format) != PIPE_FORMAT_NONE)
-      return psp2sgx_texture_format(psp2sgx_etc2_decoded(format));
-   return NULL;
+   call_once(&format_lut_once, init_format_luts);
+   return (unsigned)format < PIPE_FORMAT_COUNT ? tex_lut[format] : NULL;
 }
 
 const struct psp2sgx_rt_format *
 psp2sgx_rt_format(enum pipe_format format)
 {
-   for (unsigned i = 0; i < sizeof(rts) / sizeof(rts[0]); i++)
-      if (rts[i].pf == format)
-         return &rts[i].f;
-   return NULL;
+   call_once(&format_lut_once, init_format_luts);
+   return (unsigned)format < PIPE_FORMAT_COUNT ? rt_lut[format] : NULL;
 }

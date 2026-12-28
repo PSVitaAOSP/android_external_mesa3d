@@ -108,37 +108,49 @@ sgx_nir_options(void)
 static nir_def *
 build_sin(nir_builder *b, nir_def *x, bool is_cos)
 {
-   /* 3-term Cody-Waite reduction modulo pi/2 into [-pi/4, pi/4]:
-    * P1 = 1.5703125f (0x3fc90000, exact q*P1 for |q| <= 8192),
-    * max |err| < 8.3e-8 across |x| <= 2742 (passes GLES3 precision.{sin,cos}). */
-   nir_def *q = nir_ffloor(b, nir_fadd(b, nir_fmul(b, x, nir_imm_float(b, 0.6366197466850281f)),
-                                       nir_imm_float(b, 0.5f)));
-   nir_def *r = nir_fsub(b, x, nir_fmul(b, q, nir_imm_float(b, 1.5703125f)));
-   r = nir_fsub(b, r, nir_fmul(b, q, nir_imm_float(b, 0.0004838267923332751f)));
-   r = nir_fsub(b, r, nir_fmul(b, q, nir_imm_float(b, 2.5632829192545614e-12f)));
+   /* Single-polynomial modulo-pi Cody-Waite reduction into [-pi/2, pi/2]:
+    * - Upcast f16 inputs (mediump_fragment in GLES3 and Vulkan) to f32 so
+    *   reduction keeps full precision, then downcast back to f16.
+    * - Branchlessly reduce |x| > 12867 (and preserve NaN/Inf) via ffract so
+    *   f2i32(q) and m*PI1 never overflow for finite highp up to +/-FLT_MAX.
+    * - One odd degree-11 polynomial serves both sin and cos (no cos branch).
+    * Python-verified: err <= 2.05e-7 on |x| <= 12867, |res| <= 1.0 up to FLT_MAX. */
+   const bool was_f16 = x->bit_size == 16;
+   if (was_f16)
+      x = nir_f2f32(b, x);
+
+   nir_def *big = nir_flt(b, nir_imm_float(b, 12867.0f), nir_fabs(b, x));
+   nir_def *fb = nir_fmul(b,
+      nir_fadd(b,
+               nir_ffract(b, nir_fadd(b, nir_fmul(b, x, nir_imm_float(b, 0.159154943092f)),
+                                      nir_imm_float(b, 0.5f))),
+               nir_imm_float(b, -0.5f)),
+      nir_imm_float(b, 6.28318530718f));
+   nir_def *xs = nir_bcsel(b, big, fb, x);
+
+   nir_def *scaled = nir_fmul(b, xs, nir_imm_float(b, 0.31830988618f));
+   nir_def *q = is_cos ? nir_ffloor(b, scaled)
+                       : nir_ffloor(b, nir_fadd(b, scaled, nir_imm_float(b, 0.5f)));
+   nir_def *m = is_cos ? nir_fadd(b, q, nir_imm_float(b, 0.5f)) : q;
+   nir_def *r = nir_fsub(b, xs, nir_fmul(b, m, nir_imm_float(b, 3.140625f)));
+   r = nir_fsub(b, r, nir_fmul(b, m, nir_imm_float(b, 9.675025939941e-4f)));
+   r = nir_fsub(b, r, nir_fmul(b, m, nir_imm_float(b, 1.509958025281e-7f)));
    nir_def *u = nir_fmul(b, r, r);
 
-   /* sin(r) = r * (1 + u * (-1/6 + u * (1/120 + u * (-1/5040 + u * 1/362880)))) */
-   nir_def *sp = nir_fadd(b, nir_fmul(b, u, nir_imm_float(b, 2.7557319223985893e-6f)),
-                          nir_imm_float(b, -1.9841269841269841e-4f));
-   sp = nir_fadd(b, nir_fmul(b, sp, u), nir_imm_float(b, 8.3333333333333332e-3f));
-   sp = nir_fadd(b, nir_fmul(b, sp, u), nir_imm_float(b, -1.6666666666666666e-1f));
-   sp = nir_fmul(b, nir_fadd(b, nir_fmul(b, sp, u), nir_imm_float(b, 1.0f)), r);
-
-   /* cos(r) = 1 + u * (-1/2 + u * (1/24 + u * (-1/720 + u * 1/40320))) */
-   nir_def *cp = nir_fadd(b, nir_fmul(b, u, nir_imm_float(b, 2.4801587301587302e-5f)),
-                          nir_imm_float(b, -1.3888888888888889e-3f));
-   cp = nir_fadd(b, nir_fmul(b, cp, u), nir_imm_float(b, 4.1666666666666664e-2f));
-   cp = nir_fadd(b, nir_fmul(b, cp, u), nir_imm_float(b, -0.5f));
-   cp = nir_fadd(b, nir_fmul(b, cp, u), nir_imm_float(b, 1.0f));
+   /* sin(r) = r * (1 + u * (-1/6 + u * (1/120 + u * (-1/5040 + u * (1/362880 - u/39916800))))) */
+   nir_def *p = nir_fadd(b, nir_fmul(b, u, nir_imm_float(b, -2.5052108385441719e-8f)),
+                         nir_imm_float(b, 2.7557319223985893e-6f));
+   p = nir_fadd(b, nir_fmul(b, p, u), nir_imm_float(b, -1.9841269841269841e-4f));
+   p = nir_fadd(b, nir_fmul(b, p, u), nir_imm_float(b, 8.3333333333333332e-3f));
+   p = nir_fadd(b, nir_fmul(b, p, u), nir_imm_float(b, -1.6666666666666666e-1f));
+   p = nir_fmul(b, nir_fadd(b, nir_fmul(b, p, u), nir_imm_float(b, 1.0f)), r);
 
    nir_def *qi = nir_f2i32(b, q);
    if (is_cos)
       qi = nir_iadd_imm(b, qi, 1);
-   nir_def *use_cos = nir_i2b(b, nir_iand_imm(b, qi, 1));
-   nir_def *neg = nir_i2b(b, nir_iand_imm(b, qi, 2));
-   nir_def *res = nir_bcsel(b, use_cos, cp, sp);
-   return nir_bcsel(b, neg, nir_fneg(b, res), res);
+   nir_def *neg = nir_i2b(b, nir_iand_imm(b, qi, 1));
+   nir_def *res = nir_bcsel(b, neg, nir_fneg(b, p), p);
+   return was_f16 ? nir_f2f16(b, res) : res;
 }
 
 static bool
@@ -1102,6 +1114,7 @@ struct ubo_load_rec {
    uint32_t block_idx;
    nir_def *base;
    uint32_t off;
+   bool is_ssbo;
 };
 
 static void
@@ -1150,8 +1163,11 @@ sgx_nir_reuse_ubo_loads(nir_shader *s)
             if (instr->type != nir_instr_type_intrinsic)
                continue;
             nir_intrinsic_instr *in = nir_instr_as_intrinsic(instr);
-            if (in->intrinsic != nir_intrinsic_load_ubo || in->def.bit_size != 32 ||
-                !nir_src_is_const(in->src[0]))
+            bool is_ssbo = in->intrinsic == nir_intrinsic_load_ssbo;
+            if ((in->intrinsic != nir_intrinsic_load_ubo &&
+                 !(is_ssbo && ((nir_intrinsic_access(in) & ACCESS_NON_WRITEABLE) ||
+                               !s->info.writes_memory))) ||
+                in->def.bit_size != 32 || !nir_src_is_const(in->src[0]))
                continue;
             uint32_t bidx = nir_src_as_uint(in->src[0]);
             nir_def *base = NULL;
@@ -1161,9 +1177,26 @@ sgx_nir_reuse_ubo_loads(nir_shader *s)
             bool replaced = false;
 
             util_dynarray_foreach(&recs, struct ubo_load_rec, rec) {
-               if (rec->block_idx != bidx || rec->base != base)
+               if (rec->is_ssbo != is_ssbo || rec->block_idx != bidx || rec->base != base)
                   continue;
                const unsigned rcomps = rec->in->def.num_components;
+               if (is_ssbo && rcomps == 3 && comps == 1 && off == rec->off + 12u &&
+                   rec->in->instr.block == block) {
+                  /* Same-block vec3 + trailing .w load: widen once into a single vec4 load. */
+                  b.cursor = nir_before_instr(&rec->in->instr);
+                  nir_def *v4 = nir_load_ssbo(&b, 4, 32, rec->in->src[0].ssa,
+                                              rec->in->src[1].ssa,
+                                              .align_mul = nir_intrinsic_align_mul(rec->in),
+                                              .align_offset = nir_intrinsic_align_offset(rec->in),
+                                              .access = nir_intrinsic_access(rec->in));
+                  nir_def_replace(&rec->in->def, nir_channels(&b, v4, 0x7u));
+                  b.cursor = nir_before_instr(instr);
+                  nir_def_replace(&in->def, nir_channel(&b, v4, 3));
+                  rec->in = nir_instr_as_intrinsic(nir_def_instr(v4));
+                  replaced = true;
+                  impl_progress = true;
+                  break;
+               }
                if (comps > rcomps || off < rec->off)
                   continue;
                const uint32_t diff = off - rec->off;
@@ -1181,7 +1214,7 @@ sgx_nir_reuse_ubo_loads(nir_shader *s)
                break;
             }
             if (!replaced) {
-               struct ubo_load_rec nr = { in, bidx, base, off };
+               struct ubo_load_rec nr = { in, bidx, base, off, is_ssbo };
                util_dynarray_append(&recs, nr);
             }
          }

@@ -11888,6 +11888,8 @@ Tx::EmitSecondary()
    const unsigned saved_pending_loads = pending_loads;
    std::vector<int> saved_pending_load_quads = std::move(pending_load_quads);
    std::vector<PendingUboUnpin> saved_ubo_unpins = std::move(pending_ubo_unpins);
+   std::unordered_map<uint32_t, UboUnpinCopy> saved_ubo_unpin_copies =
+      std::move(ubo_unpin_copies);
    std::vector<SsboBaseEntry> saved_ssbo_cache = std::move(ssbo_base_cache);
    const bool saved_flow = flow;
    const bool saved_div = divergent;
@@ -11907,6 +11909,7 @@ Tx::EmitSecondary()
    pending_loads = 0;
    pending_load_quads.clear();
    pending_ubo_unpins.clear();
+   ubo_unpin_copies.clear();
    ssbo_base_cache.clear();
    flow = false;
    divergent = false;
@@ -12076,6 +12079,7 @@ Tx::EmitSecondary()
    pending_loads = saved_pending_loads;
    pending_load_quads = std::move(saved_pending_load_quads);
    pending_ubo_unpins = std::move(saved_ubo_unpins);
+   ubo_unpin_copies = std::move(saved_ubo_unpin_copies);
    ssbo_base_cache = std::move(saved_ssbo_cache);
    flow = saved_flow;
    divergent = saved_div;

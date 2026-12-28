@@ -210,7 +210,8 @@ define m-cpp-flags
   $(PRIVATE_CPPFLAGS) \
   $(PRIVATE_DEBUG_CFLAGS) \
   $(PRIVATE_CFLAGS_NO_OVERRIDE) \
-  $(PRIVATE_CPPFLAGS_NO_OVERRIDE)
+  $(PRIVATE_CPPFLAGS_NO_OVERRIDE) \
+  -fprofile-use=$(AOSP_ABSOLUTE_PATH)/device/sony/vita/pgo/mesa.profdata
 endef
 
 define m-c-flags
@@ -220,7 +221,8 @@ define m-c-flags
   $(PRIVATE_CFLAGS) \
   $(PRIVATE_CONLYFLAGS) \
   $(PRIVATE_DEBUG_CFLAGS) \
-  $(PRIVATE_CFLAGS_NO_OVERRIDE)
+  $(PRIVATE_CFLAGS_NO_OVERRIDE) \
+  -fprofile-use=$(AOSP_ABSOLUTE_PATH)/device/sony/vita/pgo/mesa.profdata
 endef
 
 define filter-c-flags
@@ -266,9 +268,9 @@ $(MESON_GEN_FILES_TARGET): MESON_GEN_DIR:=$(MESON_GEN_DIR)
 $(MESON_GEN_FILES_TARGET): $(sort $(shell find -L $(MESA3D_TOP) -not -path '*/\.*')) $(MESA3D_IMPORT_INCLUDES_FILE)
 	mkdir -p $(dir $@)
 	echo -e "[properties]\n"                                                                                                  \
-		"c_args = [$(foreach flag,$(call filter-c-flags,$(m-c-flags)),'$(flag)', ) \
+		"c_args = [$(foreach flag,$(call filter-c-flags,$(m-c-flags)),'$(flag)', ) '-Wno-profile-instr-out-of-date', '-Wno-profile-instr-unprofiled', '-Wno-backend-plugin', \
                            $(foreach inc,$(nospace-includes),'$(call abs-include,$(inc))', )$(imported-includes-items)'']\n" \
-		"cpp_args = [$(foreach flag,$(call filter-c-flags,$(m-cpp-flags)),'$(flag)', ) \
+		"cpp_args = [$(foreach flag,$(call filter-c-flags,$(m-cpp-flags)),'$(flag)', ) '-Wno-profile-instr-out-of-date', '-Wno-profile-instr-unprofiled', '-Wno-backend-plugin', \
                              $(foreach inc,$(nospace-includes),'$(call abs-include,$(inc))', )$(imported-includes-items)'']\n" \
 		"c_link_args = [$(foreach flag, $(m-lld-flags-cleaned),'$(flag)',)'']\n"                                          \
 		"cpp_link_args = [$(foreach flag, $(m-lld-flags-cleaned),'$(flag)',)'']\n"                                        \
