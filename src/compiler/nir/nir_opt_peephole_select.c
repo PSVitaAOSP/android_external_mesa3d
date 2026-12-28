@@ -525,6 +525,10 @@ nir_opt_peephole_select_block(nir_block *block, nir_shader *shader,
 
    nir_if *if_stmt = nir_cf_node_as_if(prev_node);
 
+   if (options->skip_dont_flatten &&
+       if_stmt->control == nir_selection_control_dont_flatten)
+      return false;
+
    /* first, try to collapse the if */
    if (nir_opt_collapse_if(if_stmt, shader, options))
       return true;

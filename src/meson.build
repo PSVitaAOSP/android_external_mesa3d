@@ -98,7 +98,7 @@ endif
 if with_imagination_vk or with_tools.contains('imagination')
   subdir('imagination')
 endif
-if with_gallium_psp2sgx or with_psp2sgx_vk
+if with_gallium_psp2sgx or with_psp2sgx_vk or with_tools.contains('sony')
   subdir('sony')
 endif
 if with_any_intel

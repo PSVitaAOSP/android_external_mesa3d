@@ -178,8 +178,12 @@ tex_key(struct psp2sgx_context *ctx, const struct psp2sgx_program *prog, unsigne
          if (!identity)
             for (c = 0; c < 4; c++)
                key->tex.swizzle[unit][c] = (uint8_t)(sw[c] + 1);
-         if (tf)
+         if (tf) {
             key->tex.tex_kind[unit] = tf->kind;
+            if (util_format_is_unorm(psp2sgx_view_format(psp2sgx_resource(v->texture),
+                                                         v->format)))
+               key->tex.tex_unorm |= 1u << unit;
+         }
       }
       if (prog->shadow_units & (1u << unit)) {
          /* a shadow read without a comparison is undefined (ES 3.0 3.8.16) */

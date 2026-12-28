@@ -40,3 +40,18 @@ idep_psp2sgx_compiler = declare_dependency(
   include_directories : include_directories('.'),
   link_with : libpsp2sgx_compiler,
 )
+
+if with_tools.contains('sony')
+  sgx_gxp_cc = executable(
+    'sgx_gxp_cc',
+    files(
+      'gxp_writer.h',
+      'gxp_writer.cpp',
+      'sgx_gxp_cc.cpp',
+    ),
+    include_directories : [inc_src, inc_include, inc_gallium, inc_gallium_aux],
+    cpp_args : ['-fexceptions'],
+    dependencies : [dep_m, idep_psp2sgx_compiler, idep_vtn, idep_nir, idep_mesautil],
+    install : true,
+  )
+endif

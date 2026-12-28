@@ -278,6 +278,8 @@ enum sgx_rt {
 /* U2U10U10U10 integers: the raw word (a U32 read), its fields split in
  * the program */
 #define SGX_TEX_RAW_1010102 6
+/* U8U8U8U8 raw read (FCONV=0): 4 bytes packed in one word, split into 4 uint lanes */
+#define SGX_TEX_RAW_U8X4    7
 
 /* A 3D read's sampler state, which the program applies (sgx_key) */
 #define SGX_TEX3D_PRESENT      0x80
@@ -320,6 +322,14 @@ struct sgx_key {
    /* a robust context's: storage block accesses past the block's size go to offset 0
     * (nir_lower_robust_access); uniform blocks and images are bounded anyway */
    bool robust;
+   /* Standalone GXP (libgxm) compilation mode: container-ordered SAs, dependent samplers,
+    * static UBO bounds, fragment output into pa0 for sceGxmShaderPatcher */
+   bool gxp_mode;
+   bool gxp_frag_f16;           /* true: half4 in pa0..pa1 (TypeF16); false: U8888 in pa0 */
+   bool gxp_fast_int;           /* true: 16-bit PackS16/PackU16 fast float->int (like psp2cgc -fastint) */
+   uint32_t gxp_ubo_size[SGX_MAX_UBOS]; /* static byte size per UBO slot (0 = unclamped) */
+   uint16_t gxp_tex_width[SGX_MAX_SAMPLERS];
+   uint16_t gxp_tex_height[SGX_MAX_SAMPLERS];
    /* the sampler units the program reads, either stage */
    struct {
       /* per sampler unit a 3D texture is read from: its sampler's
@@ -354,6 +364,8 @@ struct sgx_key {
       uint8_t swizzle[SGX_MAX_SAMPLERS][4];
       uint8_t compare[SGX_MAX_SAMPLERS];
       uint8_t tex_kind[SGX_MAX_SAMPLERS];   /* SGX_TEX_* */
+      /* units whose sampled format is provably unsigned normalized [0, 1] */
+      uint16_t tex_unorm;
       /* the units whose view is a multisampled texture of 2 or 4 samples,
        * each pixel's samples a block of texels (psp2sgx_resource.h
        * samples_kept; sgx_nir.c lower_ms) */
@@ -511,6 +523,16 @@ struct sgx_varying {
    uint8_t components;
 };
 
+#define SGX_MAX_PDS_TEX 8
+
+struct sgx_pds_tex {
+   uint8_t unit;       /* sampler unit 0..15 */
+   uint8_t coord_slot; /* VARYING_SLOT_* of interpolated UV */
+   uint8_t pa_base;    /* first PA register holding texel */
+   uint8_t pa_words;   /* 1 (raw u32), 2 (f16x4), or 4 (f32x4) */
+   uint8_t format;     /* 0=f32x4 (0x30), 1=f16x4 (0x20), 2=raw u32 (0x40) */
+};
+
 struct sgx_shader {
    enum sgx_stage stage;
    uint64_t *code;
@@ -593,6 +615,17 @@ struct sgx_shader {
    /* it branches on values its instances differ in: each instance runs on
     * its own (DOUTU per-instance mode) */
    bool per_instance;
+   /* GXP metadata: instruction start of each PHAS, Container 14/19 SA split,
+    * optional secondary program (uniform-hoisted ALU), and multi-query PDS table */
+   uint32_t phase_starts[8];
+   unsigned num_phases;
+   unsigned gxp_uniform_floats;
+   unsigned gxp_data_base;
+   uint64_t *sec_code;
+   unsigned num_sec_instrs;
+   unsigned gxp_sec_regs;
+   struct sgx_pds_tex gxp_pds_tex[SGX_MAX_PDS_TEX];
+   unsigned gxp_num_pds_tex;
    char *disasm;                /* the IR listing when requested */
 };
 
@@ -633,6 +666,7 @@ const struct nir_shader_compiler_options *sgx_nir_options(void);
 
 /* Lowering and optimisation to the form sgx_compile() accepts */
 void sgx_nir_prepare(struct nir_shader *s);
+void sgx_nir_prepare_gxp(struct nir_shader *s);
 /* A variant's 3D reads as slice reads, with the key's sampler state */
 bool sgx_nir_lower_tex3d(struct nir_shader *s, const struct sgx_key *key);
 bool sgx_nir_lower_npot_wrap(struct nir_shader *s, const struct sgx_key *key);
@@ -680,6 +714,7 @@ int sgx_nir_barrier_uniforms(struct nir_shader *s, unsigned *words, unsigned max
 void sgx_nir_specialize(struct nir_shader *s, const unsigned *words, const uint32_t *values,
                         unsigned n);
 bool sgx_nir_lower_gather(struct nir_shader *s, const struct sgx_key *key);
+bool sgx_nir_lower_const_tex_size(struct nir_shader *s, const struct sgx_key *key);
 bool sgx_nir_lower_cube_layers(struct nir_shader *s, const struct sgx_key *key);
 bool sgx_nir_lower_tex_state(struct nir_shader *s, const struct sgx_key *key);
 bool sgx_nir_saturate_int_targets(struct nir_shader *s, const struct sgx_key *key);

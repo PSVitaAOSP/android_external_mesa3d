@@ -117,6 +117,14 @@ enum class Op : uint8_t {
     UnpackU8,
     Mad16,
     Comp16,
+    ParallelCopy,
+    LoadSaIndexed,
+};
+
+struct CopyEntry {
+    Reg dst{};
+    uint8_t mask = 0x3;
+    Src src{};
 };
 
 struct Inst {
@@ -272,13 +280,15 @@ public:
     void Comp(CompOp op, Dst dst, Src src, uint8_t src_comp, Pred pred = Pred::None,
               bool nosched = false);
     void MoveF32x4(Dst dst, Reg lo, Reg hi, bool nosched = false);
+    /// Two-wide cross-bank F32 pair move through VPCK (e.g. mov.f32 o8.xy, (pa2.y, sa4.x)).
+    void MoveF32x2(Dst dst, Reg lo, Reg hi, uint8_t sel);
     /// Four F16 lanes of the register pair at `src` as four F32 lanes (pack.f32.f16): a
     /// MoveF32x4 that reads the one pair, so every pass treats it as one.
     void UnpackF16x4(Dst dst, Reg src);
     void PackF16(Dst dst, Reg lo, Reg hi, bool nosched = false);
     /// Every F16 lane from the F32 at `src`'s first register (pack.f16.f32 with the x select),
     /// its neighbour not read.
-    void PackF16X(Dst dst, Reg src);
+    void PackF16X(Dst dst, Reg src, uint8_t lane = 0);
     void MoveInternal(Dst dst, Src src, Pred pred = Pred::None, bool nosched = false);
     void CondMove(Dst dst, Src src0, Src src1, Src src2, bool nosched = false);
     void Test(Cond cond, uint8_t pred_n, Src src1, uint8_t chan, Src src2, bool src2_scalar,
@@ -294,6 +304,7 @@ public:
     /// alignment keeps the pair). `fconv` as Sample2D's: 2 four F16 lanes in two words.
     void Sample2DPoint(Reg dst, Reg coord, uint8_t sampler_sa, uint8_t drc, uint8_t lanes = 4,
                        uint8_t fconv = 3);
+    void SetLastSampleMask(uint8_t mask);
     /// Op::Sample2D with three coordinates (u[2] = 3): Encoder::SampleCube; `bias` as
     /// Sample2D's.
     void SampleCube(Reg dst, Reg coord, uint8_t sampler_sa, uint8_t drc,
@@ -329,7 +340,8 @@ public:
     void MadU32(Reg dst, Reg src0, Reg src1, Reg src2);
     /// Encoder::Ima32: Op::MadI32 with ctl 1, sources 1 and 2 in iop[0] and iop[1], the step
     /// in u[1], negate source 2 in b[1], signed in u[2].
-    void Ima32(Reg dst, Reg src0, IOp src1, IOp src2, uint8_t step, bool neg2, bool is_signed);
+    void Ima32(Reg dst, Reg src0, IOp src1, IOp src2, uint8_t step, bool neg2, bool is_signed,
+               Pred pred = Pred::None);
     /// Encoder::PackU16: Op::PackS16 with ctl 1.
     void PackU16(Reg dst, Reg src, uint8_t comp);
     void PackS16(Reg dst, Reg src, uint8_t comp, Pred pred = Pred::None);
@@ -347,9 +359,17 @@ public:
     /// `format` is VPCK's source format, 0 U8 and 1 S8 (select a byte, 0-3 of the even
     /// register) or 4 S16 (select a half, 0-3 over the pair).
     void UnpackInt(Reg dst, Reg src, uint8_t select, uint8_t format = 0);
+    /// Simultaneous SSA phi-edge copy lowered after register allocation.
+    void ParallelCopy(std::vector<CopyEntry> entries);
+    /// Dynamic SA table read via index1: dst[0..count-1] = sa[idx * mul + base_sa + 0..count-1].
+    void LoadSaIndexed(Reg dst, Reg idx, uint8_t mul, uint8_t base_sa, uint8_t count);
 
     /// Where virtual quads may live, in spill order. Without a call, the temporaries.
     void AddClass(RegClass cls);
+    /// Remap Bank::SecAttr registers with n >= sym_base to new_base + (n - sym_base);
+    /// if to_pa is true, also convert all Bank::SecAttr operands to Bank::PrimAttr
+    /// (for lowering a secondary program before Encoder::secondary).
+    void RemapSecAttr(uint16_t sym_base, uint16_t new_base, bool to_pa = false);
     /// Runs the passes (level 2 adds the optimising ones), allocates, and encodes into `e`
     /// (the caller then patches kills and places the nosched bits). Throws
     /// std::runtime_error when the values do not fit.
@@ -364,6 +384,7 @@ public:
 private:
     Inst& Push(Op op);
     std::vector<Inst> insts;
+    std::vector<std::vector<CopyEntry>> par_copies;
     std::vector<RegClass> classes;
     int label_count = 0;
     bool sync_next = false;
