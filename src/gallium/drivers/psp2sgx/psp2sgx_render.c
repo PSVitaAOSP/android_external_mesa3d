@@ -31,7 +31,9 @@
  */
 #include <assert.h>
 #include <errno.h>
+#include <limits.h>
 #include <poll.h>
+#include "drm-uapi/drm.h"
 #include <stdio.h>
 #include <string.h>
 #include <unistd.h>
@@ -1236,6 +1238,7 @@ struct psp2sgx_scene {
    uint32_t bg_va;
    uint32_t *bg_map;
    int bg_fence[BG_SLOTS];
+   uint32_t bg_syncobj[BG_SLOTS];
    unsigned bg_next;
 };
 
@@ -1394,11 +1397,22 @@ get_scene(struct psp2sgx_context *ctx, const struct tiling *t)
 
 /* A background record slot the GPU is done with */
 static unsigned
-get_bg_slot(struct psp2sgx_scene *sc)
+get_bg_slot(struct psp2sgx_screen *screen, struct psp2sgx_scene *sc)
 {
    unsigned slot = sc->bg_next;
 
    sc->bg_next = (slot + 1) % BG_SLOTS;
+   if (sc->bg_syncobj[slot]) {
+      uint32_t handle = sc->bg_syncobj[slot];
+      struct drm_syncobj_wait w = {
+         .handles = (uintptr_t)&handle,
+         .timeout_nsec = INT64_MAX,
+         .count_handles = 1,
+         .flags = DRM_SYNCOBJ_WAIT_FLAGS_WAIT_ALL,
+      };
+      psp2sgx_ioctl(screen, DRM_IOCTL_SYNCOBJ_WAIT, &w);
+      sc->bg_syncobj[slot] = 0;
+   }
    if (sc->bg_fence[slot] >= 0) {
       wait_fence(sc->bg_fence[slot]);
       close(sc->bg_fence[slot]);
@@ -1408,20 +1422,27 @@ get_bg_slot(struct psp2sgx_scene *sc)
 }
 
 void
-psp2sgx_render_submitted(struct psp2sgx_job *job, int fence_fd)
+psp2sgx_render_submitted(struct psp2sgx_job *job, int fence_fd, uint32_t syncobj)
 {
    struct psp2sgx_scene *sc = job->scene;
 
-   if (!sc || fence_fd < 0)
+   if (!sc || (!syncobj && fence_fd < 0))
       return;
    for (unsigned i = 0; i < 2; i++) {
       int slot = i ? job->bg_slot2 : job->bg_slot;
 
       if (slot < 0)
          continue;
-      if (sc->bg_fence[slot] >= 0)
+      if (sc->bg_fence[slot] >= 0) {
          close(sc->bg_fence[slot]);
-      sc->bg_fence[slot] = dup(fence_fd);
+         sc->bg_fence[slot] = -1;
+      }
+      if (syncobj) {
+         sc->bg_syncobj[slot] = syncobj;
+      } else {
+         sc->bg_syncobj[slot] = 0;
+         sc->bg_fence[slot] = dup(fence_fd);
+      }
    }
 }
 
@@ -1545,7 +1566,7 @@ bg_object(struct psp2sgx_job *job, struct psp2sgx_scene *sc, bool load, const ui
    }
    if (!bg_sec || !bg_prim)
       return 0;
-   *slot = (int)get_bg_slot(sc);
+   *slot = (int)get_bg_slot(screen, sc);
    rec = sc->bg_map + *slot * (BG_SLOT_BYTES / 4);
    bg_rec_va = sc->bg_va + *slot * BG_SLOT_BYTES;
    /* the record (a: gpu_es4.c FUN_8100c008): PDS state, the UVs of the
@@ -1936,13 +1957,16 @@ psp2sgx_render_emit(struct psp2sgx_job *job, struct util_dynarray *ops)
                        zs->base.format == PIPE_FORMAT_Z32_FLOAT_S8X24_UINT;
       const uint32_t fmt = zs->cpp == 2 ? 2 : f32 ? 0 : 1;
 
+      const uint32_t zs_addr = psp2sgx_resource_address(zs, 0, job->zsbuf.first_layer);
+
       assert(zs->bo->gpu_va >= sc->req_base &&
-             psp2sgx_resource_address(zs, 0, 0) - sc->req_base < 0x10000000u);
-      zls_base = psp2sgx_resource_address(zs, 0, 0) - sc->req_base;
+             zs_addr - sc->req_base < 0x10000000u);
+      zls_base = zs_addr - sc->req_base;
       /* the separate stencil moves only with ENABLE, bit 0 of its bases
        * (the SGX hardware notes); its offset is from the BO's start */
       if (zs->stencil_offset)
-         stencil_base = (zs->bo->gpu_va + zs->stencil_offset - sc->req_base) | 1u;
+         stencil_base = (zs->bo->gpu_va + zs->stencil_offset +
+                         job->zsbuf.first_layer * zs->stencil_layer_size - sc->req_base) | 1u;
       zls_ctl = 1u << 20 | (zs->stride[0] / zs->cpp / 32 - 1) << 3;
       zls_load = 1u << 14 | 1u << 1 | (has_s ? 1u << 13 : 0) | fmt << 21;
       zls_store = 1u << 18 | 1u << 2 | (has_s ? 1u << 17 : 0) | fmt << 24;

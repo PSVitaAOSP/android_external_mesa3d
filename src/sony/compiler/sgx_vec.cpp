@@ -544,8 +544,10 @@ private:
    bool uniform_dynamic = false;     /* an array read at a run-time index */
    int max_attrib = -1;              /* the highest vertex input location read */
    uint32_t scanned_attribs = 0;     /* vertex input locations statically read */
+   uint8_t attrib_max_comp[SGX_MAX_ATTRIBS] = {};
    bool attrib_indirect = false;
    unsigned vs_in_pa = 0;            /* packed vertex attribute PA count */
+   bool sec_has_ubo_load = false;    /* secondary program executes lda32 UBO loads */
    Operand sixteen;                  /* 16 in a temporary (MemLoad) */
    /* the literals that take secondary attributes (LoadConst, ConstVec's
     * words): the instructions reading them as values, and their row in the
@@ -4963,6 +4965,14 @@ Tx::MemLoad(int base_sa, unsigned offset, unsigned comps)
       Refuse("a load at an offset not a multiple of four bytes");
    FlushWait();
    r = Fresh(4, false, true);
+   if (in_secondary && offset / 4 <= 127) {
+      e.Lda32(r.reg, from, nullptr, static_cast<uint8_t>(offset / 4), 4, 0);
+      wait_pending = true;
+      const unsigned pad = comps == 3 ? 2u : 0u;
+      for (unsigned c = 0; c < 4; c++)
+         r.swz[c] = static_cast<Ch>(c < comps ? c : pad);
+      return r;
+   }
    at = Fresh(1);
    /* base + 16 x row, at most 63 a step (mad.i32's immediate); the words
     * within the row as the load's immediate */
@@ -8232,12 +8242,18 @@ Tx::Scan()
                   const unsigned loc =
                      static_cast<unsigned>(nir_intrinsic_base(in)) + nir_src_as_uint(in->src[0]);
                   max_attrib = std::max(max_attrib, static_cast<int>(loc));
-                  if (loc < SGX_MAX_ATTRIBS)
+                  if (loc < SGX_MAX_ATTRIBS) {
                      scanned_attribs |= 1u << loc;
+                     const unsigned end_c =
+                        std::min<unsigned>(4u, nir_intrinsic_component(in) + in->num_components);
+                     attrib_max_comp[loc] =
+                        std::max<uint8_t>(attrib_max_comp[loc], static_cast<uint8_t>(end_c));
+                  }
                } else {
                   attrib_indirect = true;
                   max_attrib = SGX_MAX_ATTRIBS - 1;
                   scanned_attribs = (1u << SGX_MAX_ATTRIBS) - 1u;
+                  memset(attrib_max_comp, 4, sizeof(attrib_max_comp));
                }
             }
             break;
@@ -9515,14 +9531,15 @@ Tx::StoreDirect(unsigned rt, const Operand &v, bool blend, uint8_t mask, bool ke
    if (keep) {
       /* a discarded sample of a per-sample run stores what it holds: p1 says the
        * fragment stays (FragmentEnd) */
-      Operand sel = Fresh(4);
+      Operand sel = Fresh(4), rreg = InRegisters(res, 4);
 
       for (unsigned c = 0; c < 4; c++) {
          const Reg l = Reg::V(static_cast<uint16_t>(sel.quad * 4 + c));
 
          e.Bitwise(BwOp::Or, l, IOp::R(IntReg(dst, c)), IOp::Imm(0));
-         e.Bitwise(BwOp::Or, l, IOp::R(IntReg(res, c)), IOp::Imm(0), Pred::P1);
+         e.Bitwise(BwOp::Or, l, IOp::R(IntReg(rreg, c)), IOp::Imm(0), Pred::P1);
       }
+      Unref(rreg);
       Unref(res);
       res = sel;
    }
@@ -10387,8 +10404,21 @@ Tx::FindSecHoist()
                int psa = -1;
                unsigned plane = 0;
                bool pf16 = false;
-               if (FindPromotedUbo(in, psa, plane, &pf16) && !pf16)
-                  is_uniform[d->index] = true;
+               if (FindPromotedUbo(in, psa, plane, &pf16)) {
+                  if (!pf16)
+                     is_uniform[d->index] = true;
+               } else if (!key->gxp_mode && d->bit_size == 32 && d->num_components <= 4 &&
+                          block->cf_node.parent == &impl->cf_node) {
+                  /* Non-promoted static-offset UBO load (past CPU SA cap or GPU-written BO):
+                   * hoist into the secondary program via lda32 so it executes once per draw
+                   * instead of per pixel/vertex, and unlock folding of derived uniform math. */
+                  nir_const_value *bi = nir_src_as_const_value(in->src[0]);
+                  nir_const_value *oc = nir_src_as_const_value(in->src[1]);
+                  if (bi && oc && bi[0].u32 + 1u < SGX_MAX_UBOS && (oc[0].u32 & 3u) == 0) {
+                     is_uniform[d->index] = true;
+                     has_real_alu[d->index] = true;
+                  }
+               }
             }
          } else if (instr->type == nir_instr_type_alu) {
             nir_alu_instr *alu = nir_instr_as_alu(instr);
@@ -10461,6 +10491,16 @@ Tx::FindSecHoist()
       }
    }
 
+   bool any_ubo_cand = false;
+   for (nir_instr *instr : all_instrs) {
+      nir_def *d = nir_instr_def(instr);
+      if (d && cand[d->index] && instr->type == nir_instr_type_intrinsic &&
+          nir_instr_as_intrinsic(instr)->intrinsic == nir_intrinsic_load_ubo) {
+         any_ubo_cand = true;
+         break;
+      }
+   }
+
    /* Estimate remaining SA headroom before committing hoisted outputs. */
    const unsigned gxp_cwords =
       (s->constant_data && s->constant_data_size > 0 && s->constant_data_size <= 256)
@@ -10470,8 +10510,8 @@ Tx::FindSecHoist()
          4u * static_cast<unsigned>(__builtin_popcount(samplers_used)) +
          2u * static_cast<unsigned>(__builtin_popcount(ubo_blocks)) +
          static_cast<unsigned>(lits.size()) + 12u)
-      : (plan[1] + static_cast<unsigned>(lits.size()) + 4u);
-   const unsigned sa_limit = key->gxp_mode ? 116u : 120u;
+      : (plan[3] + plan[1] + 4u);
+   const unsigned sa_limit = key->gxp_mode ? 116u : (any_ubo_cand ? 114u : 120u);
    const unsigned max_words =
       key->gxp_mode
          ? ((est_used + 16u < sa_limit) ? (sa_limit - est_used - 16u) : 0u)
@@ -10617,10 +10657,19 @@ Tx::FindSecHoist()
    };
    for (const SecOut &so : sec_outs)
       mark_sec(so.def);
+   sec_has_ubo_load = false;
    for (nir_instr *instr : all_instrs) {
       nir_def *d = nir_instr_def(instr);
-      if (d && d->index < n_defs && sec_needed[d->index])
+      if (d && d->index < n_defs && sec_needed[d->index]) {
          sec_instrs.push_back(instr);
+         if (instr->type == nir_instr_type_intrinsic &&
+             nir_instr_as_intrinsic(instr)->intrinsic == nir_intrinsic_load_ubo) {
+            int psa = -1;
+            unsigned plane = 0;
+            if (!FindPromotedUbo(nir_instr_as_intrinsic(instr), psa, plane))
+               sec_has_ubo_load = true;
+         }
+      }
    }
 }
 
@@ -10643,6 +10692,7 @@ Tx::EmitSecondary()
    const bool saved_div = divergent;
    const unsigned saved_defs = defs;
    const unsigned saved_block = cur_block;
+   const Operand saved_sixteen = sixteen;
 
    e = Ir::Builder();
    vals.assign(saved_vals.size(), Val{});
@@ -10656,9 +10706,30 @@ Tx::EmitSecondary()
    divergent = false;
    defs = 0;
    cur_block = 0;
+   sixteen = Operand{};
    in_secondary = true;
    if (!key->gxp_mode)
       e.Phas(true);
+   bool sec_need_sixteen = false;
+   if (sec_has_ubo_load) {
+      for (nir_instr *instr : sec_instrs) {
+         if (instr->type == nir_instr_type_intrinsic &&
+             nir_instr_as_intrinsic(instr)->intrinsic == nir_intrinsic_load_ubo) {
+            nir_intrinsic_instr *in = nir_instr_as_intrinsic(instr);
+            int psa = -1;
+            unsigned plane = 0;
+            nir_const_value *oc = nir_src_as_const_value(in->src[1]);
+            if (!FindPromotedUbo(in, psa, plane) && oc && oc[0].u32 / 4u > 127u) {
+               sec_need_sixteen = true;
+               break;
+            }
+         }
+      }
+   }
+   if (sec_need_sixteen) {
+      sixteen = Fresh(1);
+      e.Bitwise(BwOp::Or, sixteen.reg, IOp::Imm(0), IOp::Imm(16));
+   }
 
    /* Count secondary-only uses so Release() reclaims virtual quads during secondary emission. */
    for (nir_instr *instr : sec_instrs) {
@@ -10752,6 +10823,8 @@ Tx::EmitSecondary()
          Unref(t);
       read_temps.clear();
    }
+   if (sec_need_sixteen)
+      Unref(sixteen);
    e.EndSecondary();
 
    Ir::Builder sec_e = std::move(e);
@@ -10767,6 +10840,7 @@ Tx::EmitSecondary()
    divergent = saved_div;
    defs = saved_defs;
    cur_block = saved_block;
+   sixteen = saved_sixteen;
    in_secondary = false;
 
    /* Container 19 (sh->num_sa) is now final. Place hoisted outputs right above it,
@@ -10909,13 +10983,16 @@ Tx::Run()
    if (key->stage == SGX_STAGE_VERTEX) {
       unsigned pa_cursor = 0;
       if (key->gxp_mode || attrib_indirect) {
-         for (unsigned a = 0; a < SGX_MAX_ATTRIBS; a++)
+         for (unsigned a = 0; a < SGX_MAX_ATTRIBS; a++) {
             sh->attrib_pa[a] = static_cast<uint8_t>(4u * a);
+            sh->attrib_words_read[a] = 4u;
+         }
          pa_cursor = static_cast<unsigned>(4 * (max_attrib + 1));
       } else {
          for (unsigned a = 0; a < SGX_MAX_ATTRIBS; a++) {
             if (!(scanned_attribs & (1u << a))) {
                sh->attrib_pa[a] = 0;
+               sh->attrib_words_read[a] = 0;
                continue;
             }
             const unsigned comps = key->vs.attrib_components[a];
@@ -10927,13 +11004,18 @@ Tx::Run()
                   words = (comps * 2u + 3u) / 4u;
                else if (key->vs.attrib_1010102 & (1u << a))
                   words = 1u;
-               else
+               else if (key->vs.attrib_bgra & (1u << a))
                   words = comps;
+               else
+                  words = std::min<unsigned>(comps, attrib_max_comp[a]);
             }
             sh->attrib_pa[a] = static_cast<uint8_t>(pa_cursor);
+            sh->attrib_words_read[a] = static_cast<uint8_t>(words);
             pa_cursor += (words + 1u) & ~1u;
          }
       }
+      if (pa_cursor + ((sh->reads_vertex_id || sh->reads_instance_id) ? 4u : 0u) > 64u)
+         Refuse("too many vertex primary attributes");
       vs_in_pa = pa_cursor;
       sh->sysval_pa = static_cast<uint8_t>(pa_cursor);
    } else {
@@ -11641,6 +11723,7 @@ sgx_compile(struct nir_shader *s, const struct sgx_key *key,
       if (key->stage == SGX_STAGE_FRAGMENT) {
          /* at pixel rate a texture keeping its samples leaves them out of its stores */
          sgx_nir_drop_samples(s, key->fs.sample_rate ? key->fs.sample_drop : 0);
+         sgx_nir_alpha_to_coverage(s, key->fs.alpha_to_coverage ? key->fs.sample_rate : 0);
          sgx_nir_lower_sample_vars(s, key->fs.sample_rate, key->fs.pos_samples);
          sgx_nir_lower_fs_layer(s, key->fs.layer);
          if (key->fs.clip_dist_mask)

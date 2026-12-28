@@ -132,6 +132,8 @@ struct sgxv_device_memory {
    /* enclosing byte range [start, end) written by GPU commands since last writer-wait */
    uint64_t gpu_write_start;
    uint64_t gpu_write_end;
+   /* submit_seq at which psp2sgx_bo_wait(..., READ, 0) last returned busy */
+   uint64_t busy_checked_seq;
 };
 
 VK_DEFINE_NONDISP_HANDLE_CASTS(sgxv_device_memory, vk.base, VkDeviceMemory,

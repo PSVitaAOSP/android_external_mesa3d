@@ -30,14 +30,6 @@
  * cache, which gives up at the first busy BO once the CPU runs ahead of the
  * GPU) cost the kernel's page clearing, cache cleaning and mapping.
  */
-static bool
-fence_done(int fd)
-{
-   struct pollfd p = { .fd = fd, .events = POLLIN };
-
-   return poll(&p, 1, 0) > 0;
-}
-
 static void
 chunks_reclaim(struct psp2sgx_context *ctx)
 {
@@ -45,11 +37,11 @@ chunks_reclaim(struct psp2sgx_context *ctx)
    unsigned n = util_dynarray_num_elements(&ctx->busy_chunks, struct psp2sgx_chunk);
 
    /* jobs end in order: the first busy chunk left ends the scan */
-   while (ctx->busy_first < n && fence_done(c[ctx->busy_first].fence)) {
+   while (ctx->busy_first < n &&
+          psp2sgx_bo_wait(c[ctx->busy_first].bo, PSP2SGX_BO_WAIT_WRITE, 0)) {
       struct psp2sgx_chunk *done = &c[ctx->busy_first++];
       unsigned arena = done->bo->heap == PSP2SGX_BO_HEAP_PDS;
 
-      close(done->fence);
       util_dynarray_append_typed(&ctx->free_chunks[arena], struct psp2sgx_bo *, done->bo);
    }
    /* with jobs always in flight the list never empties: move what is left
@@ -79,10 +71,8 @@ psp2sgx_job_chunks_fini(struct psp2sgx_context *ctx)
    unsigned n = util_dynarray_num_elements(&ctx->busy_chunks, struct psp2sgx_chunk);
    struct psp2sgx_chunk *c = ctx->busy_chunks.data;
 
-   for (unsigned i = ctx->busy_first; i < n; i++) {
-      close(c[i].fence);
+   for (unsigned i = ctx->busy_first; i < n; i++)
       psp2sgx_bo_unreference(&c[i].bo);
-   }
    util_dynarray_fini(&ctx->busy_chunks);
    for (unsigned a = 0; a < 2; a++) {
       util_dynarray_foreach(&ctx->free_chunks[a], struct psp2sgx_bo *, bo)
@@ -284,7 +274,8 @@ psp2sgx_job_alloc(struct psp2sgx_job *job, bool pds, uint32_t size,
 }
 
 int
-psp2sgx_job_submit(struct psp2sgx_context *ctx, struct psp2sgx_job *job)
+psp2sgx_job_submit(struct psp2sgx_context *ctx, struct psp2sgx_job *job,
+                   bool want_fence_fd)
 {
    struct psp2sgx_screen *screen = ctx->screen;
    struct drm_psp2sgx_submit submit;
@@ -292,6 +283,8 @@ psp2sgx_job_submit(struct psp2sgx_context *ctx, struct psp2sgx_job *job)
    struct util_dynarray ops;
    unsigned n, i;
    int fd = -1;
+   uint32_t out_sync = 0;
+   bool submitted = false;
 
    if (!job->num_draws && !job->clear_color && !job->clear_depth)
       return -1;
@@ -313,6 +306,7 @@ psp2sgx_job_submit(struct psp2sgx_context *ctx, struct psp2sgx_job *job)
       sbos[i].flags = ((uint8_t *)job->bo_flags.data)[i];
    }
 
+   out_sync = psp2sgx_next_syncobj(ctx);
    memset(&submit, 0, sizeof(submit));
    submit.bos = (uintptr_t)sbos;
    submit.nr_bos = n;
@@ -320,8 +314,9 @@ psp2sgx_job_submit(struct psp2sgx_context *ctx, struct psp2sgx_job *job)
    submit.nr_cmds = util_dynarray_num_elements(&ops,
                                                struct drm_psp2sgx_reg_op);
    submit.type = PSP2SGX_JOB_RENDER;
-   submit.flags = PSP2SGX_SUBMIT_FENCE_FD_OUT |
+   submit.flags = ((want_fence_fd || !out_sync) ? PSP2SGX_SUBMIT_FENCE_FD_OUT : 0) |
                   (job->ta_wait_3d ? PSP2SGX_SUBMIT_WAIT_3D : 0);
+   submit.out_sync = out_sync;
    submit.fence_fd = -1;
    if (ctx->in_fence_fd >= 0) {
       submit.flags |= PSP2SGX_SUBMIT_FENCE_FD_IN;
@@ -343,18 +338,24 @@ psp2sgx_job_submit(struct psp2sgx_context *ctx, struct psp2sgx_job *job)
       mesa_loge("psp2sgx: job needs %u register operations, the "
                 "kernel takes %u", submit.nr_cmds, screen->max_reg_ops);
    } else {
-      if (psp2sgx_ioctl(screen, DRM_IOCTL_PSP2SGX_SUBMIT, &submit))
+      if (psp2sgx_ioctl(screen, DRM_IOCTL_PSP2SGX_SUBMIT, &submit)) {
          mesa_loge("psp2sgx: SUBMIT failed: %s", strerror(errno));
-      else
-         fd = submit.fence_fd;
+      } else {
+         submitted = true;
+         ctx->submit_seq++;
+         if (submit.flags & PSP2SGX_SUBMIT_FENCE_FD_OUT)
+            fd = submit.fence_fd;
+         else if (out_sync)
+            psp2sgx_last_syncobj(ctx, out_sync);
+      }
    }
-   psp2sgx_render_submitted(job, fd);
-   /* the job's chunks wait behind its fence; without one they are free again
-    * when the job goes (psp2sgx_job_destroy) */
-   if (fd >= 0) {
+   psp2sgx_render_submitted(job, fd, submitted ? out_sync : 0);
+   /* the job's chunks wait behind their BO dma_resv; without a submit they are
+    * free again when the job goes (psp2sgx_job_destroy) */
+   if (submitted) {
       for (unsigned a = 0; a < 2; a++) {
          util_dynarray_foreach(&job->chunks[a], struct psp2sgx_bo *, bo) {
-            struct psp2sgx_chunk c = { *bo, dup(fd) };
+            struct psp2sgx_chunk c = { *bo };
 
             util_dynarray_append_typed(&ctx->busy_chunks, struct psp2sgx_chunk, c);
          }

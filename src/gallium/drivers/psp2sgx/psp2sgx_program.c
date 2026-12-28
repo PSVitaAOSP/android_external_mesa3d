@@ -596,7 +596,7 @@ dump_variant(const struct psp2sgx_program *prog, const struct nir_shader *nir,
 
 /* A compiled variant's flat form: everything the draws and the upload read,
  * without the debug listing. Bump the version when the layout changes. */
-#define SHADER_CACHE_VERSION 13
+#define SHADER_CACHE_VERSION 14
 
 static void
 shader_serialize(struct blob *b, const struct sgx_shader *sh)
@@ -632,6 +632,7 @@ shader_serialize(struct blob *b, const struct sgx_shader *sh)
    blob_write_uint8(b, sh->atomics);
    blob_write_uint32(b, sh->attribs_read);
    blob_write_bytes(b, sh->attrib_pa, sizeof(sh->attrib_pa));
+   blob_write_bytes(b, sh->attrib_words_read, sizeof(sh->attrib_words_read));
    blob_write_uint8(b, sh->reads_vertex_id);
    blob_write_uint8(b, sh->reads_instance_id);
    blob_write_uint8(b, sh->sysval_pa);
@@ -720,6 +721,7 @@ shader_deserialize(const void *data, size_t size)
    sh->atomics = blob_read_uint8(&reader);
    sh->attribs_read = blob_read_uint32(&reader);
    blob_copy_bytes(&reader, sh->attrib_pa, sizeof(sh->attrib_pa));
+   blob_copy_bytes(&reader, sh->attrib_words_read, sizeof(sh->attrib_words_read));
    sh->reads_vertex_id = blob_read_uint8(&reader);
    sh->reads_instance_id = blob_read_uint8(&reader);
    sh->sysval_pa = blob_read_uint8(&reader);
@@ -1019,6 +1021,8 @@ psp2sgx_link_shader(struct pipe_context *pctx, void **handles)
    if (vs_prog->xfb_buffers || !fs_prog->tex_units ||
        !vs_prog->nir_blob || !fs_prog->nir_blob)
       return;
+   if (vs_prog->linked || fs_prog->linked)
+      return;
    if (_mesa_hash_table_num_entries(vs_prog->variants) != 0 ||
        _mesa_hash_table_num_entries(fs_prog->variants) != 0)
       return;
@@ -1028,6 +1032,10 @@ psp2sgx_link_shader(struct pipe_context *pctx, void **handles)
    nir_shader *fs = nir_deserialize(NULL, sgx_nir_options(), &reader);
    if (!fs)
       return;
+   if (fs->info.separate_shader) {
+      ralloc_free(fs);
+      return;
+   }
 
    uint32_t used_var_mask = 0;
    unsigned num_tc_vars = 0;
@@ -1124,7 +1132,7 @@ psp2sgx_link_shader(struct pipe_context *pctx, void **handles)
 
    blob_reader_init(&reader, vs_prog->nir_blob, vs_prog->nir_size);
    nir_shader *vs = nir_deserialize(NULL, sgx_nir_options(), &reader);
-   if (!vs || vs->xfb_info) {
+   if (!vs || vs->xfb_info || vs->info.separate_shader) {
       ralloc_free(vs);
       ralloc_free(fs);
       return;
@@ -1344,6 +1352,7 @@ psp2sgx_link_shader(struct pipe_context *pctx, void **handles)
    }
 
    if (changed) {
+      vs_prog->linked = fs_prog->linked = true;
       nir_opt_copy_prop(fs);
       nir_opt_algebraic(fs);
       nir_opt_dce(fs);

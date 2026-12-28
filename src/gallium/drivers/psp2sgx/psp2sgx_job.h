@@ -26,10 +26,9 @@ struct psp2sgx_arena {
    uint32_t offset;
 };
 
-/* A chunk of a context's arena pool: free, or held by a job until its fence */
+/* A chunk of a context's arena pool: free, or held by a submitted job's BO resv */
 struct psp2sgx_chunk {
    struct psp2sgx_bo *bo;
-   int fence;
 };
 
 /* One attribute's fetch: `words` 32-bit words per vertex from
@@ -249,8 +248,9 @@ struct psp2sgx_bo *psp2sgx_job_data_chunk(struct psp2sgx_job *job, uint32_t va);
 /* Adds a draw's programs and control stream blocks */
 bool psp2sgx_job_draw(struct psp2sgx_job *job, const struct psp2sgx_draw *d);
 
-/* Submits the job; returns its fence fd or -1 */
-int psp2sgx_job_submit(struct psp2sgx_context *ctx, struct psp2sgx_job *job);
+/* Submits the job; returns its fence fd when want_fence_fd is set (or fallback), else -1 */
+int psp2sgx_job_submit(struct psp2sgx_context *ctx, struct psp2sgx_job *job,
+                       bool want_fence_fd);
 
 /* The context's arena chunks, freed */
 void psp2sgx_job_chunks_fini(struct psp2sgx_context *ctx);

@@ -35,8 +35,8 @@ void psp2sgx_render_context_fini(struct psp2sgx_context *ctx);
  * (struct drm_psp2sgx_reg_op) */
 bool psp2sgx_render_emit(struct psp2sgx_job *job, struct util_dynarray *ops);
 
-/* After the submit: fence_fd (or -1) covers the scene memory the job used */
-void psp2sgx_render_submitted(struct psp2sgx_job *job, int fence_fd);
+/* After the submit: syncobj (or fence_fd fallback) covers the scene memory the job used */
+void psp2sgx_render_submitted(struct psp2sgx_job *job, int fence_fd, uint32_t syncobj);
 
 /*
  * The data master words, as the DDK computes them (dmscalc.c) for this

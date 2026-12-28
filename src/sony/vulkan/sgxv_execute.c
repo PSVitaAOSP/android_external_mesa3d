@@ -569,6 +569,8 @@ mark_buffer_gpu_written(struct sgxv_buffer *buf)
    if (!buf)
       return;
    buf->gpu_written = true;
+   if (buf->mem)
+      buf->mem->busy_checked_seq = 0;
    if (buf->mem && buf->vk.size > 0) {
       const uint64_t start = buf->offset;
       const uint64_t end = buf->offset + buf->vk.size;
@@ -907,11 +909,16 @@ prepare_draw(struct exec *x)
             ub->mem->gpu_write_start < ub->offset + ub->vk.size;
          if (ub->gpu_written || range_dirty) {
             if ((sgx->job && psp2sgx_job_uses_bo(sgx->job, ub->mem->bo, true)) ||
-                !psp2sgx_bo_wait(ub->mem->bo, PSP2SGX_BO_WAIT_READ, 0))
+                ub->mem->busy_checked_seq == sgx->submit_seq)
                continue;
+            if (!psp2sgx_bo_wait(ub->mem->bo, PSP2SGX_BO_WAIT_READ, 0)) {
+               ub->mem->busy_checked_seq = sgx->submit_seq;
+               continue;
+            }
             ub->gpu_written = false;
             ub->mem->gpu_write_start = 0;
             ub->mem->gpu_write_end = 0;
+            ub->mem->busy_checked_seq = 0;
          }
          ubo_mask |= 1u << u;
       }
@@ -1291,6 +1298,7 @@ update_buffer(struct exec *x, const struct vk_cmd_update_buffer *c)
       uint8_t *map = psp2sgx_bo_map(bo);
       if (map) {
          memcpy(map + buf->offset + c->dst_offset, c->data, c->data_size);
+         buf->gpu_written = false;
          sgx->dirty_sa[0] = sgx->dirty_sa[1] = true;
          return VK_SUCCESS;
       }

@@ -1241,8 +1241,8 @@ void Encoder::Mad16(Dst dst, Src src0, Src src1, Src src2) {
         {'d', 1}, {'p', 0}, {'s', skip_invalid ? 1u : 0u}, {'r', sw0 >> 2}, {'y', 0},
         {'c', 0}, {'b', s1ext}, {'a', s2ext}, {'w', sw2},
         {'i', sw1 >> 2}, {'n', 0}, {'e', mask}, {'m', 0}, {'o', 0}, {'k', s0b}, {'t', db},
-        {'f', s1b}, {'g', s2b}, {'h', DoubledNum(dst.reg, 6)}, {'z', sw1 & 3}, {'j', sw0 & 3},
-        {'l', DoubledNum(src0.reg, 6)}, {'q', DoubledNum(src1.reg, 6)}, {'u', DoubledNum(src2.reg, 6)},
+        {'f', s1b}, {'g', s2b}, {'h', DoubledNum(dst.reg, 7)}, {'z', sw1 & 3}, {'j', sw0 & 3},
+        {'l', DoubledNum(src0.reg, 7)}, {'q', DoubledNum(src1.reg, 7)}, {'u', DoubledNum(src2.reg, 7)},
     }), 43, 0, 0);
 }
 
@@ -1356,8 +1356,8 @@ void Encoder::Mad2(Dst dst, Src src0, Src src1, Src src2, Pred pred, bool nosche
         {'d', 0}, {'p', svpred}, {'s', skip_invalid ? 1u : 0u}, {'r', sw0 >> 2}, {'y', 0},
         {'c', src0.mod == Mod::Abs ? 1u : 0u}, {'b', s1ext}, {'a', s2ext}, {'w', sw2},
         {'i', sw1 >> 2}, {'n', 0}, {'e', dst.mask}, {'m', 0}, {'o', 0}, {'k', s0b}, {'t', db},
-        {'f', s1b}, {'g', s2b}, {'h', DoubledNum(dst.reg, 6)}, {'z', sw1 & 3}, {'j', sw0 & 3},
-        {'l', DoubledNum(src0.reg, 6)}, {'q', DoubledNum(src1.reg, 6)}, {'u', DoubledNum(src2.reg, 6)},
+        {'f', s1b}, {'g', s2b}, {'h', DoubledNum(dst.reg, 7)}, {'z', sw1 & 3}, {'j', sw0 & 3},
+        {'l', DoubledNum(src0.reg, 7)}, {'q', DoubledNum(src1.reg, 7)}, {'u', DoubledNum(src2.reg, 7)},
     }), 43, Reads(src0, dst.mask) | Reads(src1, dst.mask) | Reads(src2, dst.mask),
          Writes(dst, pred));
 }

@@ -525,6 +525,9 @@ struct sgx_key {
          uint8_t clip_dist_mask;
          /* true when the shader's tint uniform vec4 is in [0, 1] (safe for U8888 SOP2) */
          bool tint_unorm;
+         /* GL_SAMPLE_ALPHA_TO_COVERAGE on a multisampled target: runs per sample
+          * and discards samples whose color0.a falls below (sample_id + 0.5) / ns */
+         bool alpha_to_coverage;
       } fs;
    };
 };
@@ -616,6 +619,8 @@ struct sgx_shader {
    uint32_t attribs_read;
    /* vertex: packed even-aligned starting PA register per attribute slot */
    uint8_t attrib_pa[SGX_MAX_ATTRIBS];
+   /* vertex: max 32-bit words actually read per attribute slot (0 = full format) */
+   uint8_t attrib_words_read[SGX_MAX_ATTRIBS];
    /* vertex: the vertex PDS writes IR0 (the vertex) to pa[sysval_pa] and
     * IR1 (the instance) to pa[sysval_pa + 2] when the program reads them */
    bool reads_vertex_id, reads_instance_id;
@@ -778,6 +783,7 @@ bool sgx_nir_lower_fs_layer(struct nir_shader *s, unsigned layer);
 bool sgx_nir_lower_depth_clamp(struct nir_shader *s, bool clip_halfz);
 bool sgx_nir_lower_fs_clip_dist(struct nir_shader *s, uint8_t clip_dist_mask);
 bool sgx_nir_drop_samples(struct nir_shader *s, unsigned drop);
+bool sgx_nir_alpha_to_coverage(struct nir_shader *s, unsigned samples);
 unsigned sgx_gs_topo_vertices(unsigned topo);
 unsigned sgx_gs_slots(unsigned out_prim, unsigned max_vertices);
 int sgx_gs_static_prims(struct nir_shader *gs);

@@ -4,6 +4,7 @@
  */
 #include <stdio.h>
 #include <unistd.h>
+#include "drm-uapi/drm.h"
 
 #include "indices/u_primconvert.h"
 #include "util/u_blitter.h"
@@ -31,6 +32,23 @@ psp2sgx_last_fence(struct psp2sgx_context *ctx, int fd)
 
    ctx->base.screen->fence_reference(ctx->base.screen, &ctx->last_fence, NULL);
    ctx->last_fence = f;
+   ctx->last_syncobj_valid = false;
+}
+
+void
+psp2sgx_last_syncobj(struct psp2sgx_context *ctx, uint32_t syncobj)
+{
+   ctx->base.screen->fence_reference(ctx->base.screen, &ctx->last_fence, NULL);
+   ctx->last_syncobj = syncobj;
+   ctx->last_syncobj_valid = syncobj != 0;
+}
+
+uint32_t
+psp2sgx_next_syncobj(struct psp2sgx_context *ctx)
+{
+   if (!ctx->has_syncobjs)
+      return 0;
+   return ctx->syncobjs[ctx->syncobj_next++ & (PSP2SGX_SYNCOBJ_RING - 1)];
 }
 
 void
@@ -42,7 +60,7 @@ psp2sgx_flush(struct psp2sgx_context *ctx, struct pipe_fence_handle **fence)
    ctx->job = NULL;
    if (job) {
       psp2sgx_trace_begin("psp2sgx flush");
-      fd = psp2sgx_job_submit(ctx, job);
+      fd = psp2sgx_job_submit(ctx, job, fence != NULL);
       psp2sgx_job_destroy(job);
       psp2sgx_trace_end();
       if (fd >= 0)
@@ -50,6 +68,17 @@ psp2sgx_flush(struct psp2sgx_context *ctx, struct pipe_fence_handle **fence)
    }
    if (fence) {
       /* nothing new: the last job's fence covers everything submitted */
+      if (!ctx->last_fence && ctx->last_syncobj_valid) {
+         struct drm_syncobj_handle exp = {
+            .handle = ctx->last_syncobj,
+            .flags = DRM_SYNCOBJ_HANDLE_TO_FD_FLAGS_EXPORT_SYNC_FILE,
+            .fd = -1,
+         };
+         if (!psp2sgx_ioctl(ctx->screen, DRM_IOCTL_SYNCOBJ_HANDLE_TO_FD, &exp) && exp.fd >= 0)
+            psp2sgx_last_fence(ctx, exp.fd);
+         else
+            ctx->last_syncobj_valid = false;
+      }
       if (ctx->last_fence)
          ctx->base.screen->fence_reference(ctx->base.screen, fence,
                                            ctx->last_fence);
@@ -118,6 +147,14 @@ context_destroy(struct pipe_context *pctx)
       u_upload_destroy(ctx->uploader);
    if (ctx->last_fence)
       pctx->screen->fence_reference(pctx->screen, &ctx->last_fence, NULL);
+   if (ctx->has_syncobjs) {
+      for (i = 0; i < PSP2SGX_SYNCOBJ_RING; i++) {
+         if (ctx->syncobjs[i]) {
+            struct drm_syncobj_destroy d = { .handle = ctx->syncobjs[i] };
+            psp2sgx_ioctl(ctx->screen, DRM_IOCTL_SYNCOBJ_DESTROY, &d);
+         }
+      }
+   }
    if (ctx->vis_bo)
       psp2sgx_bo_unreference(&ctx->vis_bo);
    if (ctx->scratch_bo)
@@ -168,6 +205,21 @@ psp2sgx_context_create(struct pipe_screen *pscreen, void *priv, unsigned flags)
    pctx->priv = priv;
    ctx->screen = screen;
    ctx->in_fence_fd = -1;
+   ctx->submit_seq = 1;
+   ctx->has_syncobjs = true;
+   for (unsigned s = 0; s < PSP2SGX_SYNCOBJ_RING; s++) {
+      struct drm_syncobj_create c = { 0 };
+      if (psp2sgx_ioctl(screen, DRM_IOCTL_SYNCOBJ_CREATE, &c) || !c.handle) {
+         for (unsigned j = 0; j < s; j++) {
+            struct drm_syncobj_destroy d = { .handle = ctx->syncobjs[j] };
+            psp2sgx_ioctl(screen, DRM_IOCTL_SYNCOBJ_DESTROY, &d);
+            ctx->syncobjs[j] = 0;
+         }
+         ctx->has_syncobjs = false;
+         break;
+      }
+      ctx->syncobjs[s] = c.handle;
+   }
    ctx->robust = flags & PIPE_CONTEXT_ROBUST_BUFFER_ACCESS;
    ctx->base.get_device_reset_status = get_device_reset_status;
    ctx->sample_mask = ~0u;

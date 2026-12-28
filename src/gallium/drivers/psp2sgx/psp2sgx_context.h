@@ -114,6 +114,10 @@ struct psp2sgx_program {
    /* true if nir_blob was already run through sgx_nir_prepare*(); false when
     * raw NIR was kept so disk-cache hits skip sgx_nir_prepare(). */
    bool nir_prepared;
+   /* true once psp2sgx_link_shader() has linked/mutated this program's nir_blob
+    * so a shader object shared across multiple glLinkProgram() calls is not
+    * mutated a second time in place. */
+   bool linked;
    uint8_t tess_prim, tess_spacing;
    bool tess_cw, tess_points;
 };
@@ -355,8 +359,15 @@ struct psp2sgx_context {
    const struct pipe_scissor_state *clear_rect;
    /* a fence the next job waits for, from fence_server_sync */
    int in_fence_fd;
-   /* the last submitted job's fence */
+   /* the last submitted job's fence (or persistent DRM syncobj ring) */
    struct pipe_fence_handle *last_fence;
+#define PSP2SGX_SYNCOBJ_RING 32
+   uint32_t syncobjs[PSP2SGX_SYNCOBJ_RING];
+   unsigned syncobj_next;
+   bool has_syncobjs;
+   uint32_t last_syncobj;
+   bool last_syncobj_valid;
+   uint64_t submit_seq;         /* monotonic submit counter (starts at 1) */
    /* optional external variant binary cache (used by sgxv VkPipelineCache) */
    void *(*variant_cache_get)(void *cookie, const uint8_t key[20], size_t *size);
    void (*variant_cache_put)(void *cookie, const uint8_t key[20], const void *data, size_t size);
@@ -447,6 +458,8 @@ bool psp2sgx_tess_count(struct psp2sgx_context *ctx, const uint32_t u[8], struct
  * nothing rasterized, no vertex attribute */
 bool psp2sgx_dispatch_statics(struct psp2sgx_context *ctx);
 void psp2sgx_last_fence(struct psp2sgx_context *ctx, int fd);
+void psp2sgx_last_syncobj(struct psp2sgx_context *ctx, uint32_t syncobj);
+uint32_t psp2sgx_next_syncobj(struct psp2sgx_context *ctx);
 void psp2sgx_flush(struct psp2sgx_context *ctx,
                    struct pipe_fence_handle **fence);
 /* The layer of a layered framebuffer the next render covers: the current one submitted

@@ -970,6 +970,7 @@ private:
     void CoalesceOutputs();
     void CoalesceVirtualMoves(bool liveness_valid = false);
     void FoldOutputCopy();
+    void HoistSample2D();
     void SinkSampleWaits();
     bool ResultsIntoInternal();
     void TwoWideChains();
@@ -4490,6 +4491,139 @@ void Lowering::CoalesceOutputs() {
     }
 }
 
+void Lowering::HoistSample2D() {
+    // Hoist Sample2D and Lda32 earlier within each basic block past independent ALU
+    // so texture/memory latency overlaps more arithmetic before Wdf. Only land at
+    // positions where internal_live_before == 0 because Sample2D/Lda32 can deschedule
+    // and clobber Bank::Internal registers.
+    if (insts.size() < 3) {
+        return;
+    }
+    auto compute_internal_live = [&](std::vector<uint16_t>& live_after) {
+        live_after.assign(insts.size(), 0);
+        uint16_t live = 0;
+        RefList scratch;
+        for (std::size_t m = insts.size(); m-- > 0;) {
+            live_after[m] = live;
+            Inst& inst = insts[m];
+            if (IsBarrier(inst)) {
+                live = 0;
+                continue;
+            }
+            if (inst.pred == Pred::None) {
+                const uint8_t lanes = InternalWriteLanes(inst);
+                Refs(inst, scratch);
+                for (const Ref& r : scratch) {
+                    if (r.def && r.reg->bank == Bank::Internal) {
+                        live = static_cast<uint16_t>(live & ~(lanes << (r.reg->n * 4)));
+                    }
+                }
+            }
+            ForEachRead(inst, scratch, [&](const Reg& r, uint8_t lanes) {
+                if (r.bank == Bank::Internal) {
+                    live = static_cast<uint16_t>(live | (lanes & 0xf) << (r.n * 4));
+                }
+            });
+        }
+    };
+    std::vector<uint16_t> internal_live_after;
+    compute_internal_live(internal_live_after);
+    RefList refs;
+    for (std::size_t i = 1; i < insts.size(); i++) {
+        const Inst& p = insts[i];
+        if ((p.op != Op::Sample2D && p.op != Op::Lda32) || p.sync || p.pred != Pred::None) {
+            continue;
+        }
+        const uint8_t drc = p.op == Op::Sample2D ? p.u[1] : p.u[2];
+        std::vector<std::pair<Bank, uint16_t>> dst_regs, src_regs;
+        auto push_range = [](std::vector<std::pair<Bank, uint16_t>>& vec, Reg r, unsigned cnt) {
+            if (r.bank == Bank::Temp || r.bank == Bank::PrimAttr || r.bank == Bank::Output) {
+                for (unsigned k = 0; k < cnt; k++) {
+                    vec.push_back({r.bank, static_cast<uint16_t>(r.n + k)});
+                }
+            }
+        };
+        if (p.op == Op::Sample2D) {
+            push_range(dst_regs, Map(p.reg[0]), (p.ctl == 2) ? 2 : 4);
+            push_range(src_regs, Map(p.reg[1]), 4);
+            if (p.b[0]) {
+                push_range(src_regs, Map(p.src[0].reg), 4);
+            }
+            if (p.reg_state) {
+                push_range(src_regs, Map(p.xreg[0]), 4);
+            }
+        } else {
+            push_range(dst_regs, Map(p.reg[0]), p.u[1] ? p.u[1] : 4);
+            push_range(src_regs, Map(p.reg[1]), 1);
+            if (p.b[0]) {
+                push_range(src_regs, Map(p.src[0].reg), 1);
+            }
+        }
+        auto overlaps = [&](const std::vector<std::pair<Bank, uint16_t>>& vec, Reg r,
+                            uint16_t nwords) {
+            r = Map(r);
+            if (r.bank != Bank::Temp && r.bank != Bank::PrimAttr && r.bank != Bank::Output) {
+                return false;
+            }
+            for (const auto& wr : vec) {
+                if (wr.first == r.bank && wr.second >= r.n && wr.second < r.n + nwords) {
+                    return true;
+                }
+            }
+            return false;
+        };
+        auto blocks_hoist = [&](const Inst& inst) {
+            if (inst.sync || IsBarrier(inst) || inst.op == Op::KillUnlessP1 ||
+                inst.op == Op::DepthF || inst.op == Op::NopAfterKill ||
+                inst.op == Op::EndVertex || inst.op == Op::EndSecondary) {
+                return true;
+            }
+            if (inst.op == Op::Wdf || inst.op == Op::WdfVertex) {
+                if (inst.u[0] == drc) {
+                    return true;
+                }
+            } else if (inst.op == Op::Sample2D) {
+                if (inst.u[1] == drc) {
+                    return true;
+                }
+            } else if (inst.op == Op::Lda32) {
+                if (inst.u[2] == drc) {
+                    return true;
+                }
+            }
+            Refs(const_cast<Inst&>(inst), refs);
+            for (const Ref& r : refs) {
+                const uint16_t nwords =
+                    (inst.op == Op::Lda32 && r.def && inst.u[1] > 4) ? inst.u[1] : 4u;
+                // Any write to our sources blocks hoisting (RAW).
+                if (r.def && overlaps(src_regs, *r.reg, nwords)) {
+                    return true;
+                }
+                // Any read or write of our destination blocks hoisting (WAR / WAW).
+                if (overlaps(dst_regs, *r.reg, nwords)) {
+                    return true;
+                }
+            }
+            return false;
+        };
+        std::size_t best_k = i;
+        for (std::size_t k = i; k-- > 0;) {
+            if (blocks_hoist(insts[k])) {
+                break;
+            }
+            if (k == 0 || internal_live_after[k - 1] == 0) {
+                best_k = k;
+            }
+        }
+        if (best_k < i) {
+            Inst moved = insts[i];
+            insts.erase(insts.begin() + static_cast<std::ptrdiff_t>(i));
+            insts.insert(insts.begin() + static_cast<std::ptrdiff_t>(best_k), moved);
+            compute_internal_live(internal_live_after);
+        }
+    }
+}
+
 void Lowering::SinkSampleWaits() {
     // 1. Dual-DRC coloring: within each basic block, alternate drc0/drc1 across
     //    pure Sample2D/Lda32 wait groups so independent texture/memory fetches
@@ -4647,13 +4781,14 @@ void Lowering::SinkSampleWaits() {
         if (dst_regs.empty() || has_other_mem) {
             continue;
         }
-        auto overlaps = [&](const std::vector<std::pair<Bank, uint16_t>>& vec, Reg r) {
+        auto overlaps = [&](const std::vector<std::pair<Bank, uint16_t>>& vec, Reg r,
+                            uint16_t nwords = 4) {
             r = Map(r);
             if (r.bank != Bank::Temp && r.bank != Bank::PrimAttr && r.bank != Bank::Output) {
                 return false;
             }
             for (const auto& wr : vec) {
-                if (wr.first == r.bank && wr.second >= r.n && wr.second < r.n + 4) {
+                if (wr.first == r.bank && wr.second >= r.n && wr.second < r.n + nwords) {
                     return true;
                 }
             }
@@ -4682,12 +4817,14 @@ void Lowering::SinkSampleWaits() {
             }
             Refs(const_cast<Inst&>(inst), refs);
             for (const Ref& r : refs) {
+                const uint16_t nwords =
+                    (inst.op == Op::Lda32 && r.def && inst.u[1] > 4) ? inst.u[1] : 4u;
                 // Any read or write to a sampled/loaded destination blocks sinking (RAW/WAW).
-                if (overlaps(dst_regs, *r.reg)) {
+                if (overlaps(dst_regs, *r.reg, nwords)) {
                     return true;
                 }
                 // Any write to a register asynchronously read by Sample2D/Lda32 blocks sinking (WAR).
-                if (r.def && overlaps(src_regs, *r.reg)) {
+                if (r.def && overlaps(src_regs, *r.reg, nwords)) {
                     return true;
                 }
             }
@@ -9071,15 +9208,28 @@ void Lowering::Encode(Encoder& e, LowerResult& result) {
             }
             return false;
         };
-        // Pass 1: Retarget one of two adjacent Temp-writing dual-eligible F32 ops to i0
-        // when its sole remaining consumer is the immediately following 1-word instruction.
+        // Pass 1: Retarget one of two adjacent Temp-writing dual-eligible F32 ops to
+        // a free internal register (i0..i2) when its sole remaining consumer is the
+        // immediately following 1-word instruction and no internal register stays live past n+2.
         {
             bool retargeted_any = false;
             auto is_retargetable_producer = [](Op op) {
-                return op == Op::Vec || op == Op::MoveInternal || op == Op::Comp;
+                return op == Op::Vec || op == Op::MoveInternal || op == Op::Comp ||
+                       op == Op::Mad2;
             };
             auto is_retargetable_consumer = [](Op op) {
-                return op == Op::Vec || op == Op::MoveInternal || op == Op::Comp;
+                return op == Op::Vec || op == Op::MoveInternal || op == Op::Comp ||
+                       op == Op::Mad2;
+            };
+            auto touches_ireg = [&](const Inst& ia, uint8_t ireg) {
+                Refs(const_cast<Inst&>(ia), r1);
+                for (const Ref& x : r1) {
+                    const Reg mr = Map(*x.reg);
+                    if (mr.bank == Bank::Internal && mr.n == ireg) {
+                        return true;
+                    }
+                }
+                return false;
             };
             auto can_guard_prev = [&](const Inst& prev) {
                 return !is_sched_barrier(prev) || (prev.op == Op::Nop && !prev.sync);
@@ -9092,12 +9242,22 @@ void Lowering::Encode(Encoder& e, LowerResult& result) {
                 if (skip_auto && (skip[n] != skip[n + 1] || skip[n] != skip[n + 2])) {
                     continue;
                 }
-                if (internal_live_after[n] != 0 || internal_live_after[n + 1] != 0 ||
-                    internal_live_after[n + 2] != 0) {
+                if (internal_live_after[n + 2] != 0) {
                     continue;
                 }
-                if (touches_internal(insts[n]) || touches_internal(insts[n + 1]) ||
-                    touches_internal(insts[n + 2])) {
+                const uint16_t busy_live =
+                    static_cast<uint16_t>(internal_live_after[n] | internal_live_after[n + 1]);
+                uint8_t free_ireg = 0xff;
+                for (uint8_t cand_i = 0; cand_i < 3; cand_i++) {
+                    if ((busy_live & (0xfu << (cand_i * 4))) == 0 &&
+                        !touches_ireg(insts[n], cand_i) &&
+                        !touches_ireg(insts[n + 1], cand_i) &&
+                        !touches_ireg(insts[n + 2], cand_i)) {
+                        free_ireg = cand_i;
+                        break;
+                    }
+                }
+                if (free_ireg == 0xff) {
                     continue;
                 }
                 Inst& c = insts[n + 2];
@@ -9128,7 +9288,7 @@ void Lowering::Encode(Encoder& e, LowerResult& result) {
                         continue;
                     }
                     DualOp dt_i0 = dt;
-                    dt_i0.dst.reg = Reg::I(0);
+                    dt_i0.dst.reg = Reg::I(free_ireg);
                     if (!e.CanDual(side == 0 ? dt_i0 : other, side == 0 ? other : dt_i0)) {
                         continue;
                     }
@@ -9189,6 +9349,7 @@ void Lowering::Encode(Encoder& e, LowerResult& result) {
                             }
                         }
                     }
+                    bool hit_end = true;
                     for (std::size_t m = n + 3; m < insts.size() && alive != 0; m++) {
                         const Inst& f = insts[m];
                         if (f.op == Op::EndVertex || f.op == Op::EndSecondary) {
@@ -9197,6 +9358,7 @@ void Lowering::Encode(Encoder& e, LowerResult& result) {
                         }
                         if (f.op == Op::Br || f.op == Op::Label || f.op == Op::PhaseStart ||
                             f.op == Op::Phas || f.op == Op::ParallelCopy) {
+                            hit_end = false;
                             break;
                         }
                         bool read_hit = false;
@@ -9213,9 +9375,14 @@ void Lowering::Encode(Encoder& e, LowerResult& result) {
                             }
                         });
                         if (read_hit) {
+                            hit_end = false;
                             break;
                         }
                         if (f.pred == Pred::None) {
+                            if ((f.op == Op::Vec16 && f.u[1] != 0) ||
+                                (f.op == Op::PackF16 && f.dst.mask != 0xf)) {
+                                continue;
+                            }
                             Refs(const_cast<Inst&>(f), r2);
                             for (const Ref& x : r2) {
                                 if (!x.def) {
@@ -9235,19 +9402,24 @@ void Lowering::Encode(Encoder& e, LowerResult& result) {
                             }
                         }
                     }
+                    if (hit_end) {
+                        alive = 0;
+                    }
                     if (alive != 0) {
                         continue;
                     }
-                    // Retarget T -> i0 and rewrite C's source(s) to i0.
-                    t.dst.reg = Reg::I(0);
+                    // Retarget T -> i[free_ireg] and rewrite C's source(s) to i[free_ireg].
+                    t.dst.reg = Reg::I(free_ireg);
                     for (unsigned k = 0; k < c_nsrc; k++) {
                         const Reg sr = Map(c.src[k].reg);
                         if (sr.bank == Bank::Temp && sr.n == tn) {
-                            c.src[k].reg = Reg::I(0);
+                            c.src[k].reg = Reg::I(free_ireg);
                         }
                     }
-                    internal_live_after[n] = tm;
-                    internal_live_after[n + 1] = tm;
+                    internal_live_after[n] = static_cast<uint16_t>(
+                        internal_live_after[n] | (tm << (free_ireg * 4)));
+                    internal_live_after[n + 1] = static_cast<uint16_t>(
+                        internal_live_after[n + 1] | (tm << (free_ireg * 4)));
                     retargeted_any = true;
                     done = true;
                     n += 2;
@@ -9950,6 +10122,7 @@ LowerResult Lowering::Run(Encoder& e, int level) {
       }
         if (level >= 2) {
             FoldOutputCopy();
+            HoistSample2D();
             SinkSampleWaits();
         }
         return hoisted;

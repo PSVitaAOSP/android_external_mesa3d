@@ -40,7 +40,7 @@ struct psp2sgx_resource {
     * stencil a plane of bytes at stencil_offset, rows of
     * stencil_stride, as the ISP's separate stencil loads and stores it
     * (libgxm's DF32_S8); 0 for the other formats */
-   uint32_t stencil_offset, stencil_stride;
+   uint32_t stencil_offset, stencil_stride, stencil_layer_size;
    uint32_t plane_size;
    /* a multisampled colour texture that keeps its samples (ES 3.1's texture
     * multisample; a renderbuffer does not, psp2sgx_resource.c): level 0 is width0 x sx by height0 x sy texels

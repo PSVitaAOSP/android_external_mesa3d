@@ -455,13 +455,11 @@ psp2sgx_is_format_supported(struct pipe_screen *pscreen,
    if (sample_count > 1 || storage_sample_count > 1) {
       const struct psp2sgx_rt_format *rt = psp2sgx_rt_format(format);
 
-      /* a 2D array's layers each keep their samples, as a 2D texture's level 0 (colour
-       * only: no depth buffer has layers) */
+      /* a 2D array's layers each keep their samples, as a 2D texture's level 0 */
       if (sample_count != 4 ||
           (storage_sample_count && storage_sample_count != sample_count) ||
           (target != PIPE_TEXTURE_2D && target != PIPE_TEXTURE_RECT &&
-           !(target == PIPE_TEXTURE_2D_ARRAY && !(usage & PIPE_BIND_DEPTH_STENCIL) &&
-             !util_format_is_depth_or_stencil(format))) ||
+           target != PIPE_TEXTURE_2D_ARRAY) ||
           (usage & ~(PIPE_BIND_RENDER_TARGET | PIPE_BIND_DEPTH_STENCIL | PIPE_BIND_SAMPLER_VIEW)))
          return false;
       if ((usage & PIPE_BIND_RENDER_TARGET) && (!rt || !rt->pbe || rt->word))

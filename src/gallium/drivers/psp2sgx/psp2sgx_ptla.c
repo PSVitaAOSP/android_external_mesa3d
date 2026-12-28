@@ -121,21 +121,27 @@ blit(struct psp2sgx_context *ctx, unsigned format, uint32_t flags,
                 dst->bo->size, dst->offset, dst->stride, dst->layout, dx, dy, words[0],
                 words[1], words[2], words[3], words[4], words[5], words[6], words[7],
                 words[8]);
+   uint32_t out_sync = psp2sgx_next_syncobj(ctx);
    memset(&submit, 0, sizeof(submit));
    submit.bos = (uintptr_t)bos;
    submit.nr_bos = dst->bo == src->bo ? 1 : 2;
    submit.cmds = (uintptr_t)words;
    submit.nr_cmds = sizeof(words) / sizeof(words[0]);
    submit.type = PSP2SGX_JOB_TRANSFER;
-   submit.flags = PSP2SGX_SUBMIT_FENCE_FD_OUT;
+   submit.flags = out_sync ? 0 : PSP2SGX_SUBMIT_FENCE_FD_OUT;
+   submit.out_sync = out_sync;
    submit.fence_fd = -1;
    if (psp2sgx_ioctl(ctx->screen, DRM_IOCTL_PSP2SGX_SUBMIT, &submit)) {
       mesa_loge("psp2sgx: 2D blit to %ux%u refused: %s", w, h, strerror(errno));
       return false;
    }
    /* a flush after it hands out a fence that waits for it too */
+   ctx->submit_seq++;
    dst->bo->gpu_written = true;
-   psp2sgx_last_fence(ctx, submit.fence_fd);
+   if (out_sync)
+      psp2sgx_last_syncobj(ctx, out_sync);
+   else
+      psp2sgx_last_fence(ctx, submit.fence_fd);
    return true;
 }
 

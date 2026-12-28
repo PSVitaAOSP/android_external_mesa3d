@@ -6293,6 +6293,70 @@ sgx_nir_drop_samples(nir_shader *s, unsigned drop)
    return nir_progress(true, impl, nir_metadata_none);
 }
 
+/* GL_SAMPLE_ALPHA_TO_COVERAGE on a multisampled target run per sample:
+ * discard each sample whose color0 alpha is below (sample_id + 0.5) / samples. */
+bool
+sgx_nir_alpha_to_coverage(nir_shader *s, unsigned samples)
+{
+   if (samples <= 1)
+      return false;
+
+   uint64_t color0_drv_mask = 0;
+   nir_foreach_shader_out_variable(var, s) {
+      if ((var->data.location == FRAG_RESULT_COLOR ||
+           var->data.location == FRAG_RESULT_DATA0) &&
+          var->data.driver_location < 64)
+         color0_drv_mask |= 1ull << var->data.driver_location;
+   }
+
+   nir_function_impl *impl = nir_shader_get_entrypoint(s);
+   nir_builder b = nir_builder_create(impl);
+   bool progress = false;
+
+   nir_foreach_block(block, impl) {
+      nir_foreach_instr_safe(instr, block) {
+         if (instr->type != nir_instr_type_intrinsic)
+            continue;
+         nir_intrinsic_instr *in = nir_instr_as_intrinsic(instr);
+         if (in->intrinsic != nir_intrinsic_store_output)
+            continue;
+         const gl_frag_result loc =
+            (gl_frag_result)nir_intrinsic_io_semantics(in).location;
+         const unsigned base = nir_intrinsic_base(in);
+         const bool is_color0 =
+            loc == FRAG_RESULT_COLOR || loc == FRAG_RESULT_DATA0 ||
+            (base < 64 && (color0_drv_mask & (1ull << base)) &&
+             nir_src_is_const(in->src[1]) && nir_src_as_uint(in->src[1]) == 0);
+         if (!is_color0)
+            continue;
+         const unsigned comp = nir_intrinsic_component(in);
+         const unsigned wmask = nir_intrinsic_write_mask(in);
+         if (comp > 3 || comp + in->num_components <= 3)
+            continue;
+         const unsigned alpha_ch = 3u - comp;
+         if (!(wmask & (1u << alpha_ch)))
+            continue;
+
+         b.cursor = nir_before_instr(instr);
+         nir_def *a = nir_channel(&b, in->src[0].ssa, alpha_ch);
+         if (a->bit_size == 16)
+            a = nir_f2f32(&b, a);
+         else if (a->bit_size != 32)
+            continue;
+         nir_def *sid = nir_i2f32(&b, nir_load_sample_id(&b));
+         nir_def *thr = nir_fmul_imm(&b, nir_fadd_imm(&b, sid, 0.5f),
+                                     1.0f / (float)samples);
+         nir_demote_if(&b, nir_inot(&b, nir_fge(&b, a, thr)));
+         progress = true;
+      }
+   }
+   if (progress) {
+      s->info.fs.uses_discard = true;
+      return nir_progress(true, impl, nir_metadata_none);
+   }
+   return false;
+}
+
 /* gl_Layer in a pixel program: the layer the render covers (sgx_key fs.layer), no varying */
 static bool
 lower_fs_layer_instr(nir_builder *b, nir_intrinsic_instr *in, void *data)

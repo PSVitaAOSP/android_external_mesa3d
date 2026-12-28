@@ -533,14 +533,16 @@ fs_key(struct psp2sgx_context *ctx, struct sgx_key *key)
                           ctx->framebuffer.samples;
 
       const unsigned drop = ns > 1 ? ~ctx->sample_mask & ((1u << ns) - 1) : 0;
+      const bool a2c = ns > 1 && ctx->blend->alpha_to_coverage;
       /* a texture keeping its samples is stored at pixel rate, each covered sample, but
        * for a blend, a colour mask or a read of the target: each sample's own texel */
       const bool kept_per_sample = key->fs.rt_samples &&
                                    (key->fs.blend_enable || key->fs.colormask != 0xf ||
                                     ctx->fs->reads_target);
 
+      key->fs.alpha_to_coverage = a2c;
       if (ns > 1 && (ctx->min_samples > 1 || ctx->fs->sample_shading ||
-                     (drop && !key->fs.rt_samples) || kept_per_sample))
+                     drop || a2c || kept_per_sample))
          key->fs.sample_rate = (uint8_t)ns;
       else if (ns > 1 && (ctx->fs->reads_sample_pos || ctx->fs->reads_sample_mask))
          key->fs.pos_samples = (uint8_t)ns;
@@ -1410,8 +1412,11 @@ prepare_fetch(struct psp2sgx_context *ctx, struct psp2sgx_job *job,
       f->pa = vs->attrib_pa[a];
       /* an 8- or 16-bit format's whole words, the program taking its channels apart (the DMA
        * reads at any byte address; the up to 3 bytes past the element are in the buffer's
-       * PSP2SGX_INDEX_FETCH_SLACK) */
-      f->words = (uint8_t)DIV_ROUND_UP(util_format_get_blocksize(e->src_format), 4);
+       * PSP2SGX_INDEX_FETCH_SLACK); strip trailing unused 32-bit words the VS never reads */
+      uint8_t words = (uint8_t)DIV_ROUND_UP(util_format_get_blocksize(e->src_format), 4);
+      if (vs->attrib_words_read[a] > 0 && vs->attrib_words_read[a] < words)
+         words = vs->attrib_words_read[a];
+      f->words = words;
       psp2sgx_job_add_bo_ta(job, rsc->bo, false);
    }
    return true;

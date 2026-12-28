@@ -379,10 +379,14 @@ psp2sgx_texture_words(struct pipe_sampler_view *pview,
 
    if (pview->format == PIPE_FORMAT_X32_S8X24_UINT) {
       /* Z32F_S8's stencil: level 0's plane of bytes, a sample each (psp2sgx_resource.c) */
-      assert(rsc->stencil_offset && first == 0 && rsc->base.nr_samples <= 1);
-      ok = plane_words(rsc->bo->gpu_va + rsc->stencil_offset,
-                       rsc->stencil_stride, 1, fmt, rsc->base.width0, rsc->base.height0, 1, w0,
-                       words);
+      unsigned w = rsc->base.width0, h = rsc->base.height0;
+
+      assert(rsc->stencil_offset && first == 0);
+      if (rsc->base.nr_samples > 1)
+         psp2sgx_resource_texels(rsc, &w, &h);
+      ok = plane_words(rsc->bo->gpu_va + rsc->stencil_offset +
+                       pview->u.tex.first_layer * rsc->stencil_layer_size,
+                       rsc->stencil_stride, 1, fmt, w, h, 1, w0, words);
    } else if (rsc->blocks) {
       ok = blocks_words(rsc, fmt, first, hi + 1, w0, words);
    } else if (rsc->twiddled) {

@@ -153,7 +153,8 @@ layout(struct psp2sgx_resource *rsc)
        * holds every sample, its rows and tiles in samples: 2x twice the
        * rows, 4x twice the rows and columns (libgxm's depth surfaces;
        * the DDK's GLES2 doubles ZLSEXTENT for 4x) */
-      assert(prsc->target == PIPE_TEXTURE_2D || prsc->target == PIPE_TEXTURE_RECT);
+      assert(prsc->target == PIPE_TEXTURE_2D || prsc->target == PIPE_TEXTURE_RECT ||
+             prsc->target == PIPE_TEXTURE_2D_ARRAY);
       /* whole pixel tiles, then their samples: the ISP stores a pixel tile's every sample tile
        * (4x: 64x64 samples), so a 32x16 4x target takes 64 sample rows, not 32 (libgxm's
        * samples size depth surfaces so: the tile-aligned pixels times the samples) */
@@ -226,7 +227,9 @@ psp2sgx_zs_target_ok(const struct pipe_surface *zs)
 {
    const struct psp2sgx_resource *rsc = psp2sgx_resource(zs->texture);
 
-   return zs->level == 0 && zs->first_layer == 0 && rsc->stride[0] % (32u * rsc->cpp) == 0 &&
+   return zs->level == 0 &&
+          (zs->first_layer == 0 || rsc->base.target == PIPE_TEXTURE_2D_ARRAY) &&
+          rsc->stride[0] % (32u * rsc->cpp) == 0 &&
           (rsc->base.last_level == 0 || rsc->base.height0 % 32 == 0);
 }
 
@@ -288,7 +291,8 @@ resource_layout(struct pipe_screen *pscreen, const struct pipe_resource *templ, 
       if (prsc->bind & PIPE_BIND_RENDER_TARGET)
          size += 16;
       if (prsc->format == PIPE_FORMAT_Z32_FLOAT_S8X24_UINT &&
-          (prsc->target == PIPE_TEXTURE_2D || prsc->target == PIPE_TEXTURE_RECT)) {
+          (prsc->target == PIPE_TEXTURE_2D || prsc->target == PIPE_TEXTURE_RECT ||
+           prsc->target == PIPE_TEXTURE_2D_ARRAY)) {
          unsigned sx, sy;
 
          /* level 0's stencil, a byte a sample in rows of whole tiles (the
@@ -296,8 +300,11 @@ resource_layout(struct pipe_screen *pscreen, const struct pipe_resource *templ, 
          psp2sgx_sample_grid(prsc->nr_samples, &sx, &sy);
          rsc->stencil_offset = align(size, 4096);
          rsc->stencil_stride = align(prsc->width0, 32) * sx;
+         rsc->stencil_layer_size =
+            align(rsc->stencil_stride * align(prsc->height0, 32) * sy, 4096);
          size = rsc->stencil_offset +
-                align(rsc->stencil_stride * align(prsc->height0, 32) * sy, 4096);
+                rsc->stencil_layer_size *
+                (prsc->target == PIPE_TEXTURE_2D_ARRAY ? prsc->array_size : 1u);
       }
    }
    if (screen->debug & PSP2SGX_DEBUG_BO)
@@ -796,8 +803,10 @@ zs_texel(struct psp2sgx_resource *rsc, const struct pipe_transfer *ptr, uint8_t 
    const unsigned px = ptr->box.x + x, py = ptr->box.y + y, pz = ptr->box.z + z;
    uint8_t *d = map + rsc->offset[ptr->level] + pz * rsc->slice_size[ptr->level] +
                 py * rsc->stride[ptr->level] + px * 4;
-   uint8_t *st = rsc->stencil_offset && ptr->level == 0 && pz == 0 ?
-                 map + rsc->stencil_offset + py * rsc->stencil_stride + px : NULL;
+   uint8_t *st = rsc->stencil_offset && ptr->level == 0 &&
+                 (pz == 0 || rsc->base.target == PIPE_TEXTURE_2D_ARRAY) ?
+                 map + rsc->stencil_offset + pz * rsc->stencil_layer_size +
+                 py * rsc->stencil_stride + px : NULL;
 
    if (to_planes) {
       memcpy(d, t, 4);
