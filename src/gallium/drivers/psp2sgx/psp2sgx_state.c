@@ -25,6 +25,9 @@
  */
 #include <assert.h>
 #include <string.h>
+#ifdef __ARM_NEON
+#include <arm_neon.h>
+#endif
 
 #include "util/u_framebuffer.h"
 #include "util/u_helpers.h"
@@ -418,10 +421,14 @@ psp2sgx_texture_words(struct pipe_sampler_view *pview,
 
    if (sv->cached_valid && sv->cached_sampler_id == sid && rsc->bo &&
        sv->cached_bo_handle == rsc->bo->handle && sv->cached_bo_va == rsc->bo->gpu_va) {
+#ifdef __ARM_NEON
+      vst1q_u32(words, vld1q_u32(sv->cached_words));
+#else
       words[0] = sv->cached_words[0];
       words[1] = sv->cached_words[1];
       words[2] = sv->cached_words[2];
       words[3] = sv->cached_words[3];
+#endif
       return true;
    }
    const struct psp2sgx_texture_format *fmt =

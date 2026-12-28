@@ -704,6 +704,20 @@ mark_buffer_gpu_written(struct sgxv_buffer *buf)
    }
 }
 
+static VkShaderStageFlagBits
+sgxv_vk_stage(mesa_shader_stage s)
+{
+   switch (s) {
+   case MESA_SHADER_VERTEX:    return VK_SHADER_STAGE_VERTEX_BIT;
+   case MESA_SHADER_TESS_CTRL: return VK_SHADER_STAGE_TESSELLATION_CONTROL_BIT;
+   case MESA_SHADER_TESS_EVAL: return VK_SHADER_STAGE_TESSELLATION_EVALUATION_BIT;
+   case MESA_SHADER_GEOMETRY:  return VK_SHADER_STAGE_GEOMETRY_BIT;
+   case MESA_SHADER_FRAGMENT:  return VK_SHADER_STAGE_FRAGMENT_BIT;
+   case MESA_SHADER_COMPUTE:   return VK_SHADER_STAGE_COMPUTE_BIT;
+   default:                    return 0;
+   }
+}
+
 /* The bind point's descriptors at the GL driver's slots (sgxv_binding_slot), its stages' */
 static VkResult
 bind_descriptors(struct exec *x, enum bind_point bp)
@@ -767,9 +781,10 @@ bind_descriptors(struct exec *x, enum bind_point bp)
 
       for (uint32_t b = 0; b < l->binding_count; b++) {
          const struct sgxv_descriptor_set_binding_layout *bl = &l->bindings[b];
-         const enum sgxv_slot_kind kind = sgxv_slot_kind(bl->type);
-         const bool dynamic = bl->type == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC ||
-                              bl->type == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC;
+         if (!bl->count)
+            continue;
+         const enum sgxv_slot_kind kind = (enum sgxv_slot_kind)bl->slot_kind;
+         const bool dynamic = bl->is_dynamic;
 
          if (kind == SGXV_SLOT_TEXTURE ||
              (kind == SGXV_SLOT_UBO && !set_dirty) ||
@@ -810,8 +825,10 @@ bind_descriptors(struct exec *x, enum bind_point bp)
                if (dynamic)
                   cb.buffer_offset += bs->dynamic_offsets[bl->dynamic_first + i];
                cb.buffer_size = (uint32_t)d->buffer.range;
-               for (unsigned s = 0; s < num_stages; s++)
-                  x->pctx->set_constant_buffer(x->pctx, stages[s], at + 1, &cb);
+               for (unsigned s = 0; s < num_stages; s++) {
+                  if (bl->stages & sgxv_vk_stage(stages[s]))
+                     x->pctx->set_constant_buffer(x->pctx, stages[s], at + 1, &cb);
+               }
                break;
             }
             case SGXV_SLOT_SSBO:

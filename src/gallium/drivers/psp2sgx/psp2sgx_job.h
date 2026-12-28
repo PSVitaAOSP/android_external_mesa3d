@@ -199,7 +199,7 @@ struct psp2sgx_job {
    uint8_t fs_sec_next, vs_sec_next;
    uint8_t last_fs_sec_slot, last_vs_sec_slot;
    bool has_last_state;
-   uint32_t last_state[24];
+   uint32_t last_state[24] __attribute__((aligned(16)));
    uint32_t last_state_raster_gen;
    uint32_t last_state_fs_sec, last_state_fs_prim;
    unsigned last_state_fs_sec_units, last_state_fs_prim_units;
@@ -239,8 +239,9 @@ psp2sgx_get_job(struct psp2sgx_context *ctx)
    return likely(ctx->job) ? ctx->job : psp2sgx_get_job_slow(ctx);
 }
 
-void psp2sgx_job_add_bo_flags_slow(struct psp2sgx_job *job,
-                                   struct psp2sgx_bo *bo, uint8_t flags);
+void __attribute__((noinline))
+psp2sgx_job_add_bo_flags_slow(struct psp2sgx_job *job,
+                              struct psp2sgx_bo *bo, uint8_t flags);
 
 static inline void
 psp2sgx_job_add_bo_flags(struct psp2sgx_job *job, struct psp2sgx_bo *bo,
@@ -268,8 +269,9 @@ psp2sgx_job_add_bo_ta(struct psp2sgx_job *job, struct psp2sgx_bo *bo, bool write
 }
 bool psp2sgx_job_uses_bo(struct psp2sgx_job *job, struct psp2sgx_bo *bo,
                          bool write_only);
-void *psp2sgx_job_alloc_slow(struct psp2sgx_job *job, bool pds, uint32_t size,
-                             uint32_t align, uint32_t *va);
+void * __attribute__((noinline))
+psp2sgx_job_alloc_slow(struct psp2sgx_job *job, bool pds, uint32_t size,
+                       uint32_t align, uint32_t *va);
 /* Space in the job's data (general heap) or PDS arena: CPU pointer, GPU
  * address in *va; NULL when out of memory. align must be a power of two. */
 static inline void *

@@ -11367,6 +11367,7 @@ Tx::FragmentEnd()
       SpillScratch();
       EmitSecondary();
       e.dual_issue = true;
+      e.is_fragment = (sh->stage == SGX_STAGE_FRAGMENT);
       Encoder enc;
       const Ir::LowerResult lowered = e.Lower(enc, 2);
       sh->peak_live = lowered.peak_live;
@@ -11586,6 +11587,7 @@ Tx::FragmentEnd()
          return std::min(pds, limit);
       };
    }
+   e.is_fragment = (sh->stage == SGX_STAGE_FRAGMENT);
    Encoder enc;
    const Ir::LowerResult lowered = e.Lower(enc, 2);
 
@@ -11769,6 +11771,7 @@ Tx::VertexEnd()
          return std::min(max_inst, part_cap);
       };
    }
+   e.is_fragment = (sh->stage == SGX_STAGE_FRAGMENT);
    Encoder enc;
    const Ir::LowerResult lowered = e.Lower(enc, 2);
 
@@ -12605,6 +12608,7 @@ Tx::Run()
       e.skip_invalid = true;
       e.split_pairs = true;
       e.dual_issue = false;
+      e.is_fragment = (sh->stage == SGX_STAGE_FRAGMENT);
       Encoder enc;
       const Ir::LowerResult lowered = e.Lower(enc, 1);
       sh->num_pa = std::max(1u, sh->num_pa_issued);

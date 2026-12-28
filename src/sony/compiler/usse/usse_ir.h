@@ -220,6 +220,8 @@ public:
     std::array<int, 6> scratch_sa{-1, -1, -1, -1, -1, -1};
     /// a vertex task's program (its waits WdfVertex)
     bool scratch_vertex = false;
+    /// fragment shader (outputs live in Bank::Output, not Bank::PrimAttr)
+    bool is_fragment = false;
 
     std::size_t Count() const {
         return insts.size();

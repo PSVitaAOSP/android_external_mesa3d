@@ -270,6 +270,8 @@ struct sgxv_descriptor_set_binding_layout {
    uint32_t first;              /* its first descriptor in the set */
    uint32_t dynamic_first;      /* a dynamic buffer's first dynamic offset */
    VkShaderStageFlags stages;
+   uint8_t slot_kind;           /* enum sgxv_slot_kind */
+   bool is_dynamic;
    struct sgxv_sampler **immutable_samplers;    /* count of them, or NULL */
 };
 

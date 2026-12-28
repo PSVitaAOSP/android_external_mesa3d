@@ -264,13 +264,18 @@ psp2sgx_bo_map(struct psp2sgx_bo *bo)
 
    if (bo->map)
       return bo->map;
+   if (bo->map_failed)
+      return NULL;
    memset(&info, 0, sizeof(info));
    info.handle = bo->handle;
    if (psp2sgx_ioctl(bo->screen, DRM_IOCTL_PSP2SGX_BO_INFO, &info)) {
+      bo->map_failed = true;
       mesa_loge("psp2sgx: BO_INFO failed: %s", strerror(errno));
       return NULL;
    }
    bo->map = psp2sgx_mmap(bo->screen, info.mmap_offset, bo->size);
+   if (!bo->map)
+      bo->map_failed = true;
    return bo->map;
 }
 

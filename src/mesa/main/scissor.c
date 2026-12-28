@@ -100,7 +100,7 @@ scissor_no_error_slow(GLint x, GLint y, GLsizei width, GLsizei height)
 void GLAPIENTRY
 _mesa_Scissor_no_error(GLint x, GLint y, GLsizei width, GLsizei height)
 {
-   GET_CURRENT_CONTEXT(ctx);
+   GET_CURRENT_CONTEXT_FAST(ctx);
    if (likely(ctx->Const.MaxViewports == 1) &&
        x == ctx->Scissor.ScissorArray[0].X &&
        y == ctx->Scissor.ScissorArray[0].Y &&

@@ -304,7 +304,7 @@ blend_func_no_error_slow(struct gl_context *ctx,
 void GLAPIENTRY
 _mesa_BlendFunc_no_error(GLenum sfactor, GLenum dfactor)
 {
-   GET_CURRENT_CONTEXT(ctx);
+   GET_CURRENT_CONTEXT_FAST(ctx);
 
    if (likely(!ctx->Color._BlendFuncPerBuffer) &&
        ctx->Color.Blend[0].SrcRGB == sfactor &&

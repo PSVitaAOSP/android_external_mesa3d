@@ -978,6 +978,7 @@ public:
     bool last_phase_alone = false;                         ///< Builder::last_phase_alone
     std::array<int, 6> scratch_sa{-1, -1, -1, -1, -1, -1}; ///< Builder::scratch_sa
     bool scratch_vertex = false;                           ///< Builder::scratch_vertex
+    bool is_fragment = false;                              ///< Builder::is_fragment
     std::vector<uint32_t> temp_only_quads;                 ///< Builder::temp_only_quads
     uint32_t peak_live = 0;                                ///< LowerResult::peak_live
     uint32_t peak_at = 0;                                  ///< LowerResult::peak_at
@@ -1507,34 +1508,65 @@ void Lowering::Liveness(bool precise) {
     } else {
         live.Reset(n, qwords);
         live_in.Reset(n, qwords);
+        std::vector<std::size_t> pred_off(n + 1, 0);
+        for (std::size_t i = 0; i < n; i++) {
+            std::size_t succ[2];
+            const int count = successors(i, succ);
+            for (int s = 0; s < count; s++) {
+                pred_off[succ[s] + 1]++;
+            }
+        }
+        for (std::size_t i = 0; i < n; i++) {
+            pred_off[i + 1] += pred_off[i];
+        }
+        std::vector<std::size_t> pred_data(pred_off[n]);
+        std::vector<std::size_t> pred_cur = pred_off;
+        for (std::size_t i = 0; i < n; i++) {
+            std::size_t succ[2];
+            const int count = successors(i, succ);
+            for (int s = 0; s < count; s++) {
+                pred_data[pred_cur[succ[s]]++] = i;
+            }
+        }
         std::vector<uint64_t> out_buf(row_words, 0);
-        bool changed = true;
-        while (changed) {
-            changed = false;
-            for (std::size_t i = n; i-- > 0;) {
-                std::size_t succ[2];
-                const int count = successors(i, succ);
-                std::fill(out_buf.begin(), out_buf.end(), 0);
-                for (int s = 0; s < count; s++) {
-                    const uint64_t* si = live_in.Lane(succ[s], 0);
-                    for (uint32_t idx = 0; idx < row_words; idx++) {
-                        out_buf[idx] |= si[idx];
-                    }
-                }
-                uint64_t* li_out = live.Lane(i, 0);
-                uint64_t* li_in = live_in.Lane(i, 0);
-                const uint64_t* ui = uses.Lane(i, 0);
-                const uint64_t* di = defs.Lane(i, 0);
+        std::vector<std::size_t> wl;
+        wl.reserve(n);
+        std::vector<uint8_t> in_wl(n, 1);
+        for (std::size_t i = n; i-- > 0;) {
+            wl.push_back(i);
+        }
+        for (std::size_t head = 0; head < wl.size(); head++) {
+            const std::size_t i = wl[head];
+            in_wl[i] = 0;
+            std::size_t succ[2];
+            const int count = successors(i, succ);
+            std::fill(out_buf.begin(), out_buf.end(), 0);
+            for (int s = 0; s < count; s++) {
+                const uint64_t* si = live_in.Lane(succ[s], 0);
                 for (uint32_t idx = 0; idx < row_words; idx++) {
-                    const uint64_t o = out_buf[idx];
-                    if (o != li_out[idx]) {
-                        li_out[idx] = o;
-                        changed = true;
-                    }
-                    const uint64_t val = ui[idx] | (o & ~di[idx]);
-                    if (val != li_in[idx]) {
-                        li_in[idx] = val;
-                        changed = true;
+                    out_buf[idx] |= si[idx];
+                }
+            }
+            uint64_t* li_out = live.Lane(i, 0);
+            uint64_t* li_in = live_in.Lane(i, 0);
+            const uint64_t* ui = uses.Lane(i, 0);
+            const uint64_t* di = defs.Lane(i, 0);
+            bool in_changed = false;
+            for (uint32_t idx = 0; idx < row_words; idx++) {
+                const uint64_t o = out_buf[idx];
+                li_out[idx] = o;
+                const uint64_t val = ui[idx] | (o & ~di[idx]);
+                if (val != li_in[idx]) {
+                    li_in[idx] = val;
+                    in_changed = true;
+                }
+            }
+            if (in_changed) {
+                for (std::size_t p = pred_off[i]; p < pred_off[i + 1]; p++) {
+                    const std::size_t pr = pred_data[p];
+                    if (!in_wl[pr]) {
+                        in_wl[pr] = 1;
+                        wl.push_back(pr);
                     }
                 }
             }
@@ -1571,30 +1603,37 @@ void Lowering::Liveness(bool precise) {
     } else {
         reached_in.Reset(n, qwords);
         reached_out.Reset(n, qwords);
-        for (bool grew = true; grew;) {
-            grew = false;
-            for (std::size_t i = 0; i < n; i++) {
-                const uint64_t* ri = reached_in.Lane(i, 0);
-                const uint64_t* wi = writes.Lane(i, 0);
-                uint64_t* ro = reached_out.Lane(i, 0);
+        std::vector<std::size_t> fwl;
+        fwl.reserve(n);
+        std::vector<uint8_t> in_fwl(n, 1);
+        for (std::size_t i = 0; i < n; i++) {
+            fwl.push_back(i);
+        }
+        for (std::size_t head = 0; head < fwl.size(); head++) {
+            const std::size_t i = fwl[head];
+            in_fwl[i] = 0;
+            const uint64_t* ri = reached_in.Lane(i, 0);
+            const uint64_t* wi = writes.Lane(i, 0);
+            uint64_t* ro = reached_out.Lane(i, 0);
+            for (uint32_t idx = 0; idx < row_words; idx++) {
+                ro[idx] = ri[idx] | wi[idx];
+            }
+            std::size_t succ[2];
+            const int count = successors(i, succ);
+            for (int k = 0; k < count; k++) {
+                const std::size_t sc = succ[k];
+                uint64_t* sri = reached_in.Lane(sc, 0);
+                bool grew = false;
                 for (uint32_t idx = 0; idx < row_words; idx++) {
-                    const uint64_t val = ri[idx] | wi[idx];
-                    if (val != ro[idx]) {
-                        ro[idx] = val;
+                    const uint64_t more = ro[idx] & ~sri[idx];
+                    if (more != 0) {
+                        sri[idx] |= more;
                         grew = true;
                     }
                 }
-                std::size_t succ[2];
-                const int count = successors(i, succ);
-                for (int k = 0; k < count; k++) {
-                    uint64_t* sri = reached_in.Lane(succ[k], 0);
-                    for (uint32_t idx = 0; idx < row_words; idx++) {
-                        const uint64_t more = ro[idx] & ~sri[idx];
-                        if (more != 0) {
-                            sri[idx] |= more;
-                            grew = true;
-                        }
-                    }
+                if (grew && !in_fwl[sc]) {
+                    in_fwl[sc] = 1;
+                    fwl.push_back(sc);
                 }
             }
         }
@@ -7047,42 +7086,73 @@ void Lowering::AllocateGraph() {
                 }
             });
         }
-        // Backward dataflow for PrimAttr and Output registers.
-        for (bool changed = true; changed;) {
-            changed = false;
-            for (std::size_t i = n; i-- > 0;) {
-                std::size_t succ[2];
-                const int cnt = successors(i, succ);
-                PhysMask po_out{}, oo_out{};
-                if (cnt == 0) {
+        // Backward worklist dataflow for PrimAttr and Output registers.
+        std::vector<std::size_t> pred_off(n + 1, 0);
+        for (std::size_t i = 0; i < n; i++) {
+            std::size_t succ[2];
+            const int cnt = successors(i, succ);
+            for (int s = 0; s < cnt; s++) {
+                pred_off[succ[s] + 1]++;
+            }
+        }
+        for (std::size_t i = 0; i < n; i++) {
+            pred_off[i + 1] += pred_off[i];
+        }
+        std::vector<std::size_t> pred_data(pred_off[n]);
+        std::vector<std::size_t> pred_cur = pred_off;
+        for (std::size_t i = 0; i < n; i++) {
+            std::size_t succ[2];
+            const int cnt = successors(i, succ);
+            for (int s = 0; s < cnt; s++) {
+                pred_data[pred_cur[succ[s]]++] = i;
+            }
+        }
+        std::vector<std::size_t> wl;
+        wl.reserve(n);
+        std::vector<uint8_t> in_wl(n, 1);
+        for (std::size_t i = n; i-- > 0;) {
+            wl.push_back(i);
+        }
+        for (std::size_t head = 0; head < wl.size(); head++) {
+            const std::size_t i = wl[head];
+            in_wl[i] = 0;
+            std::size_t succ[2];
+            const int cnt = successors(i, succ);
+            PhysMask po_out{}, oo_out{};
+            if (cnt == 0) {
+                if (!is_fragment) {
                     po_out = pa_ever_written;
-                    oo_out = o_ever_written;
-                } else {
-                    for (int s = 0; s < cnt; s++) {
-                        po_out[0] |= pa_live_in[succ[s]][0];
-                        po_out[1] |= pa_live_in[succ[s]][1];
-                        oo_out[0] |= o_live_in[succ[s]][0];
-                        oo_out[1] |= o_live_in[succ[s]][1];
-                    }
                 }
-                for (int w = 0; w < 2; w++) {
-                    if (po_out[w] != pa_live[i][w]) {
-                        pa_live[i][w] = po_out[w];
-                        changed = true;
-                    }
-                    const uint64_t pin = pa_uses[i][w] | (po_out[w] & ~pa_defs[i][w]);
-                    if (pin != pa_live_in[i][w]) {
-                        pa_live_in[i][w] = pin;
-                        changed = true;
-                    }
-                    if (oo_out[w] != o_live[i][w]) {
-                        o_live[i][w] = oo_out[w];
-                        changed = true;
-                    }
-                    const uint64_t oin = o_uses[i][w] | (oo_out[w] & ~o_defs[i][w]);
-                    if (oin != o_live_in[i][w]) {
-                        o_live_in[i][w] = oin;
-                        changed = true;
+                oo_out = o_ever_written;
+            } else {
+                for (int s = 0; s < cnt; s++) {
+                    po_out[0] |= pa_live_in[succ[s]][0];
+                    po_out[1] |= pa_live_in[succ[s]][1];
+                    oo_out[0] |= o_live_in[succ[s]][0];
+                    oo_out[1] |= o_live_in[succ[s]][1];
+                }
+            }
+            bool in_changed = false;
+            for (int w = 0; w < 2; w++) {
+                pa_live[i][w] = po_out[w];
+                const uint64_t pin = pa_uses[i][w] | (po_out[w] & ~pa_defs[i][w]);
+                if (pin != pa_live_in[i][w]) {
+                    pa_live_in[i][w] = pin;
+                    in_changed = true;
+                }
+                o_live[i][w] = oo_out[w];
+                const uint64_t oin = o_uses[i][w] | (oo_out[w] & ~o_defs[i][w]);
+                if (oin != o_live_in[i][w]) {
+                    o_live_in[i][w] = oin;
+                    in_changed = true;
+                }
+            }
+            if (in_changed) {
+                for (std::size_t p = pred_off[i]; p < pred_off[i + 1]; p++) {
+                    const std::size_t pr = pred_data[p];
+                    if (!in_wl[pr]) {
+                        in_wl[pr] = 1;
+                        wl.push_back(pr);
                     }
                 }
             }
@@ -11473,6 +11543,7 @@ LowerResult Builder::Lower(Encoder& e, int level) {
     lowering.last_phase_alone = last_phase_alone;
     lowering.scratch_sa = scratch_sa;
     lowering.scratch_vertex = scratch_vertex;
+    lowering.is_fragment = is_fragment;
     lowering.temp_only_quads = temp_only_quads;
     lowering.occupancy = occupancy;
     return lowering.Run(e, level);

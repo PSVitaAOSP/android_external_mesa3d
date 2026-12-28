@@ -1825,7 +1825,7 @@ void GLAPIENTRY
 _mesa_DrawElementsBaseVertex(GLenum mode, GLsizei count, GLenum type,
                              const GLvoid * indices, GLint basevertex)
 {
-   GET_CURRENT_CONTEXT(ctx);
+   GET_CURRENT_CONTEXT_FAST(ctx);
    FLUSH_FOR_DRAW(ctx);
 
    if (unlikely(ctx->VertexProgram._VPModeOptimizesConstantAttribs))

@@ -36,8 +36,7 @@ struct psp2sgx_variant {
    bool sa_per_draw;            /* SA contains per-draw dynamic values (first_vertex/index/xfb/etc.) */
    /* Precomputed pixel DMS word and vertex OUTSELECTS/TEXSIZE words. */
    uint32_t fs_dms_word;
-   bool vs_dms_valid, vs_dms_one;
-   uint32_t vs_dms_pa, vs_dms_sa_regs, vs_dms_out;
+   uint32_t vs_dms_key;
    uint32_t vs_dms_w2, vs_dms_w4, vs_dms_w5;
    uint32_t vs_outselects;
    uint32_t vs_texsize;
@@ -353,8 +352,8 @@ struct psp2sgx_context {
    struct pipe_sampler_view *views[PSP2SGX_STAGES][SGX_MAX_SAMPLERS];
    unsigned num_views[PSP2SGX_STAGES];
    /* per stage: buffer 0 the default uniforms, the rest uniform blocks
-    * (SGX_MAX_UBOS). Keep dirty_sa adjacent for single-line CB0 updates. */
-   bool dirty_sa[2];            /* per-stage (VS=0, FS=1) SA image dirty flag */
+    * (SGX_MAX_UBOS). Keep dirty_sa 32B-aligned with constbuf[0][0]. */
+   __attribute__((aligned(32))) bool dirty_sa[2]; /* per-stage (VS=0, FS=1) SA image dirty flag */
    struct psp2sgx_constbuf constbuf[PSP2SGX_STAGES][SGX_MAX_UBOS];
    /* per stage as the views: the storage blocks (SGX_SA_SSBO) */
    struct pipe_shader_buffer ssbo[PSP2SGX_STAGES][SGX_MAX_SSBOS];

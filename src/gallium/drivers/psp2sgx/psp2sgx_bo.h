@@ -33,6 +33,7 @@ struct psp2sgx_bo {
    bool gpu_written;            /* written by a GPU job or PTLA blit since last CPU wait */
    bool shared;                 /* exported or imported: never cached */
    bool cdram;                  /* the kernel placed it in CDRAM */
+   bool map_failed;             /* BO_INFO or mmap failed: avoid repeating syscalls */
 
    /* Cold metadata, idle-cache links, and slow-path job hint. */
    struct psp2sgx_screen *screen;

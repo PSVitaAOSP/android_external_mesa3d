@@ -77,13 +77,15 @@ sgxv_CreateDescriptorSetLayout(VkDevice _device, const VkDescriptorSetLayoutCrea
       const uint32_t words[] = { bl->type, bl->count, bl->stages, !!bl->immutable_samplers };
 
       bl->first = layout->descriptor_count;
+      bl->slot_kind = (uint8_t)sgxv_slot_kind(bl->type);
+      bl->is_dynamic = dynamic_buffer(bl->type);
       layout->descriptor_count += bl->count;
       if (bl->count) {
-         const enum sgxv_slot_kind kind = sgxv_slot_kind(bl->type);
+         const enum sgxv_slot_kind kind = (enum sgxv_slot_kind)bl->slot_kind;
          layout->slot_kind_mask |= (uint8_t)(1u << kind);
          layout->slot_counts[kind] += bl->count;
       }
-      if (dynamic_buffer(bl->type)) {
+      if (bl->is_dynamic) {
          bl->dynamic_first = layout->vk.dynamic_descriptor_count;
          layout->vk.dynamic_descriptor_count += bl->count;
       }

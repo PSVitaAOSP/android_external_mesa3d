@@ -1842,7 +1842,7 @@ _mesa_VertexAttribPointer_no_error(GLuint index, GLint size, GLenum type,
                                    GLboolean normalized,
                                    GLsizei stride, const GLvoid *ptr)
 {
-   GET_CURRENT_CONTEXT(ctx);
+   GET_CURRENT_CONTEXT_FAST(ctx);
 
    if (likely(size != GL_BGRA)) {
       struct gl_vertex_array_object *vao = ctx->Array.VAO;

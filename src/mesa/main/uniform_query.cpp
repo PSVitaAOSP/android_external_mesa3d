@@ -1316,8 +1316,10 @@ _mesa_flush_vertices_for_uniforms(struct gl_context *ctx,
     * will cause the "redundant uniform update" optimisation to be skipped.
     */
    if (uni->first_set_by) {
-      if (uni->first_set_by != ctx)
+      if (uni->first_set_by != ctx) {
          uni->unknown_src_ctx = true;
+         uni->fast_float_comps = 0;
+      }
    } else
       uni->first_set_by = ctx;
 }
@@ -1568,8 +1570,10 @@ _mesa_uniform(GLint location, GLsizei count, const GLvoid *values,
             FLUSH_VERTICES(ctx, _NEW_PROGRAM_CONSTANTS, 0);
          }
          if (uni->first_set_by) {
-            if (uni->first_set_by != ctx)
+            if (uni->first_set_by != ctx) {
                uni->unknown_src_ctx = true;
+               uni->fast_float_comps = 0;
+            }
          } else {
             uni->first_set_by = ctx;
          }

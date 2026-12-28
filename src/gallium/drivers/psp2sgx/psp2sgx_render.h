@@ -48,7 +48,8 @@ void psp2sgx_render_submitted(struct psp2sgx_job *job, int fence_fd, uint32_t sy
  * (without the index size, PDS address, batch increment and data size).
  */
 uint32_t psp2sgx_pixel_dms(unsigned pa, unsigned temps, unsigned sa);
-void psp2sgx_vertex_dms(unsigned pa, unsigned temps, unsigned sa,
+void __attribute__((noinline))
+psp2sgx_vertex_dms(unsigned pa, unsigned temps, unsigned sa,
                         unsigned out, bool one, uint32_t *w2, uint32_t *w4,
                         uint32_t *w5);
 

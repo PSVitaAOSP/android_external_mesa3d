@@ -186,7 +186,7 @@ find_bo(struct psp2sgx_job *job, struct psp2sgx_bo *bo)
    return -1;
 }
 
-void
+void __attribute__((noinline))
 psp2sgx_job_add_bo_flags_slow(struct psp2sgx_job *job, struct psp2sgx_bo *bo,
                               uint8_t flags)
 {
@@ -229,7 +229,7 @@ psp2sgx_job_data_chunk(struct psp2sgx_job *job, uint32_t va)
    UNREACHABLE("an address outside the job's data chunks");
 }
 
-void *
+void * __attribute__((noinline))
 psp2sgx_job_alloc_slow(struct psp2sgx_job *job, bool pds, uint32_t size,
                        uint32_t align, uint32_t *va)
 {

@@ -1822,7 +1822,7 @@ bind_texture_no_error_slow(struct gl_context *ctx, GLenum target, GLuint texName
 void GLAPIENTRY
 _mesa_BindTexture_no_error(GLenum target, GLuint texName)
 {
-   GET_CURRENT_CONTEXT(ctx);
+   GET_CURRENT_CONTEXT_FAST(ctx);
    if (likely(target == GL_TEXTURE_2D && texName != 0 &&
               ctx->Shared->RefCount == 1)) {
       struct gl_texture_object *cur =

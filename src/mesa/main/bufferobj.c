@@ -1536,7 +1536,7 @@ bind_buffer_no_error_slow(struct gl_context *ctx, GLenum target, GLuint buffer)
 void GLAPIENTRY
 _mesa_BindBuffer_no_error(GLenum target, GLuint buffer)
 {
-   GET_CURRENT_CONTEXT(ctx);
+   GET_CURRENT_CONTEXT_FAST(ctx);
    struct gl_buffer_object *cur;
 
    if (likely(target == GL_ARRAY_BUFFER_ARB)) {

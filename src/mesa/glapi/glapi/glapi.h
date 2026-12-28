@@ -109,14 +109,18 @@ _mesa_glapi_get_android_tls(void)
       struct _mesa_glapi_android_tls *_t = _mesa_glapi_get_android_tls(); \
       likely(_t) ? (struct gl_context *)_t->context : (struct gl_context *)NULL; \
    })
+# define GET_CURRENT_CONTEXT_FAST(C) \
+   struct gl_context *C = (struct gl_context *)_mesa_glapi_get_android_tls()->context
 #elif (DETECT_OS_WINDOWS || \
      (DETECT_OS_ANDROID && defined(ANDROID_API_LEVEL) && ANDROID_API_LEVEL < 29)) && \
     !defined(MAPI_MODE_SHARED_GLAPI)
 # define GET_DISPATCH() _mesa_glapi_get_dispatch()
 # define GET_CURRENT_CONTEXT(C)  struct gl_context *C = (struct gl_context *) _mesa_glapi_get_context()
+# define GET_CURRENT_CONTEXT_FAST(C) GET_CURRENT_CONTEXT(C)
 #else
 # define GET_DISPATCH() _mesa_glapi_tls_Dispatch
 # define GET_CURRENT_CONTEXT(C)  struct gl_context *C = (struct gl_context *) _mesa_glapi_tls_Context
+# define GET_CURRENT_CONTEXT_FAST(C) GET_CURRENT_CONTEXT(C)
 #endif
 
 

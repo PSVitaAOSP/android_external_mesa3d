@@ -167,6 +167,7 @@ _mesa_uniform_attach_driver_storage(struct gl_uniform_storage *uni,
 
    uni->num_driver_storage++;
    if (uni->num_driver_storage == 1 &&
+       !uni->unknown_src_ctx &&
        uni->type &&
        !uni->array_elements &&
        uni->type->base_type == GLSL_TYPE_FLOAT &&
@@ -266,7 +267,7 @@ uniform_leaf_lookup(struct gl_context *ctx, GLint location,
    }
 
    struct gl_uniform_storage *uni = (struct gl_uniform_storage *)ptr;
-   if (unlikely(uni->fast_float_comps != comps || uni->unknown_src_ctx))
+   if (unlikely(uni->fast_float_comps != comps))
       return NULL;
    return uni;
 }
@@ -290,8 +291,10 @@ uniform_leaf_mark_dirty(struct gl_context *ctx, struct gl_uniform_storage *uni)
    if (unlikely(uni->first_set_by != ctx)) {
       if (!uni->first_set_by)
          uni->first_set_by = ctx;
-      else
+      else {
          uni->unknown_src_ctx = true;
+         uni->fast_float_comps = 0;
+      }
    }
    return true;
 }
@@ -376,7 +379,7 @@ uniform_3f_update(struct gl_context *ctx, struct gl_uniform_storage *uni,
 void GLAPIENTRY
 _mesa_Uniform1f(GLint location, GLfloat v0)
 {
-   GET_CURRENT_CONTEXT(ctx);
+   GET_CURRENT_CONTEXT_FAST(ctx);
    const uint32_t u0 = fui_gpr(v0);
    bool noop;
    struct gl_uniform_storage *uni = uniform_leaf_lookup(ctx, location, 1, &noop);
@@ -396,7 +399,7 @@ _mesa_Uniform1f(GLint location, GLfloat v0)
 void GLAPIENTRY
 _mesa_Uniform2f(GLint location, GLfloat v0, GLfloat v1)
 {
-   GET_CURRENT_CONTEXT(ctx);
+   GET_CURRENT_CONTEXT_FAST(ctx);
    const uint32_t u0 = fui_gpr(v0);
    const uint32_t u1 = fui_gpr(v1);
    bool noop;
@@ -417,7 +420,7 @@ _mesa_Uniform2f(GLint location, GLfloat v0, GLfloat v1)
 void GLAPIENTRY
 _mesa_Uniform3f(GLint location, GLfloat v0, GLfloat v1, GLfloat v2)
 {
-   GET_CURRENT_CONTEXT(ctx);
+   GET_CURRENT_CONTEXT_FAST(ctx);
    const uint32_t u0 = fui_gpr(v0);
    const uint32_t u1 = fui_gpr(v1);
    const uint32_t u2 = fui_gpr(v2);
@@ -441,7 +444,7 @@ void GLAPIENTRY
 _mesa_Uniform4f(GLint location, GLfloat v0, GLfloat v1, GLfloat v2,
                    GLfloat v3)
 {
-   GET_CURRENT_CONTEXT(ctx);
+   GET_CURRENT_CONTEXT_FAST(ctx);
    const uint32_t u0 = fui_gpr(v0);
    const uint32_t u1 = fui_gpr(v1);
    const uint32_t u2 = fui_gpr(v2);

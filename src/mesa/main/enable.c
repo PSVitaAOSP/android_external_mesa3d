@@ -1497,7 +1497,7 @@ _mesa_set_enable(struct gl_context *ctx, GLenum cap, GLboolean state)
 void GLAPIENTRY
 _mesa_Enable( GLenum cap )
 {
-   GET_CURRENT_CONTEXT(ctx);
+   GET_CURRENT_CONTEXT_FAST(ctx);
 
    if (cap == GL_BLEND) {
       if (ctx->Color.BlendEnabled ==
@@ -1526,7 +1526,7 @@ _mesa_Enable( GLenum cap )
 void GLAPIENTRY
 _mesa_Disable( GLenum cap )
 {
-   GET_CURRENT_CONTEXT(ctx);
+   GET_CURRENT_CONTEXT_FAST(ctx);
 
    if (cap == GL_BLEND) {
       if (ctx->Color.BlendEnabled == 0)
