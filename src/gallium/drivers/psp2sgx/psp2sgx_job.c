@@ -79,6 +79,9 @@ psp2sgx_job_chunks_fini(struct psp2sgx_context *ctx)
          psp2sgx_bo_unreference(bo);
       util_dynarray_fini(&ctx->free_chunks[a]);
    }
+   FREE(ctx->submit_bos);
+   ctx->submit_bos = NULL;
+   ctx->submit_bos_cap = 0;
 }
 
 struct psp2sgx_job *
@@ -293,11 +296,17 @@ psp2sgx_job_submit(struct psp2sgx_context *ctx, struct psp2sgx_job *job,
       return -1;
    }
    n = util_dynarray_num_elements(&job->bos, struct psp2sgx_bo *);
-   sbos = CALLOC(n ? n : 1, sizeof(*sbos));
-   if (!sbos) {
-      util_dynarray_fini(&ops);
-      return -1;
+   if (n > ctx->submit_bos_cap) {
+      unsigned new_cap = MAX2(n, MAX2(ctx->submit_bos_cap * 2u, 32u));
+      struct drm_psp2sgx_submit_bo *grown = realloc(ctx->submit_bos, new_cap * sizeof(*grown));
+      if (!grown) {
+         util_dynarray_fini(&ops);
+         return -1;
+      }
+      ctx->submit_bos = grown;
+      ctx->submit_bos_cap = new_cap;
    }
+   sbos = ctx->submit_bos;
    for (i = 0; i < n; i++) {
       sbos[i].handle = ((struct psp2sgx_bo **)job->bos.data)[i]->handle;
       sbos[i].flags = ((uint8_t *)job->bo_flags.data)[i];
@@ -361,12 +370,11 @@ psp2sgx_job_submit(struct psp2sgx_context *ctx, struct psp2sgx_job *job,
          util_dynarray_clear(&job->chunks[a]);
       }
    }
-   if (submitted && ctx->in_fence_fd >= 0) {
-      /* the kernel took its own reference to the fence */
+   if (ctx->in_fence_fd >= 0) {
+      /* On success the kernel took its own ref; on failure drop stale wait fd. */
       close(ctx->in_fence_fd);
       ctx->in_fence_fd = -1;
    }
-   FREE(sbos);
    util_dynarray_fini(&ops);
    return fd;
 }

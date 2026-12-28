@@ -611,14 +611,19 @@ vs_pds_entry_eq(const struct psp2sgx_job *job, unsigned c,
    const uint32_t *a = (const uint32_t *)job->vs_pds_fetch[c];
    const uint32_t *b = (const uint32_t *)d->fetch;
    const unsigned words = d->num_fetch * 4u;
+   /* a[0..1] (fetch[0].address, stride) already matched in vs_pds_tag. */
+   if (a[2] != b[2] || a[3] != b[3])
+      return false;
+   if (words <= 4u)
+      return true;
 #ifdef __ARM_NEON
    uint32x4_t diff = vdupq_n_u32(0);
-   for (unsigned wi = 0; wi < words; wi += 4)
+   for (unsigned wi = 4; wi < words; wi += 4)
       diff = vorrq_u32(diff, veorq_u32(vld1q_u32(a + wi), vld1q_u32(b + wi)));
    uint32x2_t d2 = vorr_u32(vget_low_u32(diff), vget_high_u32(diff));
    return vget_lane_u64(vreinterpret_u64_u32(d2), 0) == 0;
 #else
-   for (unsigned wi = 2; wi < words; wi++) {
+   for (unsigned wi = 4; wi < words; wi++) {
       if (a[wi] != b[wi])
          return false;
    }
@@ -634,32 +639,26 @@ secondary_pds(struct psp2sgx_job *job, uint32_t sa, unsigned count,
    uint32_t *out;
 
    if (count) {
+      const uint32_t tmp[11] = {
+         sa, pds_doutd1(0, count), 0, 0,
+         doutu0_val, doutu1_val, 0, 0,
+         pds_doutd(0), pds_doutu(1, 0), PDS_HALT,
+      };
       out = psp2sgx_job_alloc(job, true, 2 * PDS_UNIT_BYTES + 3 * 4, 16, &va);
       if (!out)
          return 0;
-      out[0] = sa;
-      out[1] = pds_doutd1(0, count);
-      out[2] = 0;
-      out[3] = 0;
-      out[4] = doutu0_val;
-      out[5] = doutu1_val;
-      out[6] = 0;
-      out[7] = 0;
-      out[8] = pds_doutd(0);
-      out[9] = pds_doutu(1, 0);
-      out[10] = PDS_HALT;
+      memcpy(out, tmp, sizeof(tmp));
       *units = 2;
       return va;
    }
+   const uint32_t tmp[6] = {
+      doutu0_val, doutu1_val, 0, 0,
+      pds_doutu(0, 0), PDS_HALT,
+   };
    out = psp2sgx_job_alloc(job, true, PDS_UNIT_BYTES + 2 * 4, 16, &va);
    if (!out)
       return 0;
-   out[0] = doutu0_val;
-   out[1] = doutu1_val;
-   out[2] = 0;
-   out[3] = 0;
-   out[4] = pds_doutu(0, 0);
-   out[5] = PDS_HALT;
+   memcpy(out, tmp, sizeof(tmp));
    *units = 1;
    return va;
 }
@@ -720,8 +719,7 @@ vdm_put(struct psp2sgx_job *job, const uint32_t *w, unsigned n)
    if (unlikely(!vdm_ensure(job, n)))
       return;
    uint32_t *dst = job->vdm_cur;
-   for (unsigned i = 0; i < n; i++)
-      dst[i] = w[i];
+   memcpy(dst, w, n * sizeof(uint32_t));
    job->vdm_cur = dst + n;
    job->vdm_rem -= n;
 }
@@ -1041,39 +1039,41 @@ psp2sgx_job_draw(struct psp2sgx_job *job, const struct psp2sgx_draw *d)
       copy_pds = job->last_copy_pds;
       copy_units = job->last_copy_units;
    } else {
-      /* Write directly into write-combined GPU memory; never read state[] back. */
+      /* Stage in cacheable stack memory, then burst-copy into WC GPU memory. */
+      uint32_t tmp[STATE_WORDS] __attribute__((aligned(16)));
       state = psp2sgx_job_alloc(job, false, STATE_WORDS * 4, 16, &state_va);
       if (!state)
          return false;
       i = 0;
-      state[i++] = 0xdfff;
-      state[i++] = isp_a;                                  /* ISPA front */
-      state[i++] = isp_b;                                  /* ISPB (a) */
-      state[i++] = isp_c;                                  /* ISPC */
-      state[i++] = isp_a_back;                             /* back face */
-      state[i++] = isp_b;
-      state[i++] = isp_c_back;
-      state[i++] = pds_ptr(fs_sec, fs_sec_units);
-      state[i++] = dms_word;
-      state[i++] = pds_ptr(fs_prim, fs_prim_units);
+      tmp[i++] = 0xdfff;
+      tmp[i++] = isp_a;                                  /* ISPA front */
+      tmp[i++] = isp_b;                                  /* ISPB (a) */
+      tmp[i++] = isp_c;                                  /* ISPC */
+      tmp[i++] = isp_a_back;                             /* back face */
+      tmp[i++] = isp_b;
+      tmp[i++] = isp_c_back;
+      tmp[i++] = pds_ptr(fs_sec, fs_sec_units);
+      tmp[i++] = dms_word;
+      tmp[i++] = pds_ptr(fs_prim, fs_prim_units);
       /* region clip: draw only inside the tiles l..r x t..bt (b: OUTSIDE
        * mode).  Tile-granular: the pixel-exact scissor is not done yet (c) */
-      state[i++] = clip0;
-      state[i++] = clip1;
-      state[i++] = vp_t0;                                  /* (a) order */
-      state[i++] = vp_s0;
-      state[i++] = vp_t1;
-      state[i++] = vp_s1;
-      state[i++] = vp_t2;
-      state[i++] = vp_s2;
-      state[i++] = 0;                                      /* WRAP */
+      tmp[i++] = clip0;
+      tmp[i++] = clip1;
+      tmp[i++] = vp_t0;                                  /* (a) order */
+      tmp[i++] = vp_s0;
+      tmp[i++] = vp_t1;
+      tmp[i++] = vp_s1;
+      tmp[i++] = vp_t2;
+      tmp[i++] = vp_s2;
+      tmp[i++] = 0;                                      /* WRAP */
       /* position and a texture coordinate set per varying, of its words */
-      state[i++] = outselects;
-      state[i++] = 0x3727c5ac;                             /* WCLAMP 1e-5 (a) */
-      state[i++] = mte_ctrl;                               /* (a) */
-      state[i++] = texsize;
-      state[i++] = 0;                                      /* TEXFLOAT: F32 */
+      tmp[i++] = outselects;
+      tmp[i++] = 0x3727c5ac;                             /* WCLAMP 1e-5 (a) */
+      tmp[i++] = mte_ctrl;                               /* (a) */
+      tmp[i++] = texsize;
+      tmp[i++] = 0;                                      /* TEXFLOAT: F32 */
       assert(i == STATE_WORDS);
+      memcpy(state, tmp, sizeof(tmp));
 
       /* ... and the program that loads it (b: the runtime state copy
        *    program; 32 bytes of data as Sony's (a)) */

@@ -7,6 +7,7 @@
  */
 #include <string.h>
 
+#include "util/log.h"
 #include "util/mesa-blake3.h"
 
 #include "vk_descriptor_update_template.h"
@@ -208,6 +209,7 @@ sgxv_AllocateDescriptorSets(VkDevice _device, const VkDescriptorSetAllocateInfo 
          break;
       vk_descriptor_set_layout_ref(&layout->vk);
       sgxv_descriptor_set_init(set, layout);
+      set->pool = pool;
       list_addtail(&set->link, &pool->sets);
       pool->set_count++;
       pDescriptorSets[i] = sgxv_descriptor_set_to_handle(set);
@@ -232,8 +234,13 @@ sgxv_FreeDescriptorSets(VkDevice _device, VkDescriptorPool descriptorPool, uint3
    for (uint32_t i = 0; i < count; i++) {
       VK_FROM_HANDLE(sgxv_descriptor_set, set, pDescriptorSets[i]);
 
-      if (set)
+      if (set) {
+         if (set->pool != pool) {
+            mesa_loge("sgxv: FreeDescriptorSets passed set from a different pool");
+            continue;
+         }
          set_free(dev, pool, set);
+      }
    }
    return VK_SUCCESS;
 }
@@ -243,16 +250,23 @@ sgxv_FreeDescriptorSets(VkDevice _device, VkDescriptorPool descriptorPool, uint3
 static struct sgxv_descriptor *
 descriptor_at(struct sgxv_descriptor_set *set, uint32_t binding, uint32_t element)
 {
+   if (!set || !set->layout || binding >= set->layout->binding_count)
+      return NULL;
    const struct sgxv_descriptor_set_binding_layout *bl = &set->layout->bindings[binding];
 
-   assert(bl->first + element < set->layout->descriptor_count);
+   if (bl->first >= set->layout->descriptor_count ||
+       element >= set->layout->descriptor_count - bl->first)
+      return NULL;
    return &set->descriptors[bl->first + element];
 }
 
 static void
 write_descriptor(struct sgxv_descriptor *d, const VkWriteDescriptorSet *w, uint32_t j)
 {
-   assert(d->type == w->descriptorType);
+   if (!d || d->type != w->descriptorType) {
+      mesa_loge_once("sgxv: invalid descriptor write (type=%u)", w->descriptorType);
+      return;
+   }
    switch (w->descriptorType) {
    case VK_DESCRIPTOR_TYPE_SAMPLER:
       d->image.sampler = sgxv_sampler_from_handle(w->pImageInfo[j].sampler);
@@ -348,8 +362,12 @@ sgxv_UpdateDescriptorSets(VkDevice _device, uint32_t descriptorWriteCount,
       VK_FROM_HANDLE(sgxv_descriptor_set, src, c->srcSet);
       VK_FROM_HANDLE(sgxv_descriptor_set, dst, c->dstSet);
 
-      for (uint32_t j = 0; j < c->descriptorCount; j++)
-         *descriptor_at(dst, c->dstBinding, c->dstArrayElement + j) =
-            *descriptor_at(src, c->srcBinding, c->srcArrayElement + j);
+      for (uint32_t j = 0; j < c->descriptorCount; j++) {
+         struct sgxv_descriptor *dd = descriptor_at(dst, c->dstBinding, c->dstArrayElement + j);
+         const struct sgxv_descriptor *sd = descriptor_at(src, c->srcBinding, c->srcArrayElement + j);
+
+         if (dd && sd)
+            *dd = *sd;
+      }
    }
 }

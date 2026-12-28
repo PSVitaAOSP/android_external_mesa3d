@@ -53,9 +53,9 @@ struct exec {
    enum mesa_prim prim;
 
    struct bound_set sets[BIND_POINTS][SGXV_MAX_SETS];
-   /* each bind point's push descriptor set (VK_KHR_push_descriptor), for one set layout at a
-    * time, written in place by each push: the draws before it have bound their descriptors */
-   struct sgxv_descriptor_set *push_set[BIND_POINTS];
+   /* Per-set push descriptor cache (VK_KHR_push_descriptor), avoiding UAF when
+    * pushing multiple set indices with different layouts on one bind point. */
+   struct sgxv_descriptor_set *push_set[BIND_POINTS][SGXV_MAX_SETS];
    uint8_t push[SGXV_PUSH_CONSTANTS];
    struct {
       struct sgxv_buffer *buffer;
@@ -783,7 +783,8 @@ bind_descriptors(struct exec *x, enum bind_point bp)
             if (kind == SGXV_SLOT_UBO) {
                for (uint32_t i = 0; i < bl->count; i++) {
                   const unsigned at = slot[kind] + i;
-                  assert(at + 1 < SGX_MAX_UBOS);
+                  if (at + 1 >= SGX_MAX_UBOS)
+                     return vk_errorf(x->dev, VK_ERROR_OUT_OF_DEVICE_MEMORY, "UBO slot overflow");
                   x->bound_ubo[bp][at + 1] = NULL;
                }
             }
@@ -799,7 +800,8 @@ bind_descriptors(struct exec *x, enum bind_point bp)
             case SGXV_SLOT_UBO: {
                struct pipe_constant_buffer cb = {0};
 
-               assert(at + 1 < SGX_MAX_UBOS);
+               if (at + 1 >= SGX_MAX_UBOS)
+                  return vk_errorf(x->dev, VK_ERROR_OUT_OF_DEVICE_MEMORY, "UBO slot overflow");
                x->bound_ubo[bp][at + 1] = d->buffer.buffer;
                if (!d->buffer.buffer)
                   break;
@@ -813,7 +815,8 @@ bind_descriptors(struct exec *x, enum bind_point bp)
                break;
             }
             case SGXV_SLOT_SSBO:
-               assert(at < SGX_MAX_SSBOS);
+               if (at >= SGX_MAX_SSBOS)
+                  return vk_errorf(x->dev, VK_ERROR_OUT_OF_DEVICE_MEMORY, "SSBO slot overflow");
                x->bound_ssbo[bp][at] = d->buffer.buffer;
                if (!d->buffer.buffer)
                   break;
@@ -829,7 +832,8 @@ bind_descriptors(struct exec *x, enum bind_point bp)
                /* on the stages' units (bind_textures) */
                break;
             case SGXV_SLOT_IMAGE:
-               assert(at < SGX_MAX_IMAGES);
+               if (at >= SGX_MAX_IMAGES)
+                  return vk_errorf(x->dev, VK_ERROR_OUT_OF_DEVICE_MEMORY, "image slot overflow");
                if (d->image.view || (d->type == VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER &&
                                      d->buffer_view)) {
                   any_image = true;
@@ -1274,6 +1278,12 @@ bind_descriptor_sets(struct exec *x, const VkBindDescriptorSetsInfo *info)
 
       if (!(info->stageFlags & stages))
          continue;
+      if (info->firstSet >= SGXV_MAX_SETS ||
+          info->descriptorSetCount > SGXV_MAX_SETS - info->firstSet) {
+         mesa_loge_once("sgxv: bind_descriptor_sets out of range (%u+%u)",
+                        info->firstSet, info->descriptorSetCount);
+         continue;
+      }
       for (uint32_t i = 0; i < info->descriptorSetCount; i++) {
          VK_FROM_HANDLE(sgxv_descriptor_set, set, info->pDescriptorSets[i]);
          struct bound_set *bs = &x->sets[bp][info->firstSet + i];
@@ -1292,19 +1302,29 @@ push_set(struct exec *x, enum bind_point bp, VkPipelineLayout _layout, uint32_t 
          struct sgxv_descriptor_set **out)
 {
    VK_FROM_HANDLE(vk_pipeline_layout, layout, _layout);
+
+   if (!layout || set >= SGXV_MAX_SETS || set >= layout->set_count || !layout->set_layouts[set])
+      return vk_errorf(x->dev, VK_ERROR_UNKNOWN, "push descriptor set %u out of range", set);
    struct sgxv_descriptor_set_layout *l =
       container_of(layout->set_layouts[set], struct sgxv_descriptor_set_layout, vk);
-   struct sgxv_descriptor_set *s = x->push_set[bp];
+   if (l->vk.dynamic_descriptor_count)
+      return vk_errorf(x->dev, VK_ERROR_UNKNOWN, "push descriptor set cannot have dynamic buffers");
+   struct sgxv_descriptor_set *s = x->push_set[bp][set];
 
-   assert(set < SGXV_MAX_SETS && !l->vk.dynamic_descriptor_count);
    if (!s || s->layout != l) {
-      vk_free(&x->dev->vk.alloc, s);
-      s = vk_zalloc(&x->dev->vk.alloc, sizeof(*s) + l->descriptor_count * sizeof(s->descriptors[0]),
-                    8, VK_SYSTEM_ALLOCATION_SCOPE_COMMAND);
-      x->push_set[bp] = s;
-      if (!s)
+      struct sgxv_descriptor_set *ns =
+         vk_zalloc(&x->dev->vk.alloc, sizeof(*ns) + l->descriptor_count * sizeof(ns->descriptors[0]),
+                   8, VK_SYSTEM_ALLOCATION_SCOPE_COMMAND);
+      if (!ns)
          return vk_error(x->dev, VK_ERROR_OUT_OF_HOST_MEMORY);
-      sgxv_descriptor_set_init(s, l);
+      sgxv_descriptor_set_init(ns, l);
+      if (s) {
+         if (x->sets[bp][set].set == s)
+            x->sets[bp][set].set = NULL;
+         vk_free(&x->dev->vk.alloc, s);
+      }
+      x->push_set[bp][set] = ns;
+      s = ns;
    }
    x->sets[bp][set].set = s;
    *out = s;
@@ -2645,7 +2665,10 @@ replay(struct exec *x, struct sgxv_cmd_buffer *cmd)
       case VK_CMD_PUSH_CONSTANTS2: {
          const VkPushConstantsInfo *p = e->u.push_constants2.push_constants_info;
 
-         assert(p->offset + p->size <= SGXV_PUSH_CONSTANTS);
+         if (p->offset > SGXV_PUSH_CONSTANTS || p->size > SGXV_PUSH_CONSTANTS - p->offset) {
+            result = vk_errorf(x->dev, VK_ERROR_UNKNOWN, "push constants out of range");
+            break;
+         }
          memcpy(x->push + p->offset, p->pValues, p->size);
          x->dirty_push = true;
          x->dirty_sets[BIND_COMPUTE] = 0xff;
@@ -2656,6 +2679,11 @@ replay(struct exec *x, struct sgxv_cmd_buffer *cmd)
 
          /* strides are the pipeline's: VK_EXT_extended_dynamic_state is not reported */
          assert(!c->strides);
+         if (c->first_binding >= SGXV_MAX_VERTEX_BUFFERS ||
+             c->binding_count > SGXV_MAX_VERTEX_BUFFERS - c->first_binding) {
+            result = vk_errorf(x->dev, VK_ERROR_UNKNOWN, "vertex buffer binding out of range");
+            break;
+         }
          for (uint32_t i = 0; i < c->binding_count; i++) {
             x->vb[c->first_binding + i].buffer = sgxv_buffer_from_handle(c->buffers[i]);
             x->vb[c->first_binding + i].offset = c->offsets[i];
@@ -2832,6 +2860,7 @@ sgxv_execute(struct sgxv_device *dev, struct sgxv_cmd_buffer *cmd)
 
    unbind(&x);
    for (unsigned bp = 0; bp < BIND_POINTS; bp++)
-      vk_free(&dev->vk.alloc, x.push_set[bp]);
+      for (unsigned s = 0; s < SGXV_MAX_SETS; s++)
+         vk_free(&dev->vk.alloc, x.push_set[bp][s]);
    return result;
 }

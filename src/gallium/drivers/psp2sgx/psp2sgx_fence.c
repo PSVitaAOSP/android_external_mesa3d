@@ -5,6 +5,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
+#include <time.h>
 #include <unistd.h>
 #include <xf86drm.h>
 
@@ -52,21 +53,40 @@ fence_finish(struct pipe_screen *pscreen, struct pipe_context *ctx,
              struct pipe_fence_handle *f, uint64_t timeout)
 {
    struct pollfd p;
+   struct timespec now, end;
    int ms, ret;
 
    if (f->fd < 0)
       return true;
-   if (timeout == OS_TIMEOUT_INFINITE)
-      ms = -1;
-   else
-      ms = (int)MIN2(timeout / 1000000, (uint64_t)INT32_MAX);
    p.fd = f->fd;
    p.events = POLLIN;
    p.revents = 0;
+   if (timeout == OS_TIMEOUT_INFINITE) {
+      ms = -1;
+   } else {
+      uint64_t clamped_ns = MIN2(timeout, (uint64_t)INT32_MAX * 1000000ULL);
+      clock_gettime(CLOCK_MONOTONIC, &now);
+      uint64_t end_ns = (uint64_t)now.tv_nsec + (clamped_ns % 1000000000ULL);
+      end.tv_sec = now.tv_sec + (time_t)(clamped_ns / 1000000000ULL) + (time_t)(end_ns / 1000000000ULL);
+      end.tv_nsec = (long)(end_ns % 1000000000ULL);
+      ms = (int)(clamped_ns / 1000000ULL);
+   }
    psp2sgx_trace_begin("psp2sgx fence wait");
-   do {
+   for (;;) {
       ret = poll(&p, 1, ms);
-   } while (ret < 0 && (errno == EINTR || errno == EAGAIN));
+      if (ret >= 0 || errno != EINTR)
+         break;
+      if (timeout != OS_TIMEOUT_INFINITE) {
+         clock_gettime(CLOCK_MONOTONIC, &now);
+         int64_t rem_ms = (int64_t)(end.tv_sec - now.tv_sec) * 1000 +
+                          (int64_t)(end.tv_nsec - now.tv_nsec) / 1000000;
+         if (rem_ms <= 0) {
+            ret = 0;
+            break;
+         }
+         ms = (int)MIN2(rem_ms, (int64_t)INT32_MAX);
+      }
+   }
    psp2sgx_trace_end();
    return ret > 0 && !(p.revents & (POLLERR | POLLNVAL));
 }
@@ -109,7 +129,12 @@ create_fence_fd(struct pipe_context *pctx, struct pipe_fence_handle **fence,
       *fence = NULL;
       return;
    }
-   *fence = psp2sgx_fence_create(fcntl(fd, F_DUPFD_CLOEXEC, 3));
+   int dupfd = fcntl(fd, F_DUPFD_CLOEXEC, 3);
+   if (dupfd < 0) {
+      *fence = NULL;
+      return;
+   }
+   *fence = psp2sgx_fence_create(dupfd);
 }
 
 /* The next job waits for the fence before it starts */
@@ -136,8 +161,13 @@ fence_server_sync(struct pipe_context *pctx, struct pipe_fence_handle *f,
       }
       /* Fallback if sync_merge fails */
       struct pollfd p = { .fd = ctx->in_fence_fd, .events = POLLIN };
+      int pr;
 
-      poll(&p, 1, -1);
+      do {
+         p.revents = 0;
+         pr = poll(&p, 1, -1);
+      } while ((pr < 0 && errno == EINTR) ||
+               (pr > 0 && !(p.revents & (POLLIN | POLLERR | POLLNVAL))));
       close(ctx->in_fence_fd);
    }
    ctx->in_fence_fd = fd;

@@ -158,6 +158,10 @@ enum {
 };
 
 struct u_vbuf {
+   uint32_t fast_prim_mask;
+   bool vertex_buffers_dirty;
+   bool fast_path_vb_ok;
+   bool fast_path_no_restart;
    struct u_vbuf_caps caps;
    bool has_signed_vb_offset;
 
@@ -173,10 +177,7 @@ struct u_vbuf {
    struct pipe_vertex_buffer vertex_buffer[PIPE_MAX_ATTRIBS];
    uint8_t num_vertex_buffers;
    uint8_t num_real_vertex_buffers;
-   bool vertex_buffers_dirty;
    uint32_t enabled_vb_mask;
-   bool fast_path_vb_ok;
-   bool fast_path_no_restart;
 
    uint32_t unaligned_vb_mask[2]; //16/32bit
 
@@ -430,6 +431,7 @@ u_vbuf_update_fast_path(struct u_vbuf *mgr)
    if (!mgr->ve) {
       mgr->fast_path_vb_ok = false;
       mgr->fast_path_no_restart = false;
+      mgr->fast_prim_mask = 0;
       return;
    }
    const uint32_t used_vb_mask = mgr->ve->used_vb_mask;
@@ -445,6 +447,7 @@ u_vbuf_update_fast_path(struct u_vbuf *mgr)
                           !mgr->ve->incompatible_elem_mask &&
                           !(mgr->user_vb_mask & used_vb_mask);
    mgr->fast_path_no_restart = mgr->fast_path_vb_ok && !mgr->caps.rewrite_ubyte_ibs;
+   mgr->fast_prim_mask = mgr->fast_path_no_restart ? mgr->caps.supported_prim_modes : 0;
 }
 
 void u_vbuf_set_vertex_elements(struct u_vbuf *mgr,
@@ -1475,8 +1478,8 @@ void u_vbuf_draw_vbo(struct pipe_context *pipe, const struct pipe_draw_info *inf
    struct u_vbuf *mgr = pipe->vbuf;
 
    /* Normal draw. No fallback and no user buffers. */
-   if (likely((mgr->fast_path_no_restart && !info->primitive_restart &&
-               (mgr->caps.supported_prim_modes & BITFIELD_BIT(info->mode))) ||
+   if (likely((!info->primitive_restart &&
+               (mgr->fast_prim_mask & BITFIELD_BIT(info->mode))) ||
               (mgr->fast_path_vb_ok &&
                (info->index_size != 1 || !mgr->caps.rewrite_ubyte_ibs) &&
                (!info->primitive_restart ||

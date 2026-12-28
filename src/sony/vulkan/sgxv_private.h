@@ -301,6 +301,7 @@ VK_DEFINE_NONDISP_HANDLE_CASTS(sgxv_descriptor_set_layout, vk.base, VkDescriptor
 struct sgxv_descriptor_set {
    struct vk_object_base base;
    struct sgxv_descriptor_set_layout *layout;
+   struct sgxv_descriptor_pool *pool;
    struct list_head link;       /* in its pool's sets */
    struct sgxv_descriptor descriptors[];
 };

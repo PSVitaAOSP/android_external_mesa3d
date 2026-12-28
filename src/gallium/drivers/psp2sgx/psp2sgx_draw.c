@@ -763,20 +763,14 @@ copy_sa_span(uint32_t *dst, const uint32_t *src, unsigned len)
    }
 }
 
-static uint32_t __attribute__((noinline))
-build_sa_spans_fast(struct psp2sgx_context *ctx, struct psp2sgx_job *job,
-                    const struct sgx_shader *sh, unsigned stage,
-                    const uint32_t *uconsts, bool per_draw, bool *sa_fresh)
+static bool __attribute__((noinline))
+diff_sa_spans_in_place(uint32_t *prev, const uint32_t *uconsts,
+                       const struct sgx_sa_span *spans, unsigned nspans)
 {
    STATIC_ASSERT(sizeof(struct sgx_sa_span) == 4 &&
                  offsetof(struct sgx_sa_span, dst) == 0 &&
                  offsetof(struct sgx_sa_span, len) == 1 &&
                  offsetof(struct sgx_sa_span, src) == 2);
-   uint32_t *prev = job->last_sa_img[stage];
-   const struct sgx_sa_span *spans = sh->sa_dyn_spans;
-   const unsigned nspans = sh->num_sa_spans;
-   bool same = true;
-
    for (unsigned s = 0; s < nspans; s++) {
       uint32_t raw;
       memcpy(&raw, &spans[s], 4);
@@ -789,7 +783,6 @@ build_sa_spans_fast(struct psp2sgx_context *ctx, struct psp2sgx_job *job,
       if (len == 2) {
          const uint32_t v0 = src[0], v1 = src[1];
          if (((v0 ^ dst[0]) | (v1 ^ dst[1])) != 0) {
-            same = false;
             dst[0] = v0;
             dst[1] = v1;
             for (s++; s < nspans; s++) {
@@ -798,12 +791,11 @@ build_sa_spans_fast(struct psp2sgx_context *ctx, struct psp2sgx_job *job,
                copy_sa_span(prev + (raw2 & 0xffu), uconsts + (raw2 >> 16),
                             (raw2 >> 8) & 0xffu);
             }
-            break;
+            return true;
          }
       } else if (len == 4) {
          const uint32_t v0 = src[0], v1 = src[1], v2 = src[2], v3 = src[3];
          if (v0 != dst[0] || v1 != dst[1] || v2 != dst[2] || v3 != dst[3]) {
-            same = false;
             dst[0] = v0;
             dst[1] = v1;
             dst[2] = v2;
@@ -814,7 +806,7 @@ build_sa_spans_fast(struct psp2sgx_context *ctx, struct psp2sgx_job *job,
                copy_sa_span(prev + (raw2 & 0xffu), uconsts + (raw2 >> 16),
                             (raw2 >> 8) & 0xffu);
             }
-            break;
+            return true;
          }
       } else {
          bool diff = false;
@@ -828,19 +820,29 @@ build_sa_spans_fast(struct psp2sgx_context *ctx, struct psp2sgx_job *job,
             }
          }
          if (diff) {
-            same = false;
             for (s++; s < nspans; s++) {
                uint32_t raw2;
                memcpy(&raw2, &spans[s], 4);
                copy_sa_span(prev + (raw2 & 0xffu), uconsts + (raw2 >> 16),
                             (raw2 >> 8) & 0xffu);
             }
-            break;
+            return true;
          }
       }
    }
+   return false;
+}
 
-   if (same) {
+static uint32_t __attribute__((noinline))
+build_sa_spans_fast(struct psp2sgx_context *ctx, struct psp2sgx_job *job,
+                    const struct sgx_shader *sh, unsigned stage,
+                    const uint32_t *uconsts, bool per_draw, bool *sa_fresh)
+{
+   uint32_t *prev = job->last_sa_img[stage];
+   const bool changed = diff_sa_spans_in_place(prev, uconsts, sh->sa_dyn_spans,
+                                               sh->num_sa_spans);
+
+   if (!changed) {
       job->last_sa_sh[stage] = sh;
       if (!per_draw && !sh->num_images)
          ctx->dirty_sa[stage] = false;
@@ -941,10 +943,11 @@ build_sa(struct psp2sgx_context *ctx, struct psp2sgx_job *job,
    const bool can_dedup = stage < 2 && sh->num_sa <= 128 && !sh->num_mem_tex;
    const bool per_draw = (stage == 0 && d->vs && d->vs->sa_per_draw) ||
                          (stage == 1 && d->fs && d->fs->sa_per_draw);
+   const uint32_t last_va = can_dedup ? job->last_sa_va[stage] : 0;
    if (can_dedup && !per_draw && !ctx->dirty_sa[stage] && !sh->num_images &&
-       job->last_sa_va[stage] && job->last_sa_sh[stage] == sh &&
+       last_va && job->last_sa_sh[stage] == sh &&
        job->last_sa_len[stage] == sh->num_sa)
-      return job->last_sa_va[stage];
+      return last_va;
    const struct psp2sgx_constbuf *cb = &ctx->constbuf[stage][0];
    const float *consts = NULL;
    unsigned num_consts = 0;
@@ -966,9 +969,9 @@ build_sa(struct psp2sgx_context *ctx, struct psp2sgx_job *job,
    const bool fast_dyn = can_dedup && sh->sa_dyn_idx && sh->sa_template;
    const bool reuse_lit = fast_dyn && job->last_sa_sh[stage] == sh &&
                           job->last_sa_len[stage] == sh->num_sa &&
-                          job->last_sa_va[stage] != 0;
+                          last_va != 0;
    uint32_t img_buf[128] __attribute__((aligned(16)));
-   bool same = can_dedup && job->last_sa_va[stage] &&
+   bool same = can_dedup && last_va &&
                job->last_sa_len[stage] == sh->num_sa &&
                (!fast_dyn || reuse_lit);
    bool in_place = false;
@@ -1596,7 +1599,7 @@ finish_sa:
          job->last_sa_sh[stage] = sh;
          if (!per_draw && !sh->num_images)
             ctx->dirty_sa[stage] = false;
-         return job->last_sa_va[stage];
+         return last_va;
       }
       uint32_t *dst = psp2sgx_job_alloc(job, false, sh->num_sa * 4, 16, &va);
       if (!dst) {
@@ -1783,6 +1786,7 @@ prepare_fetch(struct psp2sgx_context *ctx, struct psp2sgx_job *job,
    if (!ctx->vtx || !ctx->vtx->num)
       return true;
    const uint32_t mask = vs->attribs_read & ((1u << ctx->vtx->num) - 1u);
+   struct psp2sgx_bo *last_bo = NULL;
    u_foreach_bit(a, mask) {
       const struct pipe_vertex_element *e;
       struct psp2sgx_resource *rsc;
@@ -1816,7 +1820,10 @@ prepare_fetch(struct psp2sgx_context *ctx, struct psp2sgx_job *job,
       if (vs->attrib_words_read[a] > 0 && vs->attrib_words_read[a] < words)
          words = vs->attrib_words_read[a];
       f->words = words;
-      psp2sgx_job_add_bo_ta(job, rsc->bo, false);
+      if (rsc->bo != last_bo) {
+         psp2sgx_job_add_bo_ta(job, rsc->bo, false);
+         last_bo = rsc->bo;
+      }
    }
    return true;
 }
