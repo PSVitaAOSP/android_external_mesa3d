@@ -695,20 +695,31 @@ psp2sgx_job_draw(struct psp2sgx_job *job, const struct psp2sgx_draw *d)
    /* 1. fragment secondary program: constants, texture state, and uniform-hoisted ALU */
    const uint32_t fs_sec_va = d->fs->sec_va ? d->fs->sec_va : st->dummy_fs;
    const unsigned fs_sa_regs = MAX2(fs->num_sa, fs->gxp_sec_regs);
-   if (job->last_fs_sec && job->last_fs_sa == d->fs_sa_address &&
-       job->last_fs_num_sa == fs->num_sa && job->last_fs_sec_va == fs_sec_va) {
-      fs_sec = job->last_fs_sec;
-      fs_sec_units = job->last_fs_sec_units;
-   } else {
-      fs_sec = secondary_pds(job, d->fs_sa_address, fs->num_sa,
-                             doutu0(screen, 1, fs_sec_va, 0),
-                             d->fs->sec_va ? DOUTU1_SDSOFT : 0, &fs_sec_units);
-      if (fs_sec) {
-         job->last_fs_sa = d->fs_sa_address;
-         job->last_fs_num_sa = fs->num_sa;
-         job->last_fs_sec_va = fs_sec_va;
-         job->last_fs_sec = fs_sec;
-         job->last_fs_sec_units = fs_sec_units;
+   {
+      bool fs_sec_hit = false;
+      for (unsigned c = 0; c < PSP2SGX_SEC_PDS_CACHE; c++) {
+         if (job->fs_sec_cache[c].pds &&
+             job->fs_sec_cache[c].sa == d->fs_sa_address &&
+             job->fs_sec_cache[c].num_sa == fs->num_sa &&
+             job->fs_sec_cache[c].sec_va == fs_sec_va) {
+            fs_sec = job->fs_sec_cache[c].pds;
+            fs_sec_units = job->fs_sec_cache[c].units;
+            fs_sec_hit = true;
+            break;
+         }
+      }
+      if (!fs_sec_hit) {
+         fs_sec = secondary_pds(job, d->fs_sa_address, fs->num_sa,
+                                doutu0(screen, 1, fs_sec_va, 0),
+                                d->fs->sec_va ? DOUTU1_SDSOFT : 0, &fs_sec_units);
+         if (fs_sec) {
+            unsigned slot = job->fs_sec_next++ % PSP2SGX_SEC_PDS_CACHE;
+            job->fs_sec_cache[slot].sa = d->fs_sa_address;
+            job->fs_sec_cache[slot].num_sa = fs->num_sa;
+            job->fs_sec_cache[slot].sec_va = fs_sec_va;
+            job->fs_sec_cache[slot].pds = fs_sec;
+            job->fs_sec_cache[slot].units = fs_sec_units;
+         }
       }
    }
 
@@ -1005,22 +1016,31 @@ psp2sgx_job_draw(struct psp2sgx_job *job, const struct psp2sgx_draw *d)
    const uint32_t vs_sec_va = d->vs->sec_va ? d->vs->sec_va : st->dummy_vs;
    const unsigned vs_sa_regs = MAX2(vs->num_sa, vs->gxp_sec_regs);
    if (vs->num_sa || d->vs->sec_va) {
-      if (job->last_vs_sec && job->last_vs_sa == d->vs_sa_address &&
-          job->last_vs_num_sa == vs->num_sa && job->last_vs_sec_va == vs_sec_va) {
-         vs_sec = job->last_vs_sec;
-         vs_sec_units = job->last_vs_sec_units;
-      } else {
+      bool vs_sec_hit = false;
+      for (unsigned c = 0; c < PSP2SGX_SEC_PDS_CACHE; c++) {
+         if (job->vs_sec_cache[c].pds &&
+             job->vs_sec_cache[c].sa == d->vs_sa_address &&
+             job->vs_sec_cache[c].num_sa == vs->num_sa &&
+             job->vs_sec_cache[c].sec_va == vs_sec_va) {
+            vs_sec = job->vs_sec_cache[c].pds;
+            vs_sec_units = job->vs_sec_cache[c].units;
+            vs_sec_hit = true;
+            break;
+         }
+      }
+      if (!vs_sec_hit) {
          vs_sec = secondary_pds(job, d->vs_sa_address, vs->num_sa,
                                 doutu0(screen, 0, vs_sec_va, 0),
                                 d->vs->sec_va ? DOUTU1_SDSOFT : 0,
                                 &vs_sec_units);
          if (!vs_sec)
             return false;
-         job->last_vs_sa = d->vs_sa_address;
-         job->last_vs_num_sa = vs->num_sa;
-         job->last_vs_sec_va = vs_sec_va;
-         job->last_vs_sec = vs_sec;
-         job->last_vs_sec_units = vs_sec_units;
+         unsigned slot = job->vs_sec_next++ % PSP2SGX_SEC_PDS_CACHE;
+         job->vs_sec_cache[slot].sa = d->vs_sa_address;
+         job->vs_sec_cache[slot].num_sa = vs->num_sa;
+         job->vs_sec_cache[slot].sec_va = vs_sec_va;
+         job->vs_sec_cache[slot].pds = vs_sec;
+         job->vs_sec_cache[slot].units = vs_sec_units;
       }
    }
 

@@ -8,6 +8,7 @@
 #include <array>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <map>
 #include <numeric>
 #include <optional>
@@ -42,30 +43,45 @@ struct Ref {
 
 class RefList {
 public:
+    static constexpr std::size_t InlineCap = 12;
+
     void clear() {
-        items.clear();
+        inline_n = 0;
+        if (!spill.empty()) {
+            spill.clear();
+        }
     }
     void push_back(const Ref& r) {
-        items.push_back(r);
+        if (spill.empty() && inline_n < InlineCap) {
+            inline_items[inline_n++] = r;
+            return;
+        }
+        if (spill.empty()) {
+            spill.reserve(InlineCap * 2);
+            spill.insert(spill.end(), inline_items, inline_items + inline_n);
+        }
+        spill.push_back(r);
     }
     [[nodiscard]] std::size_t size() const {
-        return items.size();
+        return spill.empty() ? inline_n : spill.size();
     }
     [[nodiscard]] bool empty() const {
-        return items.empty();
+        return spill.empty() && inline_n == 0;
     }
     const Ref& operator[](std::size_t k) const {
-        return items[k];
+        return spill.empty() ? inline_items[k] : spill[k];
     }
     const Ref* begin() const {
-        return items.data();
+        return spill.empty() ? inline_items : spill.data();
     }
     const Ref* end() const {
-        return items.data() + items.size();
+        return spill.empty() ? (inline_items + inline_n) : (spill.data() + spill.size());
     }
 
 private:
-    std::vector<Ref> items;
+    Ref inline_items[InlineCap];
+    uint8_t inline_n = 0;
+    std::vector<Ref> spill;
 };
 
 /// The registers an instruction touches, in a fixed order; `hi` of a four-wide move is
@@ -870,7 +886,16 @@ struct QuadLanesTable {
     void Reset(std::size_t n, uint32_t qw) {
         rows = n;
         qwords = qw;
-        data.assign(n * 4 * static_cast<std::size_t>(qw), 0);
+        const std::size_t sz = n * 4 * static_cast<std::size_t>(qw);
+        data.resize(sz);
+        if (sz != 0) {
+            std::memset(data.data(), 0, sz * sizeof(uint64_t));
+        }
+    }
+    void ResizeUninit(std::size_t n, uint32_t qw) {
+        rows = n;
+        qwords = qw;
+        data.resize(n * 4 * static_cast<std::size_t>(qw));
     }
     void Clear() {
         rows = 0;
@@ -923,7 +948,10 @@ struct Interval {
         end = 0;
         used = temp_or_pa = temp_only = false;
         home.reset();
-        active.assign(words, 0);
+        active.resize(words);
+        if (words != 0) {
+            std::memset(active.data(), 0, words * sizeof(uint64_t));
+        }
     }
 };
 
@@ -1449,10 +1477,13 @@ void Lowering::Liveness(bool precise) {
         }
     }
 
-    live.Reset(n, qwords);
-    live_in.Reset(n, qwords);
     const uint32_t row_words = 4 * qwords;
     if (!has_branch) {
+        live.ResizeUninit(n, qwords);
+        live_in.ResizeUninit(n, qwords);
+        if (n > 0) {
+            std::memset(live.Lane(n - 1, 0), 0, row_words * sizeof(uint64_t));
+        }
         for (std::size_t i = n; i-- > 0;) {
             uint64_t* li_out = live.Lane(i, 0);
             uint64_t* li_in = live_in.Lane(i, 0);
@@ -1472,6 +1503,8 @@ void Lowering::Liveness(bool precise) {
             }
         }
     } else {
+        live.Reset(n, qwords);
+        live_in.Reset(n, qwords);
         std::vector<uint64_t> out_buf(row_words, 0);
         bool changed = true;
         while (changed) {
@@ -1510,9 +1543,12 @@ void Lowering::Liveness(bool precise) {
     // only part was written keeps the rest live from the program's start otherwise (the
     // evaluation draw's variants: every quad live at once). Forward: the lanes some write
     // reaches before (reached_in) and after (reached_out) each instruction.
-    reached_in.Reset(n, qwords);
-    reached_out.Reset(n, qwords);
     if (!has_branch) {
+        reached_in.ResizeUninit(n, qwords);
+        reached_out.ResizeUninit(n, qwords);
+        if (n > 0) {
+            std::memset(reached_in.Lane(0, 0), 0, row_words * sizeof(uint64_t));
+        }
         for (std::size_t i = 0; i < n; i++) {
             const uint64_t* ri = reached_in.Lane(i, 0);
             const uint64_t* wi = writes.Lane(i, 0);
@@ -1531,6 +1567,8 @@ void Lowering::Liveness(bool precise) {
             }
         }
     } else {
+        reached_in.Reset(n, qwords);
+        reached_out.Reset(n, qwords);
         for (bool grew = true; grew;) {
             grew = false;
             for (std::size_t i = 0; i < n; i++) {

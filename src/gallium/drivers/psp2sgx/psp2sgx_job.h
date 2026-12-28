@@ -199,8 +199,12 @@ struct psp2sgx_job {
    uint8_t last_fs_link[SGX_MAX_VARYINGS];
    uint32_t last_pds_tex[SGX_MAX_FS_PDS_TEX][4];
    uint32_t last_fs_prim, last_fs_prim_units;
-   uint32_t last_fs_sa, last_fs_num_sa, last_fs_sec_va, last_fs_sec, last_fs_sec_units;
-   uint32_t last_vs_sa, last_vs_num_sa, last_vs_sec_va, last_vs_sec, last_vs_sec_units;
+   /* 4-entry per-job secondary PDS caches (match vs_pds_cache) */
+#define PSP2SGX_SEC_PDS_CACHE 4
+   struct {
+      uint32_t sa, num_sa, sec_va, pds, units;
+   } fs_sec_cache[PSP2SGX_SEC_PDS_CACHE], vs_sec_cache[PSP2SGX_SEC_PDS_CACHE];
+   uint8_t fs_sec_next, vs_sec_next;
    bool has_last_state;
    uint32_t last_state[24];
    uint32_t last_state_fs_sec, last_state_fs_prim;

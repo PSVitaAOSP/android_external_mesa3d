@@ -769,55 +769,46 @@ usse_sop2_blend(uint64_t *w, const struct usse_blend *b, struct usse_reg src,
        s2.bank == USSE_CONST || dx)
       return fail("usse: SOP2 takes unified-store operands");
 
-   put(&f, 'p', 0);                     /* SPRED_ALWAYS */
-   put(&f, 's', 1);                     /* SKIPINV, as the DDK (b) */
-   put(&f, 'n', 0);
-   put(&f, 'd', 0);
-   put(&f, 'e', end);                   /* EURASIA_USE1_END (b) */
-   put(&f, 'r', x1);
-   put(&f, 'c', x2);
-   put(&f, 'R', 0);                     /* no repeat */
-   put(&f, 'x', blend_csel[cs][0]);
-   put(&f, 'C', blend_csel[cs][1]);
-   put(&f, 'y', blend_csel[cd][0]);
-   put(&f, 'D', blend_csel[cd][1]);
-   put(&f, 'A', blend_asel[as][0]);
-   put(&f, 'M', blend_asel[as][1]);
-   put(&f, 'B', blend_asel[ad][0]);
-   put(&f, 'N', blend_asel[ad][1]);
-   put(&f, 't', db);
-   put(&f, 'k', b1);
-   put(&f, 'l', b2);
-   put(&f, 'g', dn);
-   put(&f, 'm', 0);                     /* SRC1MOD_NONE */
-   put(&f, 'o', blend_op[b->col_eq]);
-   put(&f, 'a', blend_op[b->alpha_eq]);
-   put(&f, 'w', 0);                     /* ASRC1MOD_NONE */
-   put(&f, 'z', neg_alpha);             /* ADSTMOD_NEGATE */
-   put(&f, 'h', n1);
-   put(&f, 'j', n2);
-   return pack(w, PAT_SOP2, &f);
+   *w = UINT64_C(0x8000000000000000) |
+        ((uint64_t)blend_csel[cs][1] << 56) |
+        (UINT64_C(1) << 55) |                        /* SKIPINV */
+        ((uint64_t)blend_asel[as][0] << 52) |
+        ((uint64_t)end << 50) |                      /* EURASIA_USE1_END */
+        (x1 << 49) |
+        (x2 << 48) |
+        ((uint64_t)blend_csel[cd][1] << 47) |
+        ((uint64_t)blend_asel[as][1] << 43) |
+        ((uint64_t)blend_asel[ad][0] << 41) |
+        ((uint64_t)blend_csel[cs][0] << 38) |
+        ((uint64_t)blend_csel[cd][0] << 35) |
+        ((uint64_t)blend_asel[ad][1] << 34) |
+        (db << 32) |
+        (b1 << 30) |
+        (b2 << 28) |
+        (dn << 21) |
+        ((uint64_t)blend_op[b->col_eq] << 18) |
+        ((uint64_t)blend_op[b->alpha_eq] << 16) |
+        ((uint64_t)neg_alpha << 14) |                /* ADSTMOD_NEGATE */
+        (n1 << 7) |
+        n2;
+   return true;
 }
 
 bool
 usse_limm(uint64_t *w, struct usse_reg dst, uint32_t value)
 {
-   struct fields f = { .v = { 0 } };
    uint64_t db, dx, dn;
 
    if (!dst_bank(dst, &db, &dx) || !single_num(dst, 7, &dn))
       return false;
-   put(&f, 's', 0);
-   put(&f, 'n', 0);
-   put(&f, 'd', dx);
-   put(&f, 'e', 0);
-   put(&f, 'i', (value >> 26) & 0x3f);
-   put(&f, 'p', 0);
-   put(&f, 'm', (value >> 21) & 0x1f);
-   put(&f, 't', db);
-   put(&f, 'u', dn);
-   put(&f, 'v', value & 0x1fffff);
-   return pack(w, PAT_LIMM, &f);
+   *w = UINT64_C(0xfc20000000000000) |
+        (dx << 51) |
+        (((uint64_t)(value >> 26) & 0x3full) << 44) |
+        (((uint64_t)(value >> 21) & 0x1full) << 36) |
+        (db << 32) |
+        (dn << 21) |
+        ((uint64_t)value & 0x1fffffull);
+   return true;
 }
 
 uint64_t usse_phas_last(void) { return 0xfa44070000000000ull; }

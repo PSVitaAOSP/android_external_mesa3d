@@ -622,6 +622,7 @@ private:
    std::unordered_set<const nir_instr *> pack_u8_skip;
    struct UnpackU8Vec4 {
       nir_def *packed;
+      uint8_t packed_comp;
       uint8_t swz[4];
    };
    std::unordered_map<const nir_def *, UnpackU8Vec4> unpack_u8_vec4;
@@ -4390,15 +4391,21 @@ Tx::Alu(nir_alu_instr *alu)
          auto uit = unpack_u8_vec4.find(&alu->def);
          if (uit != unpack_u8_vec4.end()) {
             Operand pk = Value(uit->second.packed);
+            const unsigned pcomp = uit->second.packed_comp;
+            const Ch pch = pk.swz[pcomp];
             const bool pk_even = (pk.reg.bank == Bank::Virtual || pk.reg.bank == Bank::Temp ||
                                   pk.reg.bank == Bank::PrimAttr) &&
-                                 (pk.reg.n & 1u) == 0 && pk.swz[0] == Ch::X &&
+                                 (pk.reg.n & 1u) == 0 &&
+                                 static_cast<unsigned>(pch) <= static_cast<unsigned>(Ch::W) &&
+                                 (static_cast<unsigned>(pch) & 1u) == 0u &&
                                  pk.mod == Mod::None;
             Operand src_even;
             Reg src_reg = pk.reg;
-            if (!pk_even) {
+            if (pk_even) {
+               src_reg = PairOf(pk.reg, pch);
+            } else {
                src_even = Fresh(2);
-               MoveLane(src_even.reg, 1, pk, 0, Pred::None);
+               MoveLane(src_even.reg, 1, pk, pcomp, Pred::None);
                src_reg = src_even.reg;
             }
             r = Fresh(4);
@@ -8738,8 +8745,9 @@ Tx::CountUses()
    pack_u8_skip.clear();
    unpack_u8_vec4.clear();
    if (!key->gxp_mode) {
-      auto match_u8_byte = [](nir_def *d, unsigned comp, nir_def *&src_out, unsigned &byte_out,
-                              std::vector<const nir_instr *> &ops, nir_block *blk) -> bool {
+      auto match_u8_byte = [](nir_def *d, unsigned comp, nir_def *&src_out, unsigned &comp_out,
+                              unsigned &byte_out, std::vector<const nir_instr *> &ops,
+                              nir_block *blk) -> bool {
          nir_instr *mi = nir_def_instr(d);
          if (mi->type != nir_instr_type_alu || mi->block != blk)
             return false;
@@ -8771,6 +8779,7 @@ Tx::CountUses()
          nir_alu_instr *ba = nir_instr_as_alu(bi);
          const unsigned bc = ua->src[0].swizzle[uc];
          nir_def *packed = nullptr;
+         unsigned packed_comp = 0;
          unsigned byte_idx = 0;
          if (ba->op == nir_op_ushr) {
             if (!nir_src_is_const(ba->src[1].src))
@@ -8779,6 +8788,7 @@ Tx::CountUses()
             if (sh != 24u || ba->src[0].src.ssa->bit_size != 32)
                return false;
             packed = ba->src[0].src.ssa;
+            packed_comp = ba->src[0].swizzle[bc];
             byte_idx = 3u;
          } else if (ba->op == nir_op_iand) {
             int mask_idx = -1;
@@ -8806,10 +8816,12 @@ Tx::CountUses()
                if ((sh != 8u && sh != 16u && sh != 24u) || ea->src[0].src.ssa->bit_size != 32)
                   return false;
                packed = ea->src[0].src.ssa;
+               packed_comp = ea->src[0].swizzle[ec];
                byte_idx = sh >> 3;
                ops.push_back(ei);
-            } else if (es->bit_size == 32 && es->num_components == 1) {
+            } else if (es->bit_size == 32) {
                packed = es;
+               packed_comp = ec;
                byte_idx = 0u;
             } else {
                return false;
@@ -8817,12 +8829,13 @@ Tx::CountUses()
          } else {
             return false;
          }
-         if (!packed || packed->num_components != 1 || packed->bit_size != 32)
+         if (!packed || packed->bit_size != 32 || packed_comp >= packed->num_components)
             return false;
          ops.push_back(bi);
          ops.push_back(ui);
          ops.push_back(mi);
          src_out = packed;
+         comp_out = packed_comp;
          byte_out = byte_idx;
          return true;
       };
@@ -8834,25 +8847,31 @@ Tx::CountUses()
             if (vec->op != nir_op_vec4 || vec->def.bit_size != 32)
                continue;
             nir_def *packed = nullptr;
+            unsigned packed_comp = 0;
             uint8_t swz[4]{};
             std::vector<const nir_instr *> ops;
             bool ok = true;
             for (unsigned c = 0; c < 4 && ok; c++) {
                nir_def *cur = nullptr;
+               unsigned cur_comp = 0;
                unsigned bi = 0;
-               if (!match_u8_byte(vec->src[c].src.ssa, vec->src[c].swizzle[0], cur, bi, ops, block)) {
+               if (!match_u8_byte(vec->src[c].src.ssa, vec->src[c].swizzle[0], cur, cur_comp, bi,
+                                  ops, block)) {
                   ok = false;
                   break;
                }
-               if (!packed)
+               if (!packed) {
                   packed = cur;
-               else if (packed != cur)
+                  packed_comp = cur_comp;
+               } else if (packed != cur || packed_comp != cur_comp) {
                   ok = false;
+               }
                swz[c] = static_cast<uint8_t>(bi);
             }
             if (!ok || !packed)
                continue;
-            UnpackU8Vec4 entry{packed, {swz[0], swz[1], swz[2], swz[3]}};
+            UnpackU8Vec4 entry{packed, static_cast<uint8_t>(packed_comp),
+                               {swz[0], swz[1], swz[2], swz[3]}};
             unpack_u8_vec4[&vec->def] = entry;
             vals[packed->index].uses++;
             /* Iteratively mark intermediate ops in pack_u8_skip when all of their

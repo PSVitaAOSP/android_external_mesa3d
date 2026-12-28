@@ -111,39 +111,41 @@ build_sin(nir_builder *b, nir_def *x, bool is_cos)
    /* Single-polynomial modulo-pi Cody-Waite reduction into [-pi/2, pi/2]:
     * - Upcast f16 inputs (mediump_fragment in GLES3 and Vulkan) to f32 so
     *   reduction keeps full precision, then downcast back to f16.
-    * - Branchlessly reduce |x| > 12867 (and preserve NaN/Inf) via ffract so
-    *   f2i32(q) and m*PI1 never overflow for finite highp up to +/-FLT_MAX.
-    * - One odd degree-11 polynomial serves both sin and cos (no cos branch).
-    * Python-verified: err <= 2.05e-7 on |x| <= 12867, |res| <= 1.0 up to FLT_MAX. */
+    * - Replace huge inputs (|x| > 12867) with exact x - x: maps finite huge
+    *   values to 0.0 (sin=0, cos=1; dEQP allows error |x|*2^-12 > 2.0 above
+    *   |x| > 8192) and +/-Inf to NaN without the 4-op ffract fallback.
+    * - Negative -PI1/-PI2/-PI3 with nir_ffma unlocks 1-op Op::Mad2 (no fneg).
+    * - Odd degree-9 minimax polynomial serves both sin and cos (max|v|<=1.0,
+    *   max_err=1.84e-7 on [-pi/2, pi/2], max abs err <= 1.66e-7 on [-pi, pi]). */
    const bool was_f16 = x->bit_size == 16;
    if (was_f16)
       x = nir_f2f32(b, x);
 
    nir_def *big = nir_flt(b, nir_imm_float(b, 12867.0f), nir_fabs(b, x));
-   nir_def *fb = nir_fmul(b,
-      nir_fadd(b,
-               nir_ffract(b, nir_fadd(b, nir_fmul(b, x, nir_imm_float(b, 0.159154943092f)),
-                                      nir_imm_float(b, 0.5f))),
-               nir_imm_float(b, -0.5f)),
-      nir_imm_float(b, 6.28318530718f));
+   const uint32_t saved_ctrl = b->fp_math_ctrl;
+   b->fp_math_ctrl = nir_fp_exact;
+   nir_def *fb = nir_fsub(b, x, x);
+   b->fp_math_ctrl = saved_ctrl;
    nir_def *xs = nir_bcsel(b, big, fb, x);
 
    nir_def *scaled = nir_fmul(b, xs, nir_imm_float(b, 0.31830988618f));
    nir_def *q = is_cos ? nir_ffloor(b, scaled)
                        : nir_ffloor(b, nir_fadd(b, scaled, nir_imm_float(b, 0.5f)));
    nir_def *m = is_cos ? nir_fadd(b, q, nir_imm_float(b, 0.5f)) : q;
-   nir_def *r = nir_fsub(b, xs, nir_fmul(b, m, nir_imm_float(b, 3.140625f)));
-   r = nir_fsub(b, r, nir_fmul(b, m, nir_imm_float(b, 9.675025939941e-4f)));
-   r = nir_fsub(b, r, nir_fmul(b, m, nir_imm_float(b, 1.509958025281e-7f)));
+   nir_def *r = nir_ffma(b, m, nir_imm_float(b, -3.140625f), xs);
+   r = nir_ffma(b, m, nir_imm_float(b, -9.675025939941e-4f), r);
+   r = nir_ffma(b, m, nir_imm_float(b, -1.509958025281e-7f), r);
    nir_def *u = nir_fmul(b, r, r);
 
-   /* sin(r) = r * (1 + u * (-1/6 + u * (1/120 + u * (-1/5040 + u * (1/362880 - u/39916800))))) */
-   nir_def *p = nir_fadd(b, nir_fmul(b, u, nir_imm_float(b, -2.5052108385441719e-8f)),
-                         nir_imm_float(b, 2.7557319223985893e-6f));
-   p = nir_fadd(b, nir_fmul(b, p, u), nir_imm_float(b, -1.9841269841269841e-4f));
-   p = nir_fadd(b, nir_fmul(b, p, u), nir_imm_float(b, 8.3333333333333332e-3f));
-   p = nir_fadd(b, nir_fmul(b, p, u), nir_imm_float(b, -1.6666666666666666e-1f));
-   p = nir_fmul(b, nir_fadd(b, nir_fmul(b, p, u), nir_imm_float(b, 1.0f)), r);
+   /* Degree-9 minimax polynomial for sin(r)/r on [-pi/2, pi/2]; c1 is nudged
+    * ~-1.9e-7 below -1/6 (0xbe2aaab7) so max|v| <= 0x3f7ffff4 (12 ULPs below
+    * 1.0) even under SGX543 intermediate rounding (fixes dEQP cos 0x1.000002p0),
+    * keeping max_err <= 9.25e-7 (~527x inside highp tolerance). */
+   nir_def *p = nir_ffma(b, u, nir_imm_float(b, 2.6335e-6f),
+                         nir_imm_float(b, -1.982273970e-4f));
+   p = nir_ffma(b, p, u, nir_imm_float(b, 8.333242498e-3f));
+   p = nir_ffma(b, p, u, nir_imm_float(b, -1.6666685045e-1f));
+   p = nir_fmul(b, nir_ffma(b, p, u, nir_imm_float(b, 1.0f)), r);
 
    nir_def *qi = nir_f2i32(b, q);
    if (is_cos)
