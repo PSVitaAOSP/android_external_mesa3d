@@ -302,47 +302,109 @@ static void
 bind_pipeline(struct exec *x, struct sgxv_pipeline *pipeline)
 {
    const struct vk_graphics_pipeline_state *s = &pipeline->state;
+   const bool same = x->pipeline == pipeline;
+   bool dirty_vp = !same, dirty_rast = !same, dirty_dsa = !same;
+   bool dirty_bc = !same, dirty_sref = !same;
 
 #define STATIC(state) !BITSET_TEST(s->dynamic, MESA_VK_DYNAMIC_##state)
    if (s->vp) {
-      if (STATIC(VP_VIEWPORTS) && s->vp->viewport_count)
-         x->viewport = s->vp->viewports[0];
-      if (STATIC(VP_SCISSORS) && s->vp->scissor_count)
-         x->scissor = s->vp->scissors[0];
+      if (STATIC(VP_VIEWPORTS) && s->vp->viewport_count) {
+         if (memcmp(&x->viewport, &s->vp->viewports[0], sizeof(x->viewport)) != 0) {
+            x->viewport = s->vp->viewports[0];
+            dirty_vp = true;
+         }
+      }
+      if (STATIC(VP_SCISSORS) && s->vp->scissor_count) {
+         if (memcmp(&x->scissor, &s->vp->scissors[0], sizeof(x->scissor)) != 0) {
+            x->scissor = s->vp->scissors[0];
+            dirty_vp = true;
+         }
+      }
    } else {
       /* no viewport state under a static rasterizer discard, but the vertex stages run: a
        * zero viewport and scissor stopped the TA */
-      x->viewport = (VkViewport){ .width = 1.0f, .height = 1.0f, .maxDepth = 1.0f };
-      x->scissor = (VkRect2D){ .extent = { 1, 1 } };
+      const VkViewport vp = { .width = 1.0f, .height = 1.0f, .maxDepth = 1.0f };
+      const VkRect2D sc = { .extent = { 1, 1 } };
+      if (memcmp(&x->viewport, &vp, sizeof(vp)) != 0) {
+         x->viewport = vp;
+         dirty_vp = true;
+      }
+      if (memcmp(&x->scissor, &sc, sizeof(sc)) != 0) {
+         x->scissor = sc;
+         dirty_vp = true;
+      }
    }
-   if (STATIC(RS_LINE_WIDTH))
-      x->line_width = s->rs->line.width;
+   if (STATIC(RS_LINE_WIDTH)) {
+      if (memcmp(&x->line_width, &s->rs->line.width, sizeof(x->line_width)) != 0) {
+         x->line_width = s->rs->line.width;
+         dirty_rast = true;
+      }
+   }
    if (STATIC(RS_DEPTH_BIAS_FACTORS)) {
-      x->depth_bias.constant = s->rs->depth_bias.constant_factor;
-      x->depth_bias.clamp = s->rs->depth_bias.clamp;
-      x->depth_bias.slope = s->rs->depth_bias.slope_factor;
+      const float c = s->rs->depth_bias.constant_factor;
+      const float cl = s->rs->depth_bias.clamp;
+      const float sl = s->rs->depth_bias.slope_factor;
+      if (memcmp(&x->depth_bias.constant, &c, sizeof(c)) != 0 ||
+          memcmp(&x->depth_bias.clamp, &cl, sizeof(cl)) != 0 ||
+          memcmp(&x->depth_bias.slope, &sl, sizeof(sl)) != 0) {
+         x->depth_bias.constant = c;
+         x->depth_bias.clamp = cl;
+         x->depth_bias.slope = sl;
+         dirty_rast = true;
+      }
    }
-   if (STATIC(CB_BLEND_CONSTANTS) && s->cb)
-      memcpy(x->blend_constants, s->cb->blend_constants, sizeof(x->blend_constants));
+   if (STATIC(CB_BLEND_CONSTANTS) && s->cb) {
+      if (memcmp(x->blend_constants, s->cb->blend_constants, sizeof(x->blend_constants)) != 0) {
+         memcpy(x->blend_constants, s->cb->blend_constants, sizeof(x->blend_constants));
+         dirty_bc = true;
+      }
+   }
    if (s->ds) {
       if (STATIC(DS_STENCIL_COMPARE_MASK)) {
-         x->stencil[0].compare_mask = s->ds->stencil.front.compare_mask;
-         x->stencil[1].compare_mask = s->ds->stencil.back.compare_mask;
+         const uint8_t f = (uint8_t)s->ds->stencil.front.compare_mask;
+         const uint8_t b = (uint8_t)s->ds->stencil.back.compare_mask;
+         if (x->stencil[0].compare_mask != f || x->stencil[1].compare_mask != b) {
+            x->stencil[0].compare_mask = f;
+            x->stencil[1].compare_mask = b;
+            dirty_dsa = true;
+         }
       }
       if (STATIC(DS_STENCIL_WRITE_MASK)) {
-         x->stencil[0].write_mask = s->ds->stencil.front.write_mask;
-         x->stencil[1].write_mask = s->ds->stencil.back.write_mask;
+         const uint8_t f = (uint8_t)s->ds->stencil.front.write_mask;
+         const uint8_t b = (uint8_t)s->ds->stencil.back.write_mask;
+         if (x->stencil[0].write_mask != f || x->stencil[1].write_mask != b) {
+            x->stencil[0].write_mask = f;
+            x->stencil[1].write_mask = b;
+            dirty_dsa = true;
+         }
       }
       if (STATIC(DS_STENCIL_REFERENCE)) {
-         x->stencil[0].reference = s->ds->stencil.front.reference;
-         x->stencil[1].reference = s->ds->stencil.back.reference;
+         const uint8_t f = (uint8_t)s->ds->stencil.front.reference;
+         const uint8_t b = (uint8_t)s->ds->stencil.back.reference;
+         if (x->stencil[0].reference != f || x->stencil[1].reference != b) {
+            x->stencil[0].reference = f;
+            x->stencil[1].reference = b;
+            dirty_sref = true;
+         }
       }
    }
 #undef STATIC
+   if (dirty_vp)
+      x->dirty_viewport = true;
+   if (dirty_rast)
+      x->dirty_rast = true;
+   if (dirty_dsa)
+      x->dirty_dsa = true;
+   if (dirty_bc)
+      x->dirty_blend_color = true;
+   if (dirty_sref)
+      x->dirty_stencil_ref = true;
+   if (same)
+      return;
    x->pipeline = pipeline;
    x->prim = topology(s->ia->primitive_topology);
-   x->dirty_pipeline = x->dirty_rast = x->dirty_dsa = x->dirty_viewport = true;
-   x->dirty_vb = x->dirty_blend_color = x->dirty_stencil_ref = true;
+   x->dirty_pipeline = true;
+   x->dirty_vb = true;
    x->dirty_sets[BIND_GRAPHICS] = 0xff;
 }
 
