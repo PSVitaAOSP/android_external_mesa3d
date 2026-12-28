@@ -533,13 +533,19 @@ psp2sgx_is_format_supported(struct pipe_screen *pscreen,
          target != PIPE_TEXTURE_3D && target != PIPE_TEXTURE_CUBE &&
          target != PIPE_TEXTURE_CUBE_ARRAY && target != PIPE_TEXTURE_RECT)))
       return false;
-   if ((usage & PIPE_BIND_DEPTH_STENCIL) &&
-       format != PIPE_FORMAT_Z16_UNORM &&
-       format != PIPE_FORMAT_Z24_UNORM_S8_UINT &&
-       format != PIPE_FORMAT_Z24X8_UNORM &&
-       format != PIPE_FORMAT_Z32_FLOAT &&
-       format != PIPE_FORMAT_Z32_FLOAT_S8X24_UINT)
-      return false;
+   if (usage & PIPE_BIND_DEPTH_STENCIL) {
+      /* I16ZI16Z truncates on-chip float32 depth down on ZLS store (docs/sgx/isp.md),
+       * breaking GL_EQUAL/GL_LEQUAL across partial renders and glFlush(). Keep it for
+       * Vulkan (pscreen == NULL, where VK_FORMAT_D16_UNORM is mandatory) and let
+       * Gallium/EGL/GL select a 24/32-bit depth format instead. */
+      if (format == PIPE_FORMAT_Z16_UNORM)
+         return pscreen == NULL;
+      if (format != PIPE_FORMAT_Z24_UNORM_S8_UINT &&
+          format != PIPE_FORMAT_Z24X8_UNORM &&
+          format != PIPE_FORMAT_Z32_FLOAT &&
+          format != PIPE_FORMAT_Z32_FLOAT_S8X24_UINT)
+         return false;
+   }
    return true;
 }
 

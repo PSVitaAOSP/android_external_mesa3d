@@ -16,6 +16,7 @@
 #include <utility>
 #include <stdexcept>
 #include <string>
+#include <unordered_map>
 #include "usse_ir.h"
 #include "usse_bits.h"
 
@@ -4432,10 +4433,48 @@ bool Lowering::ResultsIntoInternal() {
 
 void Lowering::CoalesceOutputs() {
     // An epilogue move of a whole virtual pair into an output pair, with the virtual
-    // pair dead afterwards and nothing reading the quad across the pair boundary, is a
+    // pair dead afterwards, all uses in the same basic block, the output pair untouched
+    // everywhere else, and nothing reading the quad across the pair boundary, is a
     // rename: the pair is the output pair throughout, the move goes, and every write
     // lands in place (the compiler's `mad.f32 o8.xy, pa4.xy, sa36.xy, sa38.xy`).
+    constexpr std::size_t kNone = ~std::size_t{0};
+    constexpr std::size_t kMulti = ~std::size_t{1};
     RefList refs;
+    std::vector<unsigned> bb_id(insts.size(), 0);
+    std::vector<std::size_t> out_pair_inst;
+    std::unordered_map<uint32_t, std::vector<std::size_t>> quad_insts;
+    unsigned cur_bb = 0;
+
+    for (std::size_t i = 0; i < insts.size(); i++) {
+        Inst& inst = insts[i];
+        if (inst.op == Op::Label || inst.op == Op::PhaseStart) {
+            cur_bb++;
+        }
+        bb_id[i] = cur_bb;
+        Refs(inst, refs);
+        for (const Ref& r : refs) {
+            if (r.reg->bank == Bank::Output) {
+                const std::size_t opair = static_cast<std::size_t>(r.reg->n >> 1);
+                if (opair >= out_pair_inst.size()) {
+                    out_pair_inst.resize(opair + 1, kNone);
+                }
+                if (out_pair_inst[opair] == kNone) {
+                    out_pair_inst[opair] = i;
+                } else if (out_pair_inst[opair] != i) {
+                    out_pair_inst[opair] = kMulti;
+                }
+            } else if (r.reg->bank == Bank::Virtual) {
+                auto& list = quad_insts[QuadOf(*r.reg)];
+                if (list.empty() || list.back() != i) {
+                    list.push_back(i);
+                }
+            }
+        }
+        if (inst.op == Op::Br) {
+            cur_bb++;
+        }
+    }
+
     std::vector<bool> drop(insts.size(), false);
     for (std::size_t m = 0; m < insts.size(); m++) {
         const Inst& move = insts[m];
@@ -4448,13 +4487,22 @@ void Lowering::CoalesceOutputs() {
         }
         const uint16_t p = move.src[0].reg.n; // the virtual pair
         const uint8_t o = move.dst.reg.n;    // the output pair
+        const std::size_t opair = static_cast<std::size_t>(o >> 1);
         const uint32_t q = QuadOf(move.src[0].reg);
+        if (opair >= out_pair_inst.size() || out_pair_inst[opair] != m) {
+            continue; // output pair is also referenced elsewhere (before or after m)
+        }
+        const auto qit = quad_insts.find(q);
+        if (qit == quad_insts.end()) {
+            continue;
+        }
         bool ok = true;
-        for (std::size_t i = 0; i < insts.size() && ok; i++) {
-            Inst& inst = insts[i];
+        for (std::size_t idx = 0; idx < qit->second.size() && ok; idx++) {
+            const std::size_t i = qit->second[idx];
             if (i == m) {
                 continue;
             }
+            Inst& inst = insts[i];
             if (inst.op == Op::Lda32 || inst.op == Op::Sample2D || inst.op == Op::MoveF32x4 ||
                 inst.op == Op::PackF16 || inst.op == Op::ParallelCopy) {
                 // Loads and samples cannot land in outputs; four-wide moves and parallel copies
@@ -4467,9 +4515,6 @@ void Lowering::CoalesceOutputs() {
             }
             Refs(inst, refs);
             for (const Ref& r : refs) {
-                if (r.reg->bank == Bank::Output && (r.reg->n & ~1) == o && i < m) {
-                    ok = false; // the output pair is in use before the move
-                }
                 if (i < m && inst.op == Op::MoveInternal &&
                     inst.dst.reg.bank == Bank::Output &&
                     inst.src[0].reg.bank == Bank::Virtual && (inst.src[0].reg.n & ~1) == p) {
@@ -4477,6 +4522,9 @@ void Lowering::CoalesceOutputs() {
                 }
                 if (r.reg->bank != Bank::Virtual || QuadOf(*r.reg) != q) {
                     continue;
+                }
+                if ((r.reg->n & ~1) == p && bb_id[i] != bb_id[m]) {
+                    ok = false; // keep renaming within a single basic block
                 }
                 if (i > m && (r.reg->n & ~1) == p) {
                     ok = false; // the pair lives on after the move
@@ -4543,7 +4591,10 @@ void Lowering::CoalesceOutputs() {
         if (!ok) {
             continue;
         }
-        for (std::size_t i = 0; i < insts.size(); i++) {
+        for (std::size_t i : qit->second) {
+            if (i == m) {
+                continue;
+            }
             Refs(insts[i], refs);
             for (const Ref& r : refs) {
                 if (r.reg->bank == Bank::Virtual && (r.reg->n & ~1) == p) {
@@ -4551,6 +4602,7 @@ void Lowering::CoalesceOutputs() {
                 }
             }
         }
+        out_pair_inst[opair] = kMulti;
         drop[m] = true;
         coalesced_outputs.insert(o / 4);
     }

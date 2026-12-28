@@ -784,6 +784,28 @@ _mesa_unpack_depth_span( struct gl_context *ctx, size_t n,
          }
          return;
       }
+      if (srcType == GL_UNSIGNED_INT
+          && dstType == GL_UNSIGNED_INT
+          && depthMax == 0xffffff
+          && !srcPacking->SwapBytes) {
+         const GLuint *src = (const GLuint *) source;
+         GLuint *dst = (GLuint *) dest;
+         for (size_t i = 0; i < n; i++) {
+            dst[i] = src[i] >> 8;
+         }
+         return;
+      }
+      if (srcType == GL_UNSIGNED_SHORT
+          && dstType == GL_UNSIGNED_INT
+          && depthMax == 0xffffff
+          && !srcPacking->SwapBytes) {
+         const GLushort *src = (const GLushort *) source;
+         GLuint *dst = (GLuint *) dest;
+         for (size_t i = 0; i < n; i++) {
+            dst[i] = ((GLuint)src[i] << 8) | ((GLuint)src[i] >> 8);
+         }
+         return;
+      }
       /* XXX may want to add additional cases here someday */
    }
 

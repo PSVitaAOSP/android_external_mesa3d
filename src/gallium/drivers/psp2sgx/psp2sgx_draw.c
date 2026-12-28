@@ -1262,7 +1262,8 @@ build_sa(struct psp2sgx_context *ctx, struct psp2sgx_job *job,
             v.u = psp2sgx_slice_word0(ctx->samplers[stage][unit], (w->value & 3) == 2);
             break;
          default:
-            v.u = cached_tex_words[3];
+            /* 3D slices are single-level 2D images; strip LODMIN (bits 27:26). */
+            v.u = cached_tex_words[3] & ~(3u << 26);
             break;
          }
          break;

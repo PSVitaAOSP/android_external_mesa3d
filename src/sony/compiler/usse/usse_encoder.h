@@ -409,6 +409,7 @@ private:
         uint16_t reads;
         uint16_t writes;
         uint8_t bit;
+        std::size_t branch_target = ~std::size_t{0};
     };
     /// A register as the current program addresses it (see `secondary`).
     Reg Map(Reg r) const;

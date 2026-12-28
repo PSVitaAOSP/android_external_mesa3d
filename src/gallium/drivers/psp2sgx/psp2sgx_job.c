@@ -364,7 +364,7 @@ psp2sgx_job_submit(struct psp2sgx_context *ctx, struct psp2sgx_job *job,
          util_dynarray_clear(&job->chunks[a]);
       }
    }
-   if (ctx->in_fence_fd >= 0) {
+   if (submitted && ctx->in_fence_fd >= 0) {
       /* the kernel took its own reference to the fence */
       close(ctx->in_fence_fd);
       ctx->in_fence_fd = -1;

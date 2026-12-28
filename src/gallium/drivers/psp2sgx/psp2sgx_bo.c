@@ -171,8 +171,8 @@ psp2sgx_bo_create(struct psp2sgx_screen *screen, uint32_t size, uint32_t flags,
  * drops the old one: the image left sampled another buffer's memory, and
  * later imports failed (EGL_BAD_ALLOC on DevKit).
  */
-struct psp2sgx_bo *
-psp2sgx_bo_open_handle(struct psp2sgx_screen *screen, uint32_t handle)
+static struct psp2sgx_bo *
+bo_open_handle(struct psp2sgx_screen *screen, uint32_t handle, bool close_on_err)
 {
    struct drm_psp2sgx_bo_info info;
    struct psp2sgx_bo *bo;
@@ -190,11 +190,15 @@ psp2sgx_bo_open_handle(struct psp2sgx_screen *screen, uint32_t handle)
       mesa_loge("psp2sgx: BO_INFO of handle %u failed: %s", handle,
                 strerror(errno));
       simple_mtx_unlock(&screen->handles_lock);
+      if (close_on_err)
+         psp2sgx_gem_close(screen, handle);
       return NULL;
    }
    bo = CALLOC_STRUCT(psp2sgx_bo);
    if (!bo) {
       simple_mtx_unlock(&screen->handles_lock);
+      if (close_on_err)
+         psp2sgx_gem_close(screen, handle);
       return NULL;
    }
    pipe_reference_init(&bo->reference, 1);
@@ -213,6 +217,12 @@ psp2sgx_bo_open_handle(struct psp2sgx_screen *screen, uint32_t handle)
 }
 
 struct psp2sgx_bo *
+psp2sgx_bo_open_handle(struct psp2sgx_screen *screen, uint32_t handle)
+{
+   return bo_open_handle(screen, handle, false);
+}
+
+struct psp2sgx_bo *
 psp2sgx_bo_import_dmabuf(struct psp2sgx_screen *screen, int fd)
 {
    uint32_t handle;
@@ -222,8 +232,8 @@ psp2sgx_bo_import_dmabuf(struct psp2sgx_screen *screen, int fd)
       return NULL;
    }
    /* An import of a buffer this file already has returns the same handle,
-    * which psp2sgx_bo_open_handle() finds in the screen's table */
-   return psp2sgx_bo_open_handle(screen, handle);
+    * which bo_open_handle() finds in the screen's table */
+   return bo_open_handle(screen, handle, true);
 }
 
 int

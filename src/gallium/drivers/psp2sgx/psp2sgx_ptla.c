@@ -7,6 +7,7 @@
 #include <assert.h>
 #include <errno.h>
 #include <string.h>
+#include <unistd.h>
 
 #include "util/log.h"
 #include "util/macros.h"
@@ -131,9 +132,17 @@ blit(struct psp2sgx_context *ctx, unsigned format, uint32_t flags,
    submit.flags = out_sync ? 0 : PSP2SGX_SUBMIT_FENCE_FD_OUT;
    submit.out_sync = out_sync;
    submit.fence_fd = -1;
+   if (ctx->in_fence_fd >= 0) {
+      submit.flags |= PSP2SGX_SUBMIT_FENCE_FD_IN;
+      submit.fence_fd = ctx->in_fence_fd;
+   }
    if (psp2sgx_ioctl(ctx->screen, DRM_IOCTL_PSP2SGX_SUBMIT, &submit)) {
       mesa_loge("psp2sgx: 2D blit to %ux%u refused: %s", w, h, strerror(errno));
       return false;
+   }
+   if (ctx->in_fence_fd >= 0) {
+      close(ctx->in_fence_fd);
+      ctx->in_fence_fd = -1;
    }
    /* a flush after it hands out a fence that waits for it too */
    ctx->submit_seq++;
@@ -224,9 +233,17 @@ psp2sgx_ptla_copy_batch(struct psp2sgx_context *ctx,
       submit.flags = out_sync ? 0 : PSP2SGX_SUBMIT_FENCE_FD_OUT;
       submit.out_sync = out_sync;
       submit.fence_fd = -1;
+      if (ctx->in_fence_fd >= 0) {
+         submit.flags |= PSP2SGX_SUBMIT_FENCE_FD_IN;
+         submit.fence_fd = ctx->in_fence_fd;
+      }
       if (psp2sgx_ioctl(ctx->screen, DRM_IOCTL_PSP2SGX_SUBMIT, &submit)) {
          mesa_loge("psp2sgx: batched 2D blit (%u ops) refused: %s", n, strerror(errno));
          return false;
+      }
+      if (ctx->in_fence_fd >= 0) {
+         close(ctx->in_fence_fd);
+         ctx->in_fence_fd = -1;
       }
       ctx->submit_seq++;
       if (out_sync)

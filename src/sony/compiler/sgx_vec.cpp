@@ -7079,13 +7079,11 @@ Tx::SliceRead(nir_tex_instr *tex)
    StoreOperand(pair.reg, 0x3, coord);
    grad = Fresh(4);
    StoreOperand(grad.reg, 0xf, ConstVec(zero, 4));
-   /* 32-bit integer channels raw; narrow formats (incl. SE5M9M9M9) exact as F16 (tsp.md). */
+   /* 32-bit integer channels raw; USSE2 SMP fconv=2 is not F16, so non-PDS
+    * reads always use F32 (fconv=3). */
    const uint8_t fconv =
-      kind == SGX_TEX_RAW || kind == SGX_TEX_RAW_1010102 || kind == SGX_TEX_RAW_PLANES ? 0 :
-      kind == SGX_TEX_NARROW ? 2 : 3;
-   r = Fresh(fconv == 2 ? 2 : 4);
-   if (fconv == 2)
-      r.f16 = true;
+      kind == SGX_TEX_RAW || kind == SGX_TEX_RAW_1010102 || kind == SGX_TEX_RAW_PLANES ? 0 : 3;
+   r = Fresh(4);
    e.Sample2DGradState(r.reg, pair.reg, st.reg, grad.reg, 0, fconv);
    if (planes) {
       /* the same words with the second plane's address */
@@ -7226,9 +7224,7 @@ Tx::Tex(nir_tex_instr *tex)
          level = BiasLevel(tex);
       else if (replace)
          level = ExplicitLevel(tex);
-      r = Fresh(fconv == 2 ? 2 : 4);
-      if (fconv == 2)
-         r.f16 = true;
+      r = Fresh(4);
       if (replace) {
          e.SampleCubeLod(r.reg, copy.reg, static_cast<uint8_t>(SaSampler(tex->texture_index, tex->backend_flags & SGX_TEX_FETCH)),
                          level.reg, 0, fconv);
@@ -7272,9 +7268,7 @@ Tx::Tex(nir_tex_instr *tex)
       !planes && fconv == 0 &&
       (kind == SGX_TEX_RAW_U8X4 || kind == SGX_TEX_RAW_1010102 ||
        (key->gxp_mode && kind == SGX_TEX_RAW));
-   r = Fresh(raw_single_word ? 2 : (fconv == 2 ? 2 : 4), false, !raw_single_word && fconv != 2);
-   if (fconv == 2)
-      r.f16 = true;
+   r = Fresh(raw_single_word ? 2 : 4, false, !raw_single_word);
    if (planes) {
       /* two planes of two channels at the same point: never filtered
        * (ES 3.0 filters no 32-bit channel), so the two reads are exact */
@@ -7462,7 +7456,7 @@ Tx::Tex(nir_tex_instr *tex)
       } else {
          e.Sample2DPoint(r.reg, at,
                          static_cast<uint8_t>(SaSampler(tex->texture_index, tex->backend_flags & SGX_TEX_FETCH)),
-                         0, fconv == 2 ? 2 : 4, fconv);
+                         0, 4, fconv);
       }
    } else if (divergent) {
       /* Instances that run on their own reach a read at different times,

@@ -427,7 +427,7 @@ Reg Encoder::Map(Reg r) const {
 
 void Encoder::Push(uint64_t word, uint8_t nosched_bit, uint16_t reads, uint16_t writes) {
     words.push_back(word);
-    meta.push_back({reads, writes, nosched_bit});
+    meta.push_back({reads, writes, nosched_bit, ~std::size_t{0}});
 }
 
 uint16_t Encoder::Reads(const Src& src, uint8_t lanes) {
@@ -475,7 +475,9 @@ void Encoder::FinishNosched() {
         if (meta[i].bit == 0 || meta[i].bit == 0xff) {
             continue;
         }
-        const bool set = i + 1 < n && after[i + 1] != 0;
+        const std::size_t target = meta[i].branch_target;
+        const bool set = (i + 1 < n && after[i + 1] != 0) ||
+                         (target < n && after[target] != 0);
         const uint64_t bit = 1ull << meta[i].bit;
         words[i] = set ? (words[i] | bit) : (words[i] & ~bit);
     }
@@ -516,6 +518,7 @@ void Encoder::PatchBr(std::size_t index, std::size_t target) {
     if (off < -(1 << 19) || off >= (1 << 19)) {
         Fail("usse: branch offset out of range");
     }
+    meta[index].branch_target = target;
     words[index] = (words[index] & ~0xfffffull) | (static_cast<uint64_t>(off) & 0xfffff);
 }
 

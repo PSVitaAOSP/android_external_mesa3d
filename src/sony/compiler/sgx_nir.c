@@ -3692,6 +3692,7 @@ narrow_f16_phis(nir_shader *s)
                     alu->op == nir_op_f2f16_rtz) &&
                    alu->src[0].src.ssa == &phi->def) {
                   alu->op = nir_op_mov;
+                  alu->fp_math_ctrl = nir_fp_fast_math;
                   continue;
                }
                /* Already 16-bit consumer (e.g. our newly built nir_vec for another phi). */
