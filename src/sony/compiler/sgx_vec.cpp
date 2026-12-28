@@ -481,6 +481,28 @@ private:
    bool wait_has_other = false;
    unsigned pending_loads = 0;
    std::vector<int> pending_load_quads;
+   struct PendingUboUnpin {
+      uint32_t def_idx;
+      Operand orig;
+      unsigned lane;
+   };
+   struct UboUnpinCopy {
+      unsigned lane;
+      Operand sc;
+   };
+   std::vector<PendingUboUnpin> pending_ubo_unpins;
+   std::unordered_map<uint32_t, UboUnpinCopy> ubo_unpin_copies;
+   struct SsboBaseEntry {
+      uint32_t slot;
+      nir_def *base;
+      Operand ptr;
+   };
+   std::vector<SsboBaseEntry> ssbo_base_cache;
+   void ClearSsboBaseCache() {
+      for (SsboBaseEntry &ent : ssbo_base_cache)
+         Unref(ent.ptr);
+      ssbo_base_cache.clear();
+   }
    bool uses_kill = false;
    bool has_kill = false;
    bool use_p1_kills = false;
@@ -1351,6 +1373,23 @@ Tx::AluSrc16(nir_alu_instr *alu, unsigned i, unsigned comps)
 Operand
 Tx::AluSrc(nir_alu_instr *alu, unsigned i, unsigned comps)
 {
+   if (!in_secondary && !ubo_unpin_copies.empty()) {
+      auto it = ubo_unpin_copies.find(alu->src[i].src.ssa->index);
+      if (it != ubo_unpin_copies.end()) {
+         bool all_match = true;
+         for (unsigned c = 0; c < comps; c++) {
+            if (alu->src[i].swizzle[c] != it->second.lane) {
+               all_match = false;
+               break;
+            }
+         }
+         if (all_match) {
+            Operand o = it->second.sc;
+            o.swz = XXXX;
+            return o;
+         }
+      }
+   }
    Operand v = Value(alu->src[i].src.ssa);
    Operand o = v;
    const unsigned pad = comps == 3 ? 2u : 0u;
@@ -1444,6 +1483,20 @@ Tx::FlushWait()
       wait_has_other = false;
       pending_loads = 0;
       pending_load_quads.clear();
+      if (!pending_ubo_unpins.empty()) {
+         std::vector<PendingUboUnpin> unpins = std::move(pending_ubo_unpins);
+         pending_ubo_unpins.clear();
+         for (const PendingUboUnpin &up : unpins) {
+            Operand src_op = up.orig;
+            const Ch ch = static_cast<Ch>(up.lane);
+            src_op.swz = {ch, ch, ch, ch};
+            src_op.mod = Mod::None;
+            Operand sc = Fresh(1);
+            StoreOperand(sc.reg, 1u, src_op);
+            Ref(sc);
+            ubo_unpin_copies[up.def_idx] = UboUnpinCopy{up.lane, sc};
+         }
+      }
    }
 }
 
@@ -2608,6 +2661,23 @@ Tx::IntTest(const Cmp &c, uint8_t pred_n, unsigned lane, Pred pred)
    if (cond == Cond::Eq || cond == Cond::Ne) {
       e.Test(cond, pred_n, {a}, 0, {b}, false, pred, TestAlu::Xor);
       return;
+   }
+   if (c.kind == 1) {
+      auto is_sa_zero = [&](Reg r) {
+         return r.bank == Bank::SecAttr && r.n < sh->num_sa &&
+                sh->sa[r.n].kind == SGX_SA_LITERAL && sh->sa[r.n].value == 0u;
+      };
+      if (is_sa_zero(b)) {
+         e.Test(cond, pred_n, {a}, 0, {a}, false, pred, TestAlu::Or);
+         return;
+      }
+      if (is_sa_zero(a)) {
+         const Cond sc = cond == Cond::Lt ? Cond::Gt :
+                         cond == Cond::Gt ? Cond::Lt :
+                         cond == Cond::Le ? Cond::Ge : Cond::Le;
+         e.Test(sc, pred_n, {b}, 0, {b}, false, pred, TestAlu::Or);
+         return;
+      }
    }
    if (key->gxp_fast_int) {
       if (c.kind == 1) {
@@ -4786,12 +4856,7 @@ Tx::Alu(nir_alu_instr *alu)
             /* Avoid allocating a brand-new SA slot solely for a hardware Bank::Const
              * value (0, 0.5, 1, 2) when the shader sits near the 64-SA chunk cliff. */
             if (!key->gxp_mode && !HasSaLiteralOrHole(bits_out)) {
-               const unsigned est_sa =
-                  std::max<unsigned>(sh->num_sa,
-                                     plan[3] + plan[1] > sa_reserve
-                                        ? plan[3] + plan[1] - sa_reserve
-                                        : 0u);
-               if (est_sa >= 63u && est_sa <= 70u)
+               if (sh->num_sa >= 63u && sh->num_sa <= 70u)
                   return false;
             }
             is_const = true;
@@ -5601,6 +5666,48 @@ Tx::UboLoad(nir_intrinsic_instr *in)
    Unref(idx);
    wait_pending = true;
    wait_has_other = true;
+   /* If a single channel of this unsplit 4-reg Lda32 quad is read in another
+    * basic block (e.g. %254.w in b10 while %254.xyz die in b5), copy that lane to a
+    * splittable Fresh(1) scalar in FlushWait() so the 4-reg quad dies right after b5. */
+   if (!in_secondary && in->num_components >= 2) {
+      nir_block *def_blk = nir_def_instr(&in->def)->block;
+      uint8_t cross_mask = 0;
+      bool ok = true;
+      nir_foreach_use(u, &in->def) {
+         if (nir_src_is_if(u)) {
+            ok = false;
+            break;
+         }
+         nir_instr *ui = nir_src_use_instr(u);
+         if (ui->block == def_blk)
+            continue;
+         if (ui->type == nir_instr_type_phi || ui->type != nir_instr_type_alu) {
+            ok = false;
+            break;
+         }
+         nir_alu_instr *ualu = nir_instr_as_alu(ui);
+         const unsigned n_in = nir_op_infos[ualu->op].num_inputs;
+         bool matched = false;
+         for (unsigned si = 0; si < n_in; si++) {
+            if (&ualu->src[si].src != u)
+               continue;
+            matched = true;
+            const unsigned n_c = nir_ssa_alu_instr_src_components(ualu, si);
+            for (unsigned ci = 0; ci < n_c; ci++)
+               cross_mask |= static_cast<uint8_t>(1u << ualu->src[si].swizzle[ci]);
+         }
+         if (!matched) {
+            ok = false;
+            break;
+         }
+      }
+      if (ok && cross_mask != 0 && (cross_mask & (cross_mask - 1u)) == 0) {
+         unsigned lane = 0;
+         while ((cross_mask >> lane) != 1u)
+            lane++;
+         pending_ubo_unpins.push_back(PendingUboUnpin{in->def.index, r, lane});
+      }
+   }
    for (unsigned c = 0; c < 4; c++)
       r.swz[c] = static_cast<Ch>(c < in->num_components ? c : 0);
    return r;
@@ -5653,7 +5760,9 @@ Tx::FenceStores()
    stores_unfenced = false;
 }
 
-/* One to four words of a storage block: one lda32 of four (batched up to 4 per WDF) */
+/* One to four words of a storage block: one lda32 of four (batched up to 4 per WDF).
+ * Folds iadd(base_off, const_bytes) (<= 508 B, 4-byte aligned) into Lda32 offset_words
+ * and caches the base pointer per (block, slot, base_off). */
 Operand
 Tx::SsboLoad(nir_intrinsic_instr *in)
 {
@@ -5663,11 +5772,85 @@ Tx::SsboLoad(nir_intrinsic_instr *in)
       Refuse("a storage load not of 32-bit words");
    if (stores_unfenced)
       FenceStores();
-   SsboAddress(in, 0, 1, 1, at, true);
+
+   nir_const_value *b = nir_src_as_const_value(in->src[0]);
+   if (!b || b[0].u32 >= SGX_MAX_BLOCKS)
+      Refuse("a storage block indexed at run time or out of range");
+   const uint32_t slot = b[0].u32;
+   sh->ssbo_mask |= 1u << slot;
+
+   nir_def *off_ssa = in->src[1].ssa;
+   nir_def *base_off = off_ssa;
+   uint32_t const_bytes = 0;
+   if (!nir_src_is_const(in->src[1]) && off_ssa->num_components == 1 && off_ssa->bit_size == 32 &&
+       nir_def_instr(off_ssa)->type == nir_instr_type_alu) {
+      nir_alu_instr *oalu = nir_instr_as_alu(nir_def_instr(off_ssa));
+      if (oalu->op == nir_op_iadd) {
+         if (nir_src_is_const(oalu->src[1].src) && oalu->src[0].swizzle[0] == 0) {
+            const uint32_t cb = nir_src_as_uint(oalu->src[1].src);
+            if ((cb & 3u) == 0 && cb <= 508u) {
+               base_off = oalu->src[0].src.ssa;
+               const_bytes = cb;
+            }
+         } else if (nir_src_is_const(oalu->src[0].src) && oalu->src[1].swizzle[0] == 0) {
+            const uint32_t cb = nir_src_as_uint(oalu->src[0].src);
+            if ((cb & 3u) == 0 && cb <= 508u) {
+               base_off = oalu->src[1].src.ssa;
+               const_bytes = cb;
+            }
+         }
+      }
+   }
+
+   bool need_flush = pending_loads >= 4;
+   if (!need_flush && !pending_load_quads.empty()) {
+      const int oq = V(off_ssa).op.quad;
+      const int bq = V(base_off).op.quad;
+      if ((oq >= 0 && std::find(pending_load_quads.begin(), pending_load_quads.end(), oq) !=
+                         pending_load_quads.end()) ||
+          (bq >= 0 && std::find(pending_load_quads.begin(), pending_load_quads.end(), bq) !=
+                         pending_load_quads.end()))
+         need_flush = true;
+   }
+   if (need_flush)
+      FlushWait();
+
+   Reg ptr_reg{};
+   bool cached = false;
+   if (!nir_src_is_const(in->src[1]) && !in_secondary) {
+      for (const SsboBaseEntry &ent : ssbo_base_cache) {
+         if (ent.slot == slot && ent.base == base_off) {
+            ptr_reg = ent.ptr.reg;
+            cached = true;
+            break;
+         }
+      }
+   }
+   if (!cached) {
+      std::vector<Operand> tmps;
+      nir_src base_src = in->src[1];
+      if (base_off != off_ssa) {
+         nir_alu_instr *oalu = nir_instr_as_alu(nir_def_instr(off_ssa));
+         base_src = (oalu->src[0].src.ssa == base_off) ? oalu->src[0].src : oalu->src[1].src;
+      }
+      const Reg off = OffsetWord(base_src, tmps);
+      const Reg base = Reg::Sa(static_cast<uint8_t>(SaUbo(SGX_SA_SSBO, slot << 2 | 1)));
+      at = Fresh(1);
+      e.Ima32(at.reg, off, IOp::Imm(1), IOp::R(base), 0, false, false);
+      for (Operand &o : tmps)
+         Unref(o);
+      ptr_reg = at.reg;
+      if (!nir_src_is_const(in->src[1]) && !in_secondary) {
+         Ref(at);
+         ssbo_base_cache.push_back(SsboBaseEntry{slot, base_off, at});
+      }
+   }
+
    r = Fresh(4);
    /* past the core's data caches, which do not see stores (the SGX hardware notes) */
-   e.Lda32(r.reg, at.reg, nullptr, 0, 4, 0, true);
-   Unref(at);
+   e.Lda32(r.reg, ptr_reg, nullptr, static_cast<uint8_t>(const_bytes / 4u), 4, 0, true);
+   if (!cached)
+      Unref(at);
    wait_pending = true;
    pending_loads++;
    if (r.quad >= 0)
@@ -11704,6 +11887,8 @@ Tx::EmitSecondary()
    const bool saved_wait_other = wait_has_other;
    const unsigned saved_pending_loads = pending_loads;
    std::vector<int> saved_pending_load_quads = std::move(pending_load_quads);
+   std::vector<PendingUboUnpin> saved_ubo_unpins = std::move(pending_ubo_unpins);
+   std::vector<SsboBaseEntry> saved_ssbo_cache = std::move(ssbo_base_cache);
    const bool saved_flow = flow;
    const bool saved_div = divergent;
    const unsigned saved_defs = defs;
@@ -11721,6 +11906,8 @@ Tx::EmitSecondary()
    wait_has_other = false;
    pending_loads = 0;
    pending_load_quads.clear();
+   pending_ubo_unpins.clear();
+   ssbo_base_cache.clear();
    flow = false;
    divergent = false;
    defs = 0;
@@ -11888,6 +12075,8 @@ Tx::EmitSecondary()
    wait_has_other = saved_wait_other;
    pending_loads = saved_pending_loads;
    pending_load_quads = std::move(saved_pending_load_quads);
+   pending_ubo_unpins = std::move(saved_ubo_unpins);
+   ssbo_base_cache = std::move(saved_ssbo_cache);
    flow = saved_flow;
    divergent = saved_div;
    defs = saved_defs;
@@ -12678,6 +12867,7 @@ Tx::CfJump(nir_jump_instr *jump)
 void
 Tx::CfBlock(nir_block *block)
 {
+   ClearSsboBaseCache();
    cur_block++;
    nir_foreach_instr(instr, block) {
       if (instr->type == nir_instr_type_phi)

@@ -6449,7 +6449,10 @@ void Lowering::AllocatePairs() {
         }
     }
     std::vector<std::optional<Reg>> placed_home(num_pairs);
-    std::vector<std::size_t> rr_cursor(classes.size(), 0);
+    std::vector<std::vector<std::size_t>> last_end(classes.size());
+    for (std::size_t c = 0; c < classes.size(); c++) {
+        last_end[c].assign(slots[c].size(), 0);
+    }
     for (const Unit& u : units) {
         Interval& iv = *u.iv;
         bool placed = false;
@@ -6496,22 +6499,89 @@ void Lowering::AllocatePairs() {
                 }
             }
         }
+        // Zero-growth cross-class LRU pass across BOTH PrimAttr inputs and already-allocated
+        // Temp registers (< temp_count) so chains spread across distinct idle regs instead of
+        // piling into pa0 when varyings occupy pa2..pa12 (unblocks Pass 2B dual-issue).
+        {
+            const int passes = (u.regs == 1) ? 2 : 1;
+            for (int pass = 0; pass < passes && !placed; pass++) {
+                const bool empty_only = (u.regs == 1 && pass == 0);
+                std::size_t best_c = SIZE_MAX, best_k = SIZE_MAX;
+                std::size_t best_end = SIZE_MAX;
+                for (std::size_t c = 0; c < classes.size(); c++) {
+                    if (iv.end >= classes[c].until ||
+                        (iv.temp_only && classes[c].bank != Bank::Temp) ||
+                        (iv.temp_or_pa && classes[c].bank == Bank::Output)) {
+                        continue;
+                    }
+                    if (!(classes[c].bank == Bank::Temp ||
+                          (classes[c].bank == Bank::PrimAttr && classes[c].inputs))) {
+                        continue;
+                    }
+                    const uint32_t cap = classes[c].inputs ? classes[c].end : temp_count;
+                    const std::vector<Slot>& ss = slots[c];
+                    for (std::size_t k = 0; k < ss.size(); k++) {
+                        if (ss[k].base.n + u.regs > cap) {
+                            continue;
+                        }
+                        if (u.regs == 4 && (k + 1 >= ss.size() || ss[k + 1].base.n + 2u > cap)) {
+                            continue;
+                        }
+                        const std::size_t le = (k < last_end[c].size()) ? last_end[c][k] : 0;
+                        if (le >= best_end) {
+                            continue;
+                        }
+                        bool ok = false;
+                        if (u.regs == 1) {
+                            if (empty_only) {
+                                ok = free_pair(ss[k], iv);
+                            } else {
+                                ok = free_lane(ss[k], 0, iv) || free_lane(ss[k], 1, iv);
+                            }
+                        } else if (u.regs == 2) {
+                            ok = free_pair(ss[k], iv);
+                        } else {
+                            ok = free_pair(ss[k], iv) && free_pair(ss[k + 1], iv);
+                        }
+                        if (ok) {
+                            best_end = le;
+                            best_c = c;
+                            best_k = k;
+                        }
+                    }
+                }
+                if (best_c != SIZE_MAX) {
+                    Slot& sl = slots[best_c][best_k];
+                    if (u.regs == 1) {
+                        const int lane = empty_only ? 0 : (free_lane(sl, 0, iv) ? 0 : 1);
+                        take_lane(sl, lane, iv);
+                        iv.home = Reg{sl.base.bank, static_cast<uint16_t>(sl.base.n + lane)};
+                    } else if (u.regs == 2) {
+                        take_pair(sl, iv);
+                        iv.home = sl.base;
+                    } else {
+                        take_pair(sl, iv);
+                        take_pair(slots[best_c][best_k + 1], iv);
+                        iv.home = sl.base;
+                        if (best_k + 1 < last_end[best_c].size()) {
+                            last_end[best_c][best_k + 1] = iv.end + 1;
+                        }
+                    }
+                    if (best_k < last_end[best_c].size()) {
+                        last_end[best_c][best_k] = iv.end + 1;
+                    }
+                    placed = true;
+                }
+            }
+        }
         for (std::size_t c = 0; c < classes.size() && !placed; c++) {
             if (iv.end >= classes[c].until || (iv.temp_only && classes[c].bank != Bank::Temp) ||
                 (iv.temp_or_pa && classes[c].bank == Bank::Output)) {
                 continue;
             }
             std::vector<Slot>& ss = slots[c];
-            auto try_slot = [&](std::size_t k, bool empty_pair_only = false) -> bool {
+            auto try_slot = [&](std::size_t k) -> bool {
                 if (u.regs == 1) {
-                    if (empty_pair_only) {
-                        if (free_pair(ss[k], iv)) {
-                            take_lane(ss[k], 0, iv);
-                            iv.home = ss[k].base;
-                            return true;
-                        }
-                        return false;
-                    }
                     for (int lane = 0; lane < 2; lane++) {
                         if (free_lane(ss[k], lane, iv)) {
                             take_lane(ss[k], lane, iv);
@@ -6534,38 +6604,14 @@ void Lowering::AllocatePairs() {
                 }
                 return false;
             };
-            // Round-robin over already-allocated slots first (input PAs are already paid
-            // for up to classes[c].end!) to break artificial WAR/WAW reuse walls for dual-issue.
-            // Prefer empty pairs for scalar units before packing two unrelated scalars into
-            // lanes .x/.y of one pair.
-            if (!ss.empty() &&
-                (classes[c].bank == Bank::Temp || classes[c].bank == Bank::PrimAttr)) {
-                const uint32_t cap = classes[c].inputs
-                                         ? classes[c].end
-                                         : (classes[c].bank == Bank::Temp ? temp_count : pa_count);
-                const int passes = (u.regs == 1) ? 2 : 1;
-                for (int pass = 0; pass < passes && !placed; pass++) {
-                    const bool empty_only = (u.regs == 1 && pass == 0);
-                    for (std::size_t off = 0; off < ss.size() && !placed; off++) {
-                        const std::size_t k = (rr_cursor[c] + off) % ss.size();
-                        if (ss[k].base.n + u.regs > cap) {
-                            continue;
-                        }
-                        if (u.regs == 4 && (k + 1 >= ss.size() || ss[k + 1].base.n + 2u > cap)) {
-                            continue;
-                        }
-                        if (try_slot(k, empty_only)) {
-                            placed = true;
-                            rr_cursor[c] = (k + (u.regs == 4 ? 2u : 1u)) % ss.size();
-                        }
-                    }
-                }
-            }
             for (std::size_t k = 0; k < ss.size() && !placed; k++) {
                 if (try_slot(k)) {
                     placed = true;
-                    if (!ss.empty()) {
-                        rr_cursor[c] = (k + (u.regs == 4 ? 2u : 1u)) % ss.size();
+                    if (k < last_end[c].size()) {
+                        last_end[c][k] = iv.end + 1;
+                    }
+                    if (u.regs == 4 && k + 1 < last_end[c].size()) {
+                        last_end[c][k + 1] = iv.end + 1;
                     }
                 }
             }
@@ -10504,12 +10550,23 @@ void Lowering::Encode(Encoder& e, LowerResult& result) {
                 : (c.op == Op::Vec || c.op == Op::Vec16 || c.op == Op::Dot) ? 2u
                                                                             : 1u;
             const uint16_t tn = di.dst.reg.n;
+            const uint16_t pair_base = static_cast<uint16_t>(tn & ~1u);
+            const Ch want_ch = (tn & 1u) ? Ch::Y : Ch::X;
             const Bank tb = di.dst.reg.bank;
+            const bool scalar_dst = (di.dst.mask == 0x1u);
             insts[idx].dst.reg = Reg::I(ireg);
             for (unsigned k = 0; k < c_nsrc; k++) {
                 const Reg sr = Map(c.src[k].reg);
-                if (sr.bank == tb && sr.n == tn) {
+                if (sr.bank != tb) {
+                    continue;
+                }
+                if (sr.n == tn && (!scalar_dst || (tn & 1u) == 0u || c.src[k].swz[0] == Ch::X)) {
                     c.src[k].reg = Reg::I(ireg);
+                } else if (scalar_dst && sr.n == pair_base && (tn & 1u) != 0u &&
+                           c.src[k].swz[0] == want_ch &&
+                           c.src[k].swz[1] == want_ch) {
+                    c.src[k].reg = Reg::I(ireg);
+                    c.src[k].swz = {Ch::X, Ch::X, Ch::X, Ch::X};
                 }
             }
         };
@@ -10552,8 +10609,12 @@ void Lowering::Encode(Encoder& e, LowerResult& result) {
                     // Way 1: move n (!touches_internal) right before j (to j-1), retarget j -> free_i.
                     // If j reads Bank::Internal, j >= n+2 (so its producer P sits at j-1) and when
                     // j == n+2, P shifts left to n so n-1 must stay un-paired and able to guard P.
+                    // If insts[n+1] is an earlier I-producer (internal_live_after[n+1] != 0)
+                    // and j > n+2, rotating n forward shifts n+1 onto n, so n-1 must also guard n+1.
                     const bool way1_i_ok =
                         !n_touches_i &&
+                        (!internal_live_after[n + 1] ||
+                         (!paired[n - 1] && can_guard_prev(insts[n - 1]))) &&
                         (!j_touches_i ||
                          (j >= n + 2 &&
                           (j > n + 2 || (!paired[n - 1] && can_guard_prev(insts[n - 1])))));
@@ -10582,14 +10643,16 @@ void Lowering::Encode(Encoder& e, LowerResult& result) {
                         break;
                     }
                     // Way 2: pull j (!touches_internal) back to n+1, retarget n -> free_i (old n+1 moves to n+2).
-                    // Reject crossing any m with internal_live_after[m] != 0 so j never splits an internal pair.
-                    if (!j_touches_i && j >= n + 2 && !regs_conflict(rn, collect_regs(insts[j])) &&
+                    // Allow crossing complete internal live ranges [P..C] as long as internal_live_after[j-1] == 0
+                    // (shifting [P..C] together by +1 preserves P -> C adjacency and NOSCHED).
+                    if (!j_touches_i && j >= n + 2 && internal_live_after[j - 1] == 0 &&
+                        !regs_conflict(rn, collect_regs(insts[j])) &&
                         !paired[n - 1] && can_guard_prev(insts[n - 1]) &&
                         find_retarget_slot(n, dn, dj, true, free_i, tm_int)) {
                         const RegSet rj = collect_regs(insts[j]);
                         bool rj_indep = rj.ok;
                         for (std::size_t m = n + 1; m < j && rj_indep; m++) {
-                            if (is_sched_barrier(insts[m]) || internal_live_after[m] != 0 ||
+                            if (is_sched_barrier(insts[m]) ||
                                 regs_conflict(rj, collect_regs(insts[m]))) {
                                 rj_indep = false;
                             }

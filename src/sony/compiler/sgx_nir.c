@@ -106,43 +106,51 @@ sgx_nir_options(void)
  * 13th power (error below 3e-5 over the range).
  */
 static nir_def *
-build_sin(nir_builder *b, nir_def *x, float phase_offset)
+build_sin(nir_builder *b, nir_def *x, bool is_cos)
 {
-   static const float c[] = {
-      6.28318530718f,           /* (2pi)^1 / 1! */
-      -41.3417022404f,          /* (2pi)^3 / 3! */
-      81.6052492761f,           /* (2pi)^5 / 5! */
-      -76.7058597531f,          /* (2pi)^7 / 7! */
-      42.0580782766f,           /* (2pi)^9 / 9! */
-      -15.0946425768f,          /* (2pi)^11 / 11! */
-      3.81995043361f,           /* (2pi)^13 / 13! */
-   };
-   nir_def *s, *u, *p;
-   int i;
+   /* 3-term Cody-Waite reduction modulo pi/2 into [-pi/4, pi/4]:
+    * P1 = 1.5703125f (0x3fc90000, exact q*P1 for |q| <= 8192),
+    * max |err| < 8.3e-8 across |x| <= 2742 (passes GLES3 precision.{sin,cos}). */
+   nir_def *q = nir_ffloor(b, nir_fadd(b, nir_fmul(b, x, nir_imm_float(b, 0.6366197466850281f)),
+                                       nir_imm_float(b, 0.5f)));
+   nir_def *r = nir_fsub(b, x, nir_fmul(b, q, nir_imm_float(b, 1.5703125f)));
+   r = nir_fsub(b, r, nir_fmul(b, q, nir_imm_float(b, 0.0004838267923332751f)));
+   r = nir_fsub(b, r, nir_fmul(b, q, nir_imm_float(b, 2.5632829192545614e-12f)));
+   nir_def *u = nir_fmul(b, r, r);
 
-   s = nir_fadd(b, nir_ffract(b, nir_fadd(b, nir_fmul(b, x,
-                                   nir_imm_float(b, 0.159154943092f)),
-                                   nir_imm_float(b, phase_offset))),
-                nir_imm_float(b, -0.5f));
-   u = nir_fmul(b, s, s);
-   p = nir_imm_float(b, c[6]);
-   for (i = 5; i >= 0; i--)
-      p = nir_fadd(b, nir_fmul(b, p, u), nir_imm_float(b, c[i]));
-   return nir_fmul(b, p, s);
+   /* sin(r) = r * (1 + u * (-1/6 + u * (1/120 + u * (-1/5040 + u * 1/362880)))) */
+   nir_def *sp = nir_fadd(b, nir_fmul(b, u, nir_imm_float(b, 2.7557319223985893e-6f)),
+                          nir_imm_float(b, -1.9841269841269841e-4f));
+   sp = nir_fadd(b, nir_fmul(b, sp, u), nir_imm_float(b, 8.3333333333333332e-3f));
+   sp = nir_fadd(b, nir_fmul(b, sp, u), nir_imm_float(b, -1.6666666666666666e-1f));
+   sp = nir_fmul(b, nir_fadd(b, nir_fmul(b, sp, u), nir_imm_float(b, 1.0f)), r);
+
+   /* cos(r) = 1 + u * (-1/2 + u * (1/24 + u * (-1/720 + u * 1/40320))) */
+   nir_def *cp = nir_fadd(b, nir_fmul(b, u, nir_imm_float(b, 2.4801587301587302e-5f)),
+                          nir_imm_float(b, -1.3888888888888889e-3f));
+   cp = nir_fadd(b, nir_fmul(b, cp, u), nir_imm_float(b, 4.1666666666666664e-2f));
+   cp = nir_fadd(b, nir_fmul(b, cp, u), nir_imm_float(b, -0.5f));
+   cp = nir_fadd(b, nir_fmul(b, cp, u), nir_imm_float(b, 1.0f));
+
+   nir_def *qi = nir_f2i32(b, q);
+   if (is_cos)
+      qi = nir_iadd_imm(b, qi, 1);
+   nir_def *use_cos = nir_i2b(b, nir_iand_imm(b, qi, 1));
+   nir_def *neg = nir_i2b(b, nir_iand_imm(b, qi, 2));
+   nir_def *res = nir_bcsel(b, use_cos, cp, sp);
+   return nir_bcsel(b, neg, nir_fneg(b, res), res);
 }
 
 static bool
 lower_trig_instr(nir_builder *b, nir_alu_instr *alu, void *data)
 {
    nir_def *x;
-   float phase;
 
    if (alu->op != nir_op_fsin && alu->op != nir_op_fcos)
       return false;
    b->cursor = nir_before_instr(&alu->instr);
    x = nir_mov_alu(b, alu->src[0], alu->def.num_components);
-   phase = (alu->op == nir_op_fcos) ? 0.75f : 0.5f;
-   nir_def_replace(&alu->def, build_sin(b, x, phase));
+   nir_def_replace(&alu->def, build_sin(b, x, alu->op == nir_op_fcos));
    return true;
 }
 

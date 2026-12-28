@@ -22,7 +22,7 @@
 
 /* keep idle BOs for this long, and no more than this many bytes of them */
 #define CACHE_SECONDS   4
-#define CACHE_BYTES     (12u << 20)
+#define CACHE_BYTES     (16u << 20)
 
 static void
 bo_free(struct psp2sgx_bo *bo)
