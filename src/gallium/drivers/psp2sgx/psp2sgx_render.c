@@ -227,6 +227,7 @@
 #define DOUTI_USEPERSPECTIVE    (1u << 24)
 #define DOUTI_USELASTISSUE      (1u << 25)
 #define DOUTI_GOURAUD           (3u << 26)
+#define DOUTI_USEFORMAT_F16     (1u << 29)
 
 /* Fixed USSE words */
 #define USSE_SKIPINV            (0x00800000ull << 32)   /* EURASIA_USE1_SKIPINV */
@@ -752,11 +753,14 @@ psp2sgx_job_draw(struct psp2sgx_job *job, const struct psp2sgx_draw *d)
       for (i = 0; i < fs->num_varyings; i++) {
          if (!(used_mask & (1u << i)))
             continue;
-         const unsigned words = fs->varyings[i].components;
+         const unsigned comps = fs->varyings[i].components;
+         const bool f16 = fs->varyings[i].f16 != 0;
+         const unsigned words = f16 ? (comps + 1) / 2 : comps;
          uint32_t douti =
             (d->fs_link[i] == PSP2SGX_LINK_POSITION ?
              DOUTI_USEISSUE_POSITION : DOUTI_USEISSUE_TC(d->fs_link[i])) |
-            (words == 2 ? DOUTI_USEDIM_2D : DOUTI_USEDIM_4D) |
+            (comps == 2 ? DOUTI_USEDIM_2D : DOUTI_USEDIM_4D) |
+            (f16 ? DOUTI_USEFORMAT_F16 : 0) |
             DOUTI_USEPERSPECTIVE | DOUTI_GOURAUD | DOUTI_TEXISSUE_NONE;
          if ((int)i == last_use)
             douti |= DOUTI_USELASTISSUE;
