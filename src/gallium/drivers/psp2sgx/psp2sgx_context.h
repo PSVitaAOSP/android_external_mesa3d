@@ -51,6 +51,7 @@ struct psp2sgx_program {
    uint16_t tex3d_units;        /* the sampler units it reads 3D textures from */
    uint16_t tex_units;          /* the sampler units it reads */
    uint16_t shadow_units;       /* those it reads with a comparison */
+   uint16_t txl_units;          /* those it reads with nir_texop_txl */
    uint32_t flat_mask;          /* fragment: its flat varyings (sgx_key vs.flat_mask) */
    uint32_t flat_scalar_mask;   /* fragment: scalar flat varyings (11+11+10-bit vec3) */
    uint8_t clip_dist_mask;      /* vertex: VARYING_SLOT_CLIP_DIST0 components written */
@@ -186,6 +187,8 @@ struct psp2sgx_sampler_state {
    /* texture word 0's filters, addressing and LOD bias (psp2sgx_state.c) */
    uint32_t word0;
    bool use_mips;
+   bool same_filter;
+   bool has_lod_bias;
    /* the levels min_lod and max_lod leave sampled: the lowest and highest,
     * from the base level (psp2sgx_texture_words clamps them to the view) */
    uint8_t lod_lo, lod_hi;
@@ -362,6 +365,7 @@ struct psp2sgx_context {
     * per-BO dma_resv checks, which false-positive on VMA-suballocated memory. */
    bool is_vulkan;
    bool next_ta_wait_3d;
+   bool next_ta_wait_3d_img;
    bool dirty_sa[2];            /* per-stage (VS=0, FS=1) SA image dirty flag */
    bool vk_ubo_cpu_mask_valid[2];
    uint16_t vk_ubo_cpu_mask[2];

@@ -16,6 +16,7 @@
 #include <unistd.h>
 
 #include "compiler/nir/nir.h"
+#include "compiler/nir/nir_builder.h"
 #include "compiler/nir/nir_serialize.h"
 #include "compiler/nir/nir_xfb_info.h"
 #include "util/blob.h"
@@ -50,6 +51,7 @@ struct psp2sgx_prog_meta {
    uint32_t tex_units;
    uint32_t shadow_units;
    uint32_t tex3d_units;
+   uint32_t txl_units;
    uint16_t attribs;
    uint8_t ubo_slots;
    uint8_t ssbo_slots;
@@ -66,7 +68,7 @@ prog_meta_cache_key(struct disk_cache *cache, const void *raw_nir, size_t raw_si
    struct blob b;
 
    blob_init(&b);
-   blob_write_bytes(&b, "sgx_meta_v3", 11);
+   blob_write_bytes(&b, "sgx_meta_v4", 11);
    blob_write_uint8(&b, stage);
    blob_write_bytes(&b, raw_nir, raw_size);
    disk_cache_compute_key(cache, b.data, b.size, ckey);
@@ -187,6 +189,7 @@ program_create(struct pipe_context *pctx, const struct pipe_shader_state *cso,
             prog->tex_units = m->tex_units;
             prog->shadow_units = m->shadow_units;
             prog->tex3d_units = m->tex3d_units;
+            prog->txl_units = m->txl_units;
             prog->attribs = m->attribs;
             prog->ubo_slots = m->ubo_slots;
             prog->ssbo_slots = m->ssbo_slots;
@@ -263,6 +266,8 @@ program_create(struct pipe_context *pctx, const struct pipe_shader_state *cso,
             prog->shadow_units |= 1u << tex->texture_index;
          if (tex->sampler_dim == GLSL_SAMPLER_DIM_3D)
             prog->tex3d_units |= 1u << tex->texture_index;
+         if (tex->op == nir_texop_txl)
+            prog->txl_units |= 1u << tex->texture_index;
       }
    }
    if (stage == SGX_STAGE_FRAGMENT && !nir->info.fs.uses_discard && !nir->info.writes_memory) {
@@ -351,6 +356,7 @@ program_create(struct pipe_context *pctx, const struct pipe_shader_state *cso,
          .tex_units = prog->tex_units,
          .shadow_units = prog->shadow_units,
          .tex3d_units = prog->tex3d_units,
+         .txl_units = prog->txl_units,
          .attribs = prog->attribs,
          .ubo_slots = prog->ubo_slots,
          .ssbo_slots = prog->ssbo_slots,
@@ -590,7 +596,7 @@ dump_variant(const struct psp2sgx_program *prog, const struct nir_shader *nir,
 
 /* A compiled variant's flat form: everything the draws and the upload read,
  * without the debug listing. Bump the version when the layout changes. */
-#define SHADER_CACHE_VERSION 12
+#define SHADER_CACHE_VERSION 13
 
 static void
 shader_serialize(struct blob *b, const struct sgx_shader *sh)
@@ -625,6 +631,7 @@ shader_serialize(struct blob *b, const struct sgx_shader *sh)
    blob_write_uint32(b, sh->scratch_bytes);
    blob_write_uint8(b, sh->atomics);
    blob_write_uint32(b, sh->attribs_read);
+   blob_write_bytes(b, sh->attrib_pa, sizeof(sh->attrib_pa));
    blob_write_uint8(b, sh->reads_vertex_id);
    blob_write_uint8(b, sh->reads_instance_id);
    blob_write_uint8(b, sh->sysval_pa);
@@ -712,6 +719,7 @@ shader_deserialize(const void *data, size_t size)
    sh->scratch_bytes = blob_read_uint32(&reader);
    sh->atomics = blob_read_uint8(&reader);
    sh->attribs_read = blob_read_uint32(&reader);
+   blob_copy_bytes(&reader, sh->attrib_pa, sizeof(sh->attrib_pa));
    sh->reads_vertex_id = blob_read_uint8(&reader);
    sh->reads_instance_id = blob_read_uint8(&reader);
    sh->sysval_pa = blob_read_uint8(&reader);
@@ -993,6 +1001,386 @@ upload:
    return v;
 }
 
+/* Split smooth vec4 varyings whose .zw lanes directly feed a 2D texture lookup
+ * into two vec2 varyings so PdsTexInput() can issue both via PDS DOUTT (GLES3
+ * equivalent of sgxv_pipeline.c split_packed_uv_varyings, operating on lowered
+ * load_input / store_output NIR). */
+static void
+psp2sgx_link_shader(struct pipe_context *pctx, void **handles)
+{
+   struct psp2sgx_program *vs_prog = handles[MESA_SHADER_VERTEX];
+   struct psp2sgx_program *fs_prog = handles[MESA_SHADER_FRAGMENT];
+
+   if (!vs_prog || !fs_prog ||
+       handles[MESA_SHADER_GEOMETRY] ||
+       handles[MESA_SHADER_TESS_CTRL] ||
+       handles[MESA_SHADER_TESS_EVAL])
+      return;
+   if (vs_prog->xfb_buffers || !fs_prog->tex_units ||
+       !vs_prog->nir_blob || !fs_prog->nir_blob)
+      return;
+   if (_mesa_hash_table_num_entries(vs_prog->variants) != 0 ||
+       _mesa_hash_table_num_entries(fs_prog->variants) != 0)
+      return;
+
+   struct blob_reader reader;
+   blob_reader_init(&reader, fs_prog->nir_blob, fs_prog->nir_size);
+   nir_shader *fs = nir_deserialize(NULL, sgx_nir_options(), &reader);
+   if (!fs)
+      return;
+
+   uint32_t used_var_mask = 0;
+   unsigned num_tc_vars = 0;
+   nir_foreach_shader_in_variable(in, fs) {
+      const unsigned slots = MAX2(glsl_count_attribute_slots(in->type, false), 1u);
+      if (in->data.location != VARYING_SLOT_PNTC &&
+          in->data.location != VARYING_SLOT_FACE)
+         num_tc_vars += slots;
+      if (in->data.location < VARYING_SLOT_VAR0)
+         continue;
+      for (unsigned s = 0; s < slots; s++) {
+         const unsigned idx = in->data.location - VARYING_SLOT_VAR0 + s;
+         if (idx < 32)
+            used_var_mask |= 1u << idx;
+      }
+   }
+   if (num_tc_vars >= 8) {
+      ralloc_free(fs);
+      return;
+   }
+
+   nir_variable *cands[8];
+   unsigned ncands = 0;
+   nir_function_impl *fs_impl = nir_shader_get_entrypoint(fs);
+   nir_foreach_block(block, fs_impl) {
+      nir_foreach_instr(instr, block) {
+         if (instr->type != nir_instr_type_tex)
+            continue;
+         nir_tex_instr *tex = nir_instr_as_tex(instr);
+         if ((tex->op != nir_texop_tex && tex->op != nir_texop_txl) ||
+             (tex->sampler_dim != GLSL_SAMPLER_DIM_2D &&
+              tex->sampler_dim != GLSL_SAMPLER_DIM_EXTERNAL) ||
+             tex->is_array || tex->is_shadow)
+            continue;
+         int ci = nir_tex_instr_src_index(tex, nir_tex_src_coord);
+         if (ci < 0)
+            continue;
+         nir_instr *p = nir_def_instr(tex->src[ci].src.ssa);
+         nir_intrinsic_instr *li = NULL;
+         if (p->type == nir_instr_type_intrinsic) {
+            nir_intrinsic_instr *in = nir_instr_as_intrinsic(p);
+            if (in->intrinsic == nir_intrinsic_load_input &&
+                nir_intrinsic_component(in) == 2 && in->num_components == 2 &&
+                nir_src_is_const(in->src[0]) && nir_src_as_uint(in->src[0]) == 0)
+               li = in;
+         } else if (p->type == nir_instr_type_alu) {
+            nir_alu_instr *alu = nir_instr_as_alu(p);
+            nir_def *from = NULL;
+            if (alu->op == nir_op_mov &&
+                alu->src[0].swizzle[0] == 2 && alu->src[0].swizzle[1] == 3) {
+               from = alu->src[0].src.ssa;
+            } else if (alu->op == nir_op_vec2 &&
+                       alu->src[0].src.ssa == alu->src[1].src.ssa &&
+                       alu->src[0].swizzle[0] == 2 && alu->src[1].swizzle[0] == 3) {
+               from = alu->src[0].src.ssa;
+            }
+            if (from && nir_def_instr(from)->type == nir_instr_type_intrinsic) {
+               nir_intrinsic_instr *in = nir_instr_as_intrinsic(nir_def_instr(from));
+               if (in->intrinsic == nir_intrinsic_load_input &&
+                   nir_intrinsic_component(in) == 0 && in->num_components == 4 &&
+                   nir_src_is_const(in->src[0]) && nir_src_as_uint(in->src[0]) == 0)
+                  li = in;
+            }
+         }
+         if (!li)
+            continue;
+         const unsigned base = nir_intrinsic_base(li);
+         nir_variable *var = NULL;
+         nir_foreach_shader_in_variable(v, fs) {
+            if (v->data.driver_location == base) {
+               var = v;
+               break;
+            }
+         }
+         if (!var || var->data.location < VARYING_SLOT_VAR0 ||
+             var->data.location_frac != 0 ||
+             var->data.interpolation == INTERP_MODE_FLAT ||
+             !glsl_type_is_vector(var->type) ||
+             glsl_get_vector_elements(var->type) != 4 ||
+             glsl_get_base_type(var->type) != GLSL_TYPE_FLOAT)
+            continue;
+         bool seen = false;
+         for (unsigned k = 0; k < ncands; k++)
+            if (cands[k] == var)
+               seen = true;
+         if (!seen && ncands < 8)
+            cands[ncands++] = var;
+      }
+   }
+   if (!ncands) {
+      ralloc_free(fs);
+      return;
+   }
+
+   blob_reader_init(&reader, vs_prog->nir_blob, vs_prog->nir_size);
+   nir_shader *vs = nir_deserialize(NULL, sgx_nir_options(), &reader);
+   if (!vs || vs->xfb_info) {
+      ralloc_free(vs);
+      ralloc_free(fs);
+      return;
+   }
+
+   nir_function_impl *vs_impl = nir_shader_get_entrypoint(vs);
+   bool changed = false;
+
+   for (unsigned k = 0; k < ncands && num_tc_vars < 8; k++) {
+      nir_variable *in = cands[k];
+      nir_variable *out = NULL;
+      nir_foreach_shader_out_variable(o, vs) {
+         if (o->data.location == in->data.location && o->data.location_frac == 0) {
+            out = o;
+            break;
+         }
+      }
+      if (!out || !glsl_type_is_vector(out->type) ||
+          glsl_get_vector_elements(out->type) != 4 ||
+          glsl_get_base_type(out->type) != GLSL_TYPE_FLOAT)
+         continue;
+
+      /* Verify all accesses in FS and VS are direct const-offset 32-bit load_input / store_output. */
+      bool safe = true;
+      nir_foreach_block(block, fs_impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_instr *ii = nir_instr_as_intrinsic(instr);
+            if (ii->intrinsic == nir_intrinsic_load_interpolated_input &&
+                nir_intrinsic_base(ii) == in->data.driver_location) {
+               safe = false;
+               break;
+            }
+            if (ii->intrinsic == nir_intrinsic_load_input &&
+                nir_intrinsic_base(ii) == in->data.driver_location) {
+               if (!nir_src_is_const(ii->src[0]) || nir_src_as_uint(ii->src[0]) != 0 ||
+                   ii->def.bit_size != 32) {
+                  safe = false;
+                  break;
+               }
+            }
+         }
+         if (!safe)
+            break;
+      }
+      if (safe) {
+         nir_foreach_block(block, vs_impl) {
+            nir_foreach_instr(instr, block) {
+               if (instr->type != nir_instr_type_intrinsic)
+                  continue;
+               nir_intrinsic_instr *ii = nir_instr_as_intrinsic(instr);
+               if (ii->intrinsic == nir_intrinsic_load_output &&
+                   nir_intrinsic_base(ii) == out->data.driver_location) {
+                  safe = false;
+                  break;
+               }
+               if (ii->intrinsic == nir_intrinsic_store_output &&
+                   nir_intrinsic_base(ii) == out->data.driver_location) {
+                  if (!nir_src_is_const(ii->src[1]) || nir_src_as_uint(ii->src[1]) != 0 ||
+                      ii->src[0].ssa->bit_size != 32) {
+                     safe = false;
+                     break;
+                  }
+               }
+            }
+            if (!safe)
+               break;
+         }
+      }
+      if (!safe)
+         continue;
+
+      uint32_t both_mask = used_var_mask;
+      nir_foreach_shader_out_variable(o, vs) {
+         if (o->data.location < VARYING_SLOT_VAR0)
+            continue;
+         const unsigned slots = MAX2(glsl_count_attribute_slots(o->type, false), 1u);
+         for (unsigned s = 0; s < slots; s++) {
+            const unsigned idx = o->data.location - VARYING_SLOT_VAR0 + s;
+            if (idx < 32)
+               both_mask |= 1u << idx;
+         }
+      }
+      int free_idx = -1;
+      for (int idx = 0; idx < 10; idx++) {
+         if (!(both_mask & (1u << idx))) {
+            free_idx = idx;
+            break;
+         }
+      }
+      if (free_idx < 0)
+         break;
+
+      const unsigned new_loc = VARYING_SLOT_VAR0 + (unsigned)free_idx;
+      const struct glsl_type *vec2_type = glsl_vec_type(2);
+      const unsigned old_fs_drv = in->data.driver_location;
+      const unsigned old_vs_drv = out->data.driver_location;
+      const unsigned new_fs_drv = fs->num_inputs++;
+      const unsigned new_vs_drv = vs->num_outputs++;
+
+      nir_variable *in_zw = nir_variable_clone(in, fs);
+      in_zw->type = vec2_type;
+      in_zw->data.location = new_loc;
+      in_zw->data.location_frac = 0;
+      in_zw->data.driver_location = new_fs_drv;
+      nir_shader_add_variable(fs, in_zw);
+      in->type = vec2_type;
+      fs->info.inputs_read |= BITFIELD64_BIT(new_loc);
+
+      nir_builder fb = nir_builder_create(fs_impl);
+      nir_foreach_block(block, fs_impl) {
+         nir_foreach_instr_safe(instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_instr *li = nir_instr_as_intrinsic(instr);
+            if (li->intrinsic != nir_intrinsic_load_input ||
+                nir_intrinsic_base(li) != old_fs_drv)
+               continue;
+            const unsigned comp = nir_intrinsic_component(li);
+            const unsigned ncomp = li->num_components;
+            if (comp >= 2) {
+               nir_intrinsic_set_base(li, new_fs_drv);
+               nir_intrinsic_set_component(li, comp - 2);
+               nir_io_semantics sem = nir_intrinsic_io_semantics(li);
+               sem.location = new_loc;
+               nir_intrinsic_set_io_semantics(li, sem);
+            } else if (comp + ncomp > 2) {
+               fb.cursor = nir_before_instr(instr);
+               const unsigned lo_n = 2 - comp;
+               const unsigned hi_n = comp + ncomp - 2;
+               nir_io_semantics sem_lo = nir_intrinsic_io_semantics(li);
+               nir_io_semantics sem_hi = sem_lo;
+               sem_hi.location = new_loc;
+               nir_def *lo = nir_load_input(&fb, lo_n, 32, nir_imm_int(&fb, 0),
+                                            .base = old_fs_drv, .component = comp,
+                                            .dest_type = nir_intrinsic_dest_type(li),
+                                            .io_semantics = sem_lo);
+               nir_def *hi = nir_load_input(&fb, hi_n, 32, nir_imm_int(&fb, 0),
+                                            .base = new_fs_drv, .component = 0,
+                                            .dest_type = nir_intrinsic_dest_type(li),
+                                            .io_semantics = sem_hi);
+               nir_def *ch[4];
+               for (unsigned c = 0; c < lo_n; c++)
+                  ch[c] = nir_channel(&fb, lo, c);
+               for (unsigned c = 0; c < hi_n; c++)
+                  ch[lo_n + c] = nir_channel(&fb, hi, c);
+               nir_def *comb = nir_vec(&fb, ch, ncomp);
+               nir_def_rewrite_uses(&li->def, comb);
+               nir_instr_remove(instr);
+            }
+         }
+      }
+
+      nir_variable *out_zw = nir_variable_clone(out, vs);
+      out_zw->type = vec2_type;
+      out_zw->data.location = new_loc;
+      out_zw->data.location_frac = 0;
+      out_zw->data.driver_location = new_vs_drv;
+      nir_shader_add_variable(vs, out_zw);
+      out->type = vec2_type;
+      vs->info.outputs_written |= BITFIELD64_BIT(new_loc);
+
+      nir_builder vb = nir_builder_create(vs_impl);
+      nir_foreach_block(block, vs_impl) {
+         nir_foreach_instr_safe(instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_instr *si = nir_instr_as_intrinsic(instr);
+            if (si->intrinsic != nir_intrinsic_store_output ||
+                nir_intrinsic_base(si) != old_vs_drv)
+               continue;
+            const unsigned comp = nir_intrinsic_component(si);
+            const unsigned wmask = nir_intrinsic_write_mask(si);
+            const unsigned full_mask = wmask << comp;
+            nir_def *val = si->src[0].ssa;
+            nir_io_semantics sem_lo = nir_intrinsic_io_semantics(si);
+            nir_io_semantics sem_hi = sem_lo;
+            sem_hi.location = new_loc;
+            vb.cursor = nir_before_instr(instr);
+
+            if (full_mask & 0x3u) {
+               const unsigned lo_mask = full_mask & 0x3u;
+               const unsigned lo_comp = (lo_mask & 1u) ? 0u : 1u;
+               const unsigned lo_wmask = lo_mask >> lo_comp;
+               const unsigned src_shift = lo_comp - comp;
+               nir_def *lo_val = (lo_wmask == 3u)
+                                    ? nir_channels(&vb, val, 0x3u << src_shift)
+                                    : nir_channel(&vb, val, src_shift);
+               nir_store_output(&vb, lo_val, nir_imm_int(&vb, 0),
+                                .base = old_vs_drv, .component = lo_comp,
+                                .write_mask = lo_wmask,
+                                .src_type = nir_intrinsic_src_type(si),
+                                .io_semantics = sem_lo);
+            }
+            if (full_mask & 0xcu) {
+               const unsigned hi_mask = (full_mask >> 2) & 0x3u;
+               const unsigned hi_comp = (hi_mask & 1u) ? 0u : 1u;
+               const unsigned hi_wmask = hi_mask >> hi_comp;
+               const unsigned src_shift = (2u + hi_comp) - comp;
+               nir_def *hi_val = (hi_wmask == 3u)
+                                    ? nir_channels(&vb, val, 0x3u << src_shift)
+                                    : nir_channel(&vb, val, src_shift);
+               nir_store_output(&vb, hi_val, nir_imm_int(&vb, 0),
+                                .base = new_vs_drv, .component = hi_comp,
+                                .write_mask = hi_wmask,
+                                .src_type = nir_intrinsic_src_type(si),
+                                .io_semantics = sem_hi);
+            }
+            nir_instr_remove(instr);
+         }
+      }
+
+      used_var_mask |= 1u << (unsigned)free_idx;
+      num_tc_vars++;
+      changed = true;
+   }
+
+   if (changed) {
+      nir_opt_copy_prop(fs);
+      nir_opt_algebraic(fs);
+      nir_opt_dce(fs);
+      nir_opt_dce(vs);
+
+      struct blob b;
+      blob_init(&b);
+      nir_serialize(&b, fs, false);
+      if (!b.out_of_memory) {
+         free(fs_prog->nir_blob);
+         blob_finish_get_buffer(&b, &fs_prog->nir_blob, &fs_prog->nir_size);
+         free(fs_prog->prepared_blob);
+         fs_prog->prepared_blob = NULL;
+         fs_prog->prepared_size = 0;
+         fs_prog->nir_prepared = false;
+      } else {
+         blob_finish(&b);
+      }
+
+      blob_init(&b);
+      nir_serialize(&b, vs, false);
+      if (!b.out_of_memory) {
+         free(vs_prog->nir_blob);
+         blob_finish_get_buffer(&b, &vs_prog->nir_blob, &vs_prog->nir_size);
+         free(vs_prog->prepared_blob);
+         vs_prog->prepared_blob = NULL;
+         vs_prog->prepared_size = 0;
+         vs_prog->nir_prepared = false;
+      } else {
+         blob_finish(&b);
+      }
+   }
+
+   ralloc_free(vs);
+   ralloc_free(fs);
+}
+
 void
 psp2sgx_program_init(struct pipe_context *pctx)
 {
@@ -1002,6 +1390,7 @@ psp2sgx_program_init(struct pipe_context *pctx)
    pctx->bind_fs_state = bind_fs_state;
    pctx->delete_vs_state = delete_program;
    pctx->delete_fs_state = delete_program;
+   pctx->link_shader = psp2sgx_link_shader;
    pctx->create_gs_state = create_gs_state;
    pctx->bind_gs_state = bind_gs_state;
    pctx->delete_gs_state = delete_program;

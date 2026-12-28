@@ -86,8 +86,11 @@ struct exec {
    unsigned bound_ssbos[MESA_SHADER_STAGES];
    unsigned bound_images[MESA_SHADER_STAGES];
    struct sgxv_buffer *bound_ubo[BIND_POINTS][SGX_MAX_UBOS];
+   unsigned bound_ubo_count[BIND_POINTS];
    struct sgxv_buffer *bound_ssbo[BIND_POINTS][SGX_MAX_SSBOS];
    unsigned bound_ssbo_count[BIND_POINTS];
+   struct sgxv_buffer *bound_img_buf[BIND_POINTS][SGX_MAX_IMAGES];
+   unsigned bound_img_buf_count[BIND_POINTS];
 
    struct pipe_framebuffer_state fb;
    bool has_depth, has_stencil;
@@ -560,6 +563,25 @@ bind_textures(struct exec *x, enum bind_point bp, mesa_shader_stage stage,
    return VK_SUCCESS;
 }
 
+static void
+mark_buffer_gpu_written(struct sgxv_buffer *buf)
+{
+   if (!buf)
+      return;
+   buf->gpu_written = true;
+   if (buf->mem && buf->vk.size > 0) {
+      const uint64_t start = buf->offset;
+      const uint64_t end = buf->offset + buf->vk.size;
+      if (buf->mem->gpu_write_end == 0) {
+         buf->mem->gpu_write_start = start;
+         buf->mem->gpu_write_end = end;
+      } else {
+         buf->mem->gpu_write_start = MIN2(buf->mem->gpu_write_start, start);
+         buf->mem->gpu_write_end = MAX2(buf->mem->gpu_write_end, end);
+      }
+   }
+}
+
 /* The bind point's descriptors at the GL driver's slots (sgxv_binding_slot), its stages' */
 static VkResult
 bind_descriptors(struct exec *x, enum bind_point bp)
@@ -600,6 +622,11 @@ bind_descriptors(struct exec *x, enum bind_point bp)
    const bool need_image = (dirty_kinds & (1u << SGXV_SLOT_IMAGE)) != 0;
    const bool need_tex = (dirty_kinds & (1u << SGXV_SLOT_TEXTURE)) != 0;
 
+   if (need_ssbo)
+      memset(x->bound_ssbo[bp], 0, sizeof(x->bound_ssbo[bp]));
+   if (need_image)
+      memset(x->bound_img_buf[bp], 0, sizeof(x->bound_img_buf[bp]));
+
    for (uint32_t set = 0; set < layout->set_count; set++) {
       const struct sgxv_descriptor_set_layout *l = layout->set_layouts[set] ?
          container_of(layout->set_layouts[set], struct sgxv_descriptor_set_layout, vk) : NULL;
@@ -630,7 +657,19 @@ bind_descriptors(struct exec *x, enum bind_point bp)
             continue;
          }
 
-         for (uint32_t i = 0; i < bl->count && bs->set; i++) {
+         if (!bs->set) {
+            if (kind == SGXV_SLOT_UBO) {
+               for (uint32_t i = 0; i < bl->count; i++) {
+                  const unsigned at = slot[kind] + i;
+                  assert(at + 1 < SGX_MAX_UBOS);
+                  x->bound_ubo[bp][at + 1] = NULL;
+               }
+            }
+            slot[kind] += bl->count;
+            continue;
+         }
+
+         for (uint32_t i = 0; i < bl->count; i++) {
             const struct sgxv_descriptor *d = &bs->set->descriptors[bl->first + i];
             const unsigned at = slot[kind] + i;
 
@@ -657,7 +696,7 @@ bind_descriptors(struct exec *x, enum bind_point bp)
                if (!d->buffer.buffer)
                   break;
                any_ssbo = true;
-               d->buffer.buffer->gpu_written = true;
+               mark_buffer_gpu_written(d->buffer.buffer);
                ssbos[at].buffer = d->buffer.buffer->mem->buffer;
                ssbos[at].buffer_offset = (unsigned)(d->buffer.buffer->offset + d->buffer.offset);
                if (dynamic)
@@ -672,6 +711,12 @@ bind_descriptors(struct exec *x, enum bind_point bp)
                if (d->image.view || (d->type == VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER &&
                                      d->buffer_view)) {
                   any_image = true;
+                  if (d->type == VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER && d->buffer_view) {
+                     struct sgxv_buffer *tbuf =
+                        container_of(d->buffer_view->vk.buffer, struct sgxv_buffer, vk);
+                     mark_buffer_gpu_written(tbuf);
+                     x->bound_img_buf[bp][at] = tbuf;
+                  }
                   image_view(&images[at], d);
                }
                break;
@@ -682,8 +727,16 @@ bind_descriptors(struct exec *x, enum bind_point bp)
          slot[kind] += bl->count;
       }
    }
+   {
+      const unsigned n_ubo = slot[SGXV_SLOT_UBO];
+      for (unsigned u = n_ubo + 1; u <= x->bound_ubo_count[bp]; u++)
+         x->bound_ubo[bp][u] = NULL;
+      x->bound_ubo_count[bp] = n_ubo;
+   }
    if (need_ssbo)
       x->bound_ssbo_count[bp] = any_ssbo ? slot[SGXV_SLOT_SSBO] : 0u;
+   if (need_image)
+      x->bound_img_buf_count[bp] = any_image ? slot[SGXV_SLOT_IMAGE] : 0u;
    for (unsigned s = 0; s < num_stages; s++) {
       if (need_tex && (pipeline->units[stages[s]].count || x->bound_samplers[stages[s]])) {
          VkResult result = bind_textures(x, bp, stages[s], &pipeline->units[stages[s]]);
@@ -814,9 +867,11 @@ prepare_draw(struct exec *x)
    {
       struct psp2sgx_context *sgx = psp2sgx_context(pctx);
       uint16_t ubo_mask = 0;
+      const unsigned n_ubo = x->bound_ubo_count[BIND_GRAPHICS];
       const unsigned n_ssbo = x->bound_ssbo_count[BIND_GRAPHICS];
+      const unsigned n_img_buf = x->bound_img_buf_count[BIND_GRAPHICS];
 
-      for (unsigned u = 1; u < SGX_MAX_UBOS; u++) {
+      for (unsigned u = 1; u <= n_ubo && u < SGX_MAX_UBOS; u++) {
          struct sgxv_buffer *ub = x->bound_ubo[BIND_GRAPHICS][u];
          if (!ub || !ub->mem || !ub->mem->bo || ub->mem->bo->shared)
             continue;
@@ -833,13 +888,30 @@ prepare_draw(struct exec *x)
                break;
             }
          }
+         for (unsigned s = 0; s < n_img_buf && !aliased; s++) {
+            struct sgxv_buffer *sb = x->bound_img_buf[BIND_GRAPHICS][s];
+            if (!sb)
+               continue;
+            if (sb == ub ||
+                (sb->mem == ub->mem &&
+                 sb->offset < ub->offset + ub->vk.size &&
+                 ub->offset < sb->offset + sb->vk.size)) {
+               aliased = true;
+               break;
+            }
+         }
          if (aliased)
             continue;
-         if (ub->gpu_written) {
+         const bool range_dirty =
+            ub->mem->gpu_write_end > ub->offset &&
+            ub->mem->gpu_write_start < ub->offset + ub->vk.size;
+         if (ub->gpu_written || range_dirty) {
             if ((sgx->job && psp2sgx_job_uses_bo(sgx->job, ub->mem->bo, true)) ||
-                !psp2sgx_bo_wait(ub->mem->bo, PSP2SGX_BO_WAIT_WRITE, 0))
+                !psp2sgx_bo_wait(ub->mem->bo, PSP2SGX_BO_WAIT_READ, 0))
                continue;
             ub->gpu_written = false;
+            ub->mem->gpu_write_start = 0;
+            ub->mem->gpu_write_end = 0;
          }
          ubo_mask |= 1u << u;
       }
@@ -1215,10 +1287,11 @@ update_buffer(struct exec *x, const struct vk_cmd_update_buffer *c)
    struct psp2sgx_bo *bo = buf->mem ? buf->mem->bo : NULL;
 
    if (bo && !(sgx->job && psp2sgx_job_uses_bo(sgx->job, bo, false)) &&
-       psp2sgx_bo_wait(bo, PSP2SGX_BO_WAIT_READ, 0)) {
+       psp2sgx_bo_wait(bo, PSP2SGX_BO_WAIT_WRITE, 0)) {
       uint8_t *map = psp2sgx_bo_map(bo);
       if (map) {
          memcpy(map + buf->offset + c->dst_offset, c->data, c->data_size);
+         sgx->dirty_sa[0] = sgx->dirty_sa[1] = true;
          return VK_SUCCESS;
       }
    }
@@ -1226,7 +1299,7 @@ update_buffer(struct exec *x, const struct vk_cmd_update_buffer *c)
 
    if (!src)
       return vk_error(x->dev, VK_ERROR_OUT_OF_DEVICE_MEMORY);
-   buf->gpu_written = true;
+   mark_buffer_gpu_written(buf);
    copy_buffer(x, buf->mem->buffer, buf->offset + c->dst_offset, src, 0, c->data_size);
    pipe_resource_reference(&src, NULL);
    return VK_SUCCESS;
@@ -1247,7 +1320,7 @@ fill_buffer(struct exec *x, const struct vk_cmd_fill_buffer *c)
 
    if (!src)
       return vk_error(x->dev, VK_ERROR_OUT_OF_DEVICE_MEMORY);
-   buf->gpu_written = true;
+   mark_buffer_gpu_written(buf);
    copy_buffer(x, buf->mem->buffer, at, src, 0, first);
    pipe_resource_reference(&src, NULL);
    while (done < size) {
@@ -2254,7 +2327,7 @@ replay(struct exec *x, struct sgxv_cmd_buffer *cmd)
          VK_FROM_HANDLE(sgxv_buffer, src, c->srcBuffer);
          VK_FROM_HANDLE(sgxv_buffer, dst, c->dstBuffer);
 
-         dst->gpu_written = true;
+         mark_buffer_gpu_written(dst);
          for (uint32_t i = 0; i < c->regionCount; i++)
             copy_buffer(x, dst->mem->buffer, dst->offset + c->pRegions[i].dstOffset,
                         src->mem->buffer, src->offset + c->pRegions[i].srcOffset,
@@ -2273,7 +2346,7 @@ replay(struct exec *x, struct sgxv_cmd_buffer *cmd)
       case VK_CMD_COPY_IMAGE_TO_BUFFER2: {
          const VkCopyImageToBufferInfo2 *c = e->u.copy_image_to_buffer2.copy_image_to_buffer_info;
 
-         sgxv_buffer_from_handle(c->dstBuffer)->gpu_written = true;
+         mark_buffer_gpu_written(sgxv_buffer_from_handle(c->dstBuffer));
          for (uint32_t i = 0; i < c->regionCount && result == VK_SUCCESS; i++)
             result = copy_buffer_image(x, sgxv_buffer_from_handle(c->dstBuffer),
                                        sgxv_image_from_handle(c->srcImage), &c->pRegions[i],
@@ -2376,27 +2449,30 @@ replay(struct exec *x, struct sgxv_cmd_buffer *cmd)
             VK_PIPELINE_STAGE_2_RESOLVE_BIT |
             VK_PIPELINE_STAGE_2_CLEAR_BIT |
             VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT |
-            VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT |
             VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT |
             VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
-         const VkPipelineStageFlags2 dst_ta =
-            VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT |
-            VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT |
-            VK_PIPELINE_STAGE_2_VERTEX_INPUT_BIT |
-            VK_PIPELINE_STAGE_2_VERTEX_ATTRIBUTE_INPUT_BIT |
-            VK_PIPELINE_STAGE_2_INDEX_INPUT_BIT |
+         const VkPipelineStageFlags2 dst_ta_img_explicit =
             VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT |
             VK_PIPELINE_STAGE_2_TESSELLATION_CONTROL_SHADER_BIT |
             VK_PIPELINE_STAGE_2_TESSELLATION_EVALUATION_SHADER_BIT |
             VK_PIPELINE_STAGE_2_GEOMETRY_SHADER_BIT |
             VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT |
+            VK_PIPELINE_STAGE_2_TRANSFER_BIT |
             VK_PIPELINE_STAGE_2_COPY_BIT |
             VK_PIPELINE_STAGE_2_BLIT_BIT |
-            VK_PIPELINE_STAGE_2_CLEAR_BIT |
+            VK_PIPELINE_STAGE_2_CLEAR_BIT;
+         const VkPipelineStageFlags2 dst_ta_all =
             VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT |
             VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+         const VkPipelineStageFlags2 dst_ta =
+            dst_ta_img_explicit | dst_ta_all |
+            VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT |
+            VK_PIPELINE_STAGE_2_VERTEX_INPUT_BIT |
+            VK_PIPELINE_STAGE_2_VERTEX_ATTRIBUTE_INPUT_BIT |
+            VK_PIPELINE_STAGE_2_INDEX_INPUT_BIT;
          bool flush_writes = false;
          bool wait_3d_for_ta = false;
+         bool wait_3d_for_ta_img = false;
 
          for (uint32_t i = 0; i < dep->memoryBarrierCount; i++) {
             const VkMemoryBarrier2 *b = &dep->pMemoryBarriers[i];
@@ -2420,19 +2496,26 @@ replay(struct exec *x, struct sgxv_cmd_buffer *cmd)
             const VkImageMemoryBarrier2 *b = &dep->pImageMemoryBarriers[i];
             if (b->srcAccessMask & write_mask)
                flush_writes = true;
-            if ((b->srcStageMask & src_3d) && (b->dstStageMask & dst_ta) &&
+            if ((b->srcStageMask & src_3d) &&
                 ((b->srcAccessMask & gpu_write_mask) ||
                  (b->dstAccessMask & gpu_write_mask) ||
-                 b->oldLayout != b->newLayout))
-               wait_3d_for_ta = true;
+                 b->oldLayout != b->newLayout)) {
+               if (b->dstStageMask & dst_ta_img_explicit)
+                  wait_3d_for_ta = true;
+               else if (b->dstStageMask & dst_ta_all)
+                  wait_3d_for_ta_img = true;
+            }
          }
          if (flush_writes)
             x->pctx->memory_barrier(x->pctx, ~0u);
-         if (wait_3d_for_ta) {
+         if (wait_3d_for_ta || wait_3d_for_ta_img) {
             struct psp2sgx_context *pctx = psp2sgx_context(x->pctx);
             if (pctx->job)
                psp2sgx_flush(pctx, NULL);
-            pctx->next_ta_wait_3d = true;
+            if (wait_3d_for_ta)
+               pctx->next_ta_wait_3d = true;
+            else
+               pctx->next_ta_wait_3d_img = true;
          }
          break;
       }

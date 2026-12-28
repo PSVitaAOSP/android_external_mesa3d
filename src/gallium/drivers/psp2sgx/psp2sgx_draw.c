@@ -150,6 +150,10 @@ tex_key(struct psp2sgx_context *ctx, const struct psp2sgx_program *prog, unsigne
          const bool has_mips = so->use_mips && v->u.tex.last_level > v->u.tex.first_level;
          const bool npot_mip = npot_dim && has_mips;
 
+         if ((prog->txl_units & (1u << unit)) && !has_mips &&
+             so->same_filter && !so->has_lod_bias && so->lod_lo == 0)
+            key->tex.tex_no_mip |= (uint16_t)(1u << unit);
+
          if (npot_mip ||
              ((so->npot & (SGX_NPOT_S_REPEAT | SGX_NPOT_S_MIRROR | SGX_NPOT_T_REPEAT |
                            SGX_NPOT_T_MIRROR)) &&
@@ -241,7 +245,7 @@ ubo_cpu_mask(const struct psp2sgx_context *ctx, unsigned stage, uint8_t ubo_slot
       if (bo->gpu_written) {
          if (ctx->job && psp2sgx_job_uses_bo(ctx->job, bo, true))
             continue;
-         if (!psp2sgx_bo_wait(bo, PSP2SGX_BO_WAIT_WRITE, 0))
+         if (!psp2sgx_bo_wait(bo, PSP2SGX_BO_WAIT_READ, 0))
             continue;
          bo->gpu_written = false;
       }
@@ -1403,7 +1407,7 @@ prepare_fetch(struct psp2sgx_context *ctx, struct psp2sgx_job *job,
       if (!f->divisor && stride)
          d->max_vertices = MIN2(d->max_vertices,
                                 (rsc->bo->size - (address - rsc->bo->gpu_va)) / stride + 1);
-      f->pa = (uint8_t)(4 * a);
+      f->pa = vs->attrib_pa[a];
       /* an 8- or 16-bit format's whole words, the program taking its channels apart (the DMA
        * reads at any byte address; the up to 3 bytes past the element are in the buffer's
        * PSP2SGX_INDEX_FETCH_SLACK) */
@@ -2900,6 +2904,10 @@ draw_single(struct psp2sgx_context *ctx, const struct pipe_draw_info *info,
       d.vis = (uint16_t)(psp2sgx_query_vis_slot(ctx) + 1);
       psp2sgx_job_add_bo(job, ctx->vis_bo, true);
    }
+   if (job->ta_wait_3d_img &&
+       (ctx->dispatching || ctx->gs || ctx->tcs || ctx->tes ||
+        (ctx->vs && (ctx->vs->tex_units || ctx->vs->images))))
+      job->ta_wait_3d = true;
    if (!psp2sgx_job_draw(job, &d)) {
       mesa_loge_once("psp2sgx: draw dropped");
       return;
@@ -2933,7 +2941,14 @@ pack_clear(enum pipe_format format, const union pipe_color_union *color)
       util_format_pack_rgba(format, &word, color, 1);
       return word;
    }
-   util_pack_color(color->f, format, &uc);
+   /* All non-word PBE targets (RGBA8/BGRA8 UNORM+SRGB, R8/R8G8, B5G6R5/B5G5R5A1/B4G4R4A4)
+    * receive R,G,B,A bytes in o0; the PBE applies swap_rb and 16-bit down-packing. */
+   const float c[4] = {
+      color->f[0], color->f[1], color->f[2],
+      (f && f->no_alpha) ? 1.0f : color->f[3],
+   };
+   util_pack_color(c, (f && f->srgb) ? PIPE_FORMAT_R8G8B8A8_SRGB
+                                     : PIPE_FORMAT_R8G8B8A8_UNORM, &uc);
    return uc.ui[0];
 }
 
@@ -3050,7 +3065,10 @@ clear(struct pipe_context *pctx, unsigned buffers, uint32_t color_clear_mask,
     * render, and so does a second colour clear (the first one's quad is
     * drawn) */
    if (colour && ctx->job && (ctx->job->num_draws > ctx->job->clear_draws ||
-                              ctx->job->clear_draws))
+                              ctx->job->clear_draws ||
+                              (ctx->job->clear_color &&
+                               ((color_clear_mask & 0xfu) != 0xfu ||
+                                colours != PIPE_CLEAR_COLOR0))))
       psp2sgx_flush(ctx, NULL);
    job = psp2sgx_get_job(ctx);
    if (!job)
@@ -3077,7 +3095,8 @@ clear(struct pipe_context *pctx, unsigned buffers, uint32_t color_clear_mask,
       job->clear_value = f && f->pbe ?
                          pack_clear(ctx->framebuffer.cbufs[0].format, color) : 0;
       if (f && f->pbe && colours == PIPE_CLEAR_COLOR0 &&
-          ctx->framebuffer.nr_cbufs == 1 && (color_clear_mask & 0xfu) == 0xfu)
+          ctx->framebuffer.nr_cbufs == 1 && (color_clear_mask & 0xfu) == 0xfu &&
+          !psp2sgx_resource(ctx->framebuffer.cbufs[0].texture)->samples_kept)
          skip_clear_quad = true;
    }
    if (colours && !skip_clear_quad) {

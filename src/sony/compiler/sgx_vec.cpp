@@ -543,6 +543,9 @@ private:
    unsigned samplers_used = 0;
    bool uniform_dynamic = false;     /* an array read at a run-time index */
    int max_attrib = -1;              /* the highest vertex input location read */
+   uint32_t scanned_attribs = 0;     /* vertex input locations statically read */
+   bool attrib_indirect = false;
+   unsigned vs_in_pa = 0;            /* packed vertex attribute PA count */
    Operand sixteen;                  /* 16 in a temporary (MemLoad) */
    /* the literals that take secondary attributes (LoadConst, ConstVec's
     * words): the instructions reading them as values, and their row in the
@@ -5730,7 +5733,7 @@ Tx::Intrinsic(nir_intrinsic_instr *in)
          if (loc >= SGX_MAX_ATTRIBS)
             Refuse("too many vertex attributes");
          sh->attribs_read |= 1u << loc;
-         r.reg = Reg::Pa(static_cast<uint8_t>(loc * 4));
+         r.reg = Reg::Pa(sh->attrib_pa[loc]);
          for (unsigned c = 0; c < 4; c++) {
             const unsigned k = comp + (c < in->num_components ? c : 0);
 
@@ -7462,7 +7465,7 @@ Tx::PdsTexInput(nir_tex_instr *tex)
 {
    const int ci = nir_tex_instr_src_index(tex, nir_tex_src_coord);
 
-   if (ci < 0 || tex->op != nir_texop_tex ||
+   if (ci < 0 ||
        (tex->sampler_dim != GLSL_SAMPLER_DIM_2D &&
         tex->sampler_dim != GLSL_SAMPLER_DIM_EXTERNAL) ||
        tex->is_array || tex->is_shadow || tex->texture_index >= SGX_MAX_SAMPLERS ||
@@ -7470,6 +7473,18 @@ Tx::PdsTexInput(nir_tex_instr *tex)
         !(key->gxp_mode && (key->tex.tex_kind[tex->texture_index] == SGX_TEX_RAW_U8X4 ||
                             key->tex.tex_kind[tex->texture_index] == SGX_TEX_RAW))))
       return -1;
+   if (tex->op == nir_texop_txl) {
+      if (!(key->tex.tex_no_mip & (1u << tex->texture_index)) ||
+          nir_tex_instr_src_index(tex, nir_tex_src_offset) >= 0 ||
+          nir_tex_instr_src_index(tex, nir_tex_src_bias) >= 0)
+         return -1;
+      const int li = nir_tex_instr_src_index(tex, nir_tex_src_lod);
+      if (li < 0 || !nir_src_is_const(tex->src[li].src) ||
+          nir_src_as_float(tex->src[li].src) != 0.0f)
+         return -1;
+   } else if (tex->op != nir_texop_tex) {
+      return -1;
+   }
    nir_instr *p = nir_def_instr(tex->src[ci].src.ssa);
    /* a move or vec2 of the input's x and y is the same */
    if (p->type == nir_instr_type_alu) {
@@ -7724,8 +7739,12 @@ Tx::FindPdsTex()
    if (fs_pds.empty())
       return;
    for (FsPdsEntry &pe : fs_pds) {
-      for (nir_tex_instr *t : pe.texes)
+      for (nir_tex_instr *t : pe.texes) {
          nir_tex_instr_remove_src(t, nir_tex_instr_src_index(t, nir_tex_src_coord));
+         const int li = nir_tex_instr_src_index(t, nir_tex_src_lod);
+         if (li >= 0)
+            nir_tex_instr_remove_src(t, li);
+      }
    }
    nir_opt_dce(s);
    uint64_t read_locs = 0;
@@ -8208,10 +8227,19 @@ Tx::Scan()
             break;
          }
          case nir_intrinsic_load_input:
-            if (key->stage == SGX_STAGE_VERTEX)
-               max_attrib = std::max(max_attrib, static_cast<int>(nir_intrinsic_base(in)) +
-                                     static_cast<int>(nir_src_is_const(in->src[0]) ?
-                                                      nir_src_as_uint(in->src[0]) : 0));
+            if (key->stage == SGX_STAGE_VERTEX) {
+               if (nir_src_is_const(in->src[0])) {
+                  const unsigned loc =
+                     static_cast<unsigned>(nir_intrinsic_base(in)) + nir_src_as_uint(in->src[0]);
+                  max_attrib = std::max(max_attrib, static_cast<int>(loc));
+                  if (loc < SGX_MAX_ATTRIBS)
+                     scanned_attribs |= 1u << loc;
+               } else {
+                  attrib_indirect = true;
+                  max_attrib = SGX_MAX_ATTRIBS - 1;
+                  scanned_attribs = (1u << SGX_MAX_ATTRIBS) - 1u;
+               }
+            }
             break;
          case nir_intrinsic_load_vertex_id_zero_base:
             sh->reads_vertex_id = true;
@@ -8389,8 +8417,8 @@ Tx::PlaceUniforms()
          return a.reads > b.reads;
       });
       const unsigned total_est = plan[3] + used;
-      const unsigned sa_limit = key->stage == SGX_STAGE_FRAGMENT ? 112u : 96u;
-      const unsigned max_ubo_sa = key->stage == SGX_STAGE_FRAGMENT ? 64u : 48u;
+      const unsigned sa_limit = 112u;
+      const unsigned max_ubo_sa = 64u;
       const unsigned sa_cap =
          total_est < sa_limit ? std::min<unsigned>(max_ubo_sa, sa_limit - total_est) : 0u;
       unsigned ubo_sa_used = 0;
@@ -10151,10 +10179,7 @@ Tx::VertexEnd()
    e.skip_invalid = true;
    /* in register pairs, as fragment programs: a scalar or a pair is not a whole quad */
    e.split_pairs = true;
-   unsigned in_pa = 0;
-   for (unsigned i = 0; i < SGX_MAX_ATTRIBS; i++)
-      if (sh->attribs_read & (1u << i))
-         in_pa = 4 * (i + 1);
+   unsigned in_pa = vs_in_pa;
    if (sh->reads_vertex_id || sh->reads_instance_id)
       in_pa = std::max(in_pa, sh->sysval_pa + 4u);
    if (in_pa > 0)
@@ -10169,12 +10194,38 @@ Tx::VertexEnd()
     * attributes past the inputs (the attributes, IR0 and IR1), which the task's size then
     * counts (num_pa, psp2sgx_vertex_dms) */
    e.AddClass({Bank::Temp, 0, 64});
-   if (sh->sysval_pa + 4u < 64u)
-      e.AddClass({Bank::PrimAttr, static_cast<uint8_t>(sh->sysval_pa + 4u), 64});
+   const unsigned free_pa_start =
+      (sh->reads_vertex_id || sh->reads_instance_id) ? (sh->sysval_pa + 4u) : in_pa;
+   if (free_pa_start < 64u)
+      e.AddClass({Bank::PrimAttr, static_cast<uint8_t>(free_pa_start), 64});
 
    SpillScratch();
    EmitSecondary();
    e.dual_issue = true;
+   if (!key->gxp_mode) {
+      const unsigned base_pa = in_pa;
+      const unsigned sa_aligned = (sh->num_sa + 31u) & ~31u;
+      const unsigned out_dms =
+         ((4u + sh->num_varying_words + (sh->writes_psiz ? 1u : 0u)) + 3u) & ~3u;
+      const unsigned part_cap = out_dms ? std::min(128u / out_dms, 16u) : 16u;
+      const bool one_inst = sh->atomics;
+      e.occupancy = [base_pa, sa_aligned, part_cap, one_inst](uint32_t temps,
+                                                              uint32_t extra_pa) -> uint32_t {
+         if (one_inst)
+            return 1u;
+         unsigned p = std::max(base_pa, extra_pa);
+         unsigned in_sz = ((p + ((temps + 1u) & ~1u)) + 3u) & ~3u;
+         if (in_sz && in_sz % 16u == 0u)
+            in_sz += 4u;
+         unsigned max_inst = 8u;
+         if (in_sz) {
+            const unsigned avail =
+               2304u > (126u + sa_aligned) ? (2304u - 126u - sa_aligned) : 0u;
+            max_inst = std::max(1u, std::min(avail / 3u / in_sz, 8u));
+         }
+         return std::min(max_inst, part_cap);
+      };
+   }
    Encoder enc;
    const Ir::LowerResult lowered = e.Lower(enc, 2);
 
@@ -10182,9 +10233,7 @@ Tx::VertexEnd()
    sh->peak_at = lowered.peak_at;
    sh->scratch_bytes = MAX2(sh->scratch_bytes, lowered.scratch_bytes);
 
-   for (unsigned i = 0; i < SGX_MAX_ATTRIBS; i++)
-      if (sh->attribs_read & (1u << i))
-         sh->num_pa = 4 * (i + 1);
+   sh->num_pa = in_pa;
    Finish(lowered, enc, false, 0, false);
 }
 
@@ -10855,8 +10904,41 @@ Tx::Run()
          }
       }
    }
-   /* the system values after the attributes, each in a pair of its own */
-   sh->sysval_pa = static_cast<uint8_t>(4 * (max_attrib + 1));
+   /* Pack vertex input primary attributes tightly (even-aligned pairs) and place
+    * system values (IR0/IR1) right after them. */
+   if (key->stage == SGX_STAGE_VERTEX) {
+      unsigned pa_cursor = 0;
+      if (key->gxp_mode || attrib_indirect) {
+         for (unsigned a = 0; a < SGX_MAX_ATTRIBS; a++)
+            sh->attrib_pa[a] = static_cast<uint8_t>(4u * a);
+         pa_cursor = static_cast<unsigned>(4 * (max_attrib + 1));
+      } else {
+         for (unsigned a = 0; a < SGX_MAX_ATTRIBS; a++) {
+            if (!(scanned_attribs & (1u << a))) {
+               sh->attrib_pa[a] = 0;
+               continue;
+            }
+            const unsigned comps = key->vs.attrib_components[a];
+            unsigned words = 0;
+            if (comps > 0) {
+               if (key->vs.attrib_int8 & (1u << a))
+                  words = (comps + 3u) / 4u;
+               else if (key->vs.attrib_int16 & (1u << a))
+                  words = (comps * 2u + 3u) / 4u;
+               else if (key->vs.attrib_1010102 & (1u << a))
+                  words = 1u;
+               else
+                  words = comps;
+            }
+            sh->attrib_pa[a] = static_cast<uint8_t>(pa_cursor);
+            pa_cursor += (words + 1u) & ~1u;
+         }
+      }
+      vs_in_pa = pa_cursor;
+      sh->sysval_pa = static_cast<uint8_t>(pa_cursor);
+   } else {
+      sh->sysval_pa = 0;
+   }
 
    /* the first marker waits with condition 1 when another phase follows;
     * a per-sample blend phase follows the colour's at once (SampleBlend) */

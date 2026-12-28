@@ -472,7 +472,7 @@ void Encoder::FinishNosched() {
         live = static_cast<uint16_t>((live & ~meta[i].writes) | meta[i].reads);
     }
     for (std::size_t i = 0; i < n; i++) {
-        if (meta[i].bit == 0) {
+        if (meta[i].bit == 0 || meta[i].bit == 0xff) {
             continue;
         }
         const bool set = i + 1 < n && after[i + 1] != 0;
@@ -1008,7 +1008,9 @@ void Encoder::Phas(bool wait_all, unsigned rate) {
 
 void Encoder::Nop() {
     int bad = 0;
-    Push(Checked(sgxd_usse_nop(1, 0, &bad), bad, "NOP"), 0, 0, 0);
+    // NOP hardcodes nosched=1 (bit 43); sentinel 0xff lets FinishNosched leave it
+    // set while LastCanGuardNext() knows the next word's internal live-outs are guarded.
+    Push(Checked(sgxd_usse_nop(1, 0, &bad), bad, "NOP"), 0xff, 0, 0);
 }
 
 void Encoder::NopSyncEnd() {
@@ -1883,7 +1885,26 @@ bool DualFormOf(const DualOp& op, bool vec4, bool to_us, DualForm& f) {
         }
     };
     if (!to_us) {
-        if (op.dst.reg.bank != Bank::Internal || mask == 0 || (mask & ~full) != 0) {
+        if (op.dst.reg.bank != Bank::Internal || mask == 0) {
+            return false;
+        }
+        if (op.f16) {
+            if (!lanewise) {
+                return false;
+            }
+            const uint8_t f16_mask =
+                static_cast<uint8_t>(((mask & 1) ? 0x3 : 0) | ((mask & 2) ? 0xc : 0));
+            if (f16_mask == 0 || (f16_mask & ~full) != 0) {
+                return false;
+            }
+            f.gpi = op.dst.reg.n;
+            f.mask = f16_mask;
+            f.code = vector_code();
+            f.vector = true;
+            f.lanes = f16_mask;
+            return true;
+        }
+        if ((mask & ~full) != 0) {
             return false;
         }
         f.gpi = op.dst.reg.n;
@@ -1919,11 +1940,19 @@ bool DualFormOf(const DualOp& op, bool vec4, bool to_us, DualForm& f) {
         if ((op.dst.reg.n & 1) != 0 || op.dst.reg.n / 2 >= 124) {
             return false;
         }
+        if (op.f16 && !vec4) {
+            return false;
+        }
         f.code = vector_code();
         f.vector = true;
         f.lanes = op.f16 ? 0xf : 0x3;
         f.usd = static_cast<uint8_t>(op.dst.reg.n / 2);
         return true;
+    }
+    // F16 unified-store dual-issue currently only encodes 4-lane vector writes (f.vector == true);
+    // scalar DualFit computes F32 register offsets and drops swz[1].
+    if (op.f16) {
+        return false;
     }
     // A scalar result: the one register, its number not doubled.
     if (!one || op.dst.reg.n + lane >= 124) {

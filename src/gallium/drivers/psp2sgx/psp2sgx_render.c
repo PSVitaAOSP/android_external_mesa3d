@@ -992,117 +992,164 @@ psp2sgx_job_draw(struct psp2sgx_job *job, const struct psp2sgx_draw *d)
 
    /* 5. the vertex program: per attribute, address + index * stride (b:
     *    the DDK's MUL into a DS1 temporary and MOVSA DOUTD), then start
-    *    the program on the batch's last vertex (IF0).  The index is IR0
-    *    by the vertex (its high half too with 32-bit indices), IR1's low
-    *    half (the instance, WRAPCOUNT below) for a divisor of 1, and the
-    *    high half of IR1L x magic for a larger one; one product per stride
-    *    and divisor */
-   for (i = 0; i < d->num_fetch; i++) {
-      for (k = 0; k < num_strides; k++)
-         if (strides[k] == d->fetch[i].stride && divisors[k] == d->fetch[i].divisor)
-            break;
-      if (k == num_strides) {
-         if (num_strides == MAX_STRIDES || d->fetch[i].stride > 0xffff)
-            return false;
-         strides[num_strides] = (uint16_t)d->fetch[i].stride;
-         divisors[num_strides] = d->fetch[i].divisor;
-         magics[num_strides++] = d->fetch[i].magic;
-      }
-      stride_of[i] = k;
-   }
-   pds_init(&b);
-   /* DS1: word 0 strides 0-1, word 1 DOUTU word 2, words 2.. strides 2- */
-   pds_word(&b, 1, strides[0] | (uint32_t)strides[1] << 16);
-   pds_word(&b, 1, 0);
-   for (k = 2; k < num_strides; k += 2)
-      pds_word(&b, 1, strides[k] | (uint32_t)strides[k + 1] << 16);
+    *    the program on the batch's last vertex (IF0).  Memoized per job
+    *    across a 4-entry cache to keep PDS_DSC0/PDS_CSC hot in the TA. */
    {
-      unsigned pairs[SGX_MAX_ATTRIBS], kick, magic_word[MAX_STRIDES], sys[2] = { 0, 0 };
+      const uint8_t vs_pds_flags =
+         (vs->per_instance ? 1u : 0u) |
+         (vs->reads_vertex_id ? 2u : 0u) |
+         (vs->reads_instance_id ? 4u : 0u) |
+         ((d->index_size == 4 || d->seq_blocks || d->indirect) ? 8u : 0u);
+      bool vs_pds_hit = false;
 
-      for (k = 0; k < num_strides; k++)
-         magic_word[k] = divisors[k] > 1 ? pds_word(&b, 1, magics[k]) : 0;
-      /* DOUTA's control words: IR0 and IR1 into the program's pairs */
-      if (vs->reads_vertex_id)
-         sys[0] = pds_pair(&b, 1, pds_douta1(vs->sysval_pa), 0);
-      if (vs->reads_instance_id)
-         sys[1] = pds_pair(&b, 1, pds_douta1(vs->sysval_pa + 2u), 0);
-      vs_pa = 0;
-      for (i = 0; i < d->num_fetch; i++) {
-         const struct psp2sgx_fetch *f = &d->fetch[i];
-
-         pairs[i] = pds_pair(&b, 0, f->address, pds_doutd1(f->pa, f->words));
-         vs_pa = MAX2(vs_pa, f->pa + f->words);
-      }
-      kick = pds_pair(&b, 0, doutu0(screen, 0, d->vs->code_va,
-                                    vs->num_temps),
-                      vs->per_instance ? DOUTU1_PERINSTANCE : 0);
-      /* data words are a bank's first 48, temporaries the rest (the DDK's
-       * EURASIA_PDS_DATASTORE_TEMPSTART); a product written to a data word
-       * read back as the old value (es3test div2) */
-      if (b.ds_len[0] > PDS_TEMP_START || b.ds_len[1] > PDS_TEMP_START)
-         return false;
-      for (k = 0; k < num_strides; k++) {
-         const unsigned stride_hw = k < 2 ? k : k + 2;
-
-         if (divisors[k] > 1) {
-            /* into DS0 temporary 48, its high half (halfword 97) by the
-             * stride: each product is used right after it is made */
-            pds_emit(&b, pds_mul(true, PDS_IR1L, 2 * magic_word[k], false, PDS_TEMP_START));
-            pds_emit(&b, pds_mul(false, 2 * PDS_TEMP_START + 1, stride_hw, true, 50 + 2 * k));
-         } else {
-            pds_emit(&b, pds_mul(true, divisors[k] ? PDS_IR1L : PDS_IR0L, stride_hw,
-                                 true, 50 + 2 * k));
-            /* 32-bit indices (IR0 holds 24 bits): IR0H x stride << 16
-             * added to the product, libgxm's 32-bit index source
-             * (0x67810030, 0xf7301030, 0x47606070) and the DDK's
-             * b32BitIndices; no index range is needed.  The same for
-             * blocks of the sequential list, whose offset takes the index
-             * past 16 bits (the DDK's b32BitPDSIndices), and for an indirect
-             * draw, whose first vertex or base vertex is that offset (ga16:
-             * compute_interop's draws from vertex 65536 on drew nothing) */
-            if (!divisors[k] && (d->index_size == 4 || d->seq_blocks || d->indirect)) {
-               pds_emit(&b, pds_mul(true, PDS_IR0H, stride_hw, false, PDS_TEMP_START));
-               pds_emit(&b, pds_shl(false, PDS_TEMP_START, 16, false, PDS_TEMP_START));
-               pds_emit(&b, pds_add(PDS_TEMP_START, 50 + 2 * k, true, 50 + 2 * k));
-            }
+      for (unsigned c = 0; c < PSP2SGX_VS_PDS_CACHE; c++) {
+         if (job->vs_pds_cache[c].valid &&
+             job->vs_pds_cache[c].code_va == d->vs->code_va &&
+             job->vs_pds_cache[c].num_temps == (uint8_t)vs->num_temps &&
+             job->vs_pds_cache[c].sysval_pa == vs->sysval_pa &&
+             job->vs_pds_cache[c].flags == vs_pds_flags &&
+             job->vs_pds_cache[c].num_fetch == (uint8_t)d->num_fetch &&
+             (d->num_fetch == 0 ||
+              memcmp(job->vs_pds_cache[c].fetch, d->fetch,
+                     d->num_fetch * sizeof(d->fetch[0])) == 0)) {
+            vs_pds = job->vs_pds_cache[c].vs_pds;
+            vs_units = job->vs_pds_cache[c].vs_units;
+            vs_pa = job->vs_pds_cache[c].vs_pa;
+            vs_pds_hit = true;
+            break;
          }
       }
-      for (i = 0; i < d->num_fetch; i++)
-         pds_emit(&b, pds_movsa(pds_movs(PDS_DOUTD, PDS_SRC_DS, pairs[i],
-                                         PDS_SRC_DS, 25 + stride_of[i],
-                                         PDS_S1L, PDS_S1H, PDS_S2L,
-                                         PDS_S2L)));
-      if (vs->reads_vertex_id)
-         pds_emit(&b, pds_movs(PDS_DOUTA, PDS_SRC_REG, PDS_IR0, PDS_SRC_DS, sys[0],
-                               PDS_S1L, PDS_S2L, PDS_S1L, PDS_S2L));
-      if (vs->reads_instance_id)
-         pds_emit(&b, pds_movs(PDS_DOUTA, PDS_SRC_REG, PDS_IR1, PDS_SRC_DS, sys[1],
-                               PDS_S1L, PDS_S2L, PDS_S1L, PDS_S2L));
-      pds_emit(&b, pds_cc(pds_doutu(kick, 1), PDS_CC_IF0));
-      pds_emit(&b, PDS_HALT);
+      if (!vs_pds_hit) {
+         for (i = 0; i < d->num_fetch; i++) {
+            for (k = 0; k < num_strides; k++)
+               if (strides[k] == d->fetch[i].stride && divisors[k] == d->fetch[i].divisor)
+                  break;
+            if (k == num_strides) {
+               if (num_strides == MAX_STRIDES || d->fetch[i].stride > 0xffff)
+                  return false;
+               strides[num_strides] = (uint16_t)d->fetch[i].stride;
+               divisors[num_strides] = d->fetch[i].divisor;
+               magics[num_strides++] = d->fetch[i].magic;
+            }
+            stride_of[i] = k;
+         }
+         pds_init(&b);
+         /* DS1: word 0 strides 0-1, word 1 DOUTU word 2, words 2.. strides 2- */
+         pds_word(&b, 1, strides[0] | (uint32_t)strides[1] << 16);
+         pds_word(&b, 1, 0);
+         for (k = 2; k < num_strides; k += 2)
+            pds_word(&b, 1, strides[k] | (uint32_t)strides[k + 1] << 16);
+         {
+            unsigned pairs[SGX_MAX_ATTRIBS], kick, magic_word[MAX_STRIDES], sys[2] = { 0, 0 };
+
+            for (k = 0; k < num_strides; k++)
+               magic_word[k] = divisors[k] > 1 ? pds_word(&b, 1, magics[k]) : 0;
+            /* DOUTA's control words: IR0 and IR1 into the program's pairs */
+            if (vs->reads_vertex_id)
+               sys[0] = pds_pair(&b, 1, pds_douta1(vs->sysval_pa), 0);
+            if (vs->reads_instance_id)
+               sys[1] = pds_pair(&b, 1, pds_douta1(vs->sysval_pa + 2u), 0);
+            vs_pa = 0;
+            for (i = 0; i < d->num_fetch; i++) {
+               const struct psp2sgx_fetch *f = &d->fetch[i];
+
+               pairs[i] = pds_pair(&b, 0, f->address, pds_doutd1(f->pa, f->words));
+               vs_pa = MAX2(vs_pa, f->pa + f->words);
+            }
+            kick = pds_pair(&b, 0, doutu0(screen, 0, d->vs->code_va,
+                                          vs->num_temps),
+                            vs->per_instance ? DOUTU1_PERINSTANCE : 0);
+            /* data words are a bank's first 48, temporaries the rest (the DDK's
+             * EURASIA_PDS_DATASTORE_TEMPSTART); a product written to a data word
+             * read back as the old value (es3test div2) */
+            if (b.ds_len[0] > PDS_TEMP_START || b.ds_len[1] > PDS_TEMP_START)
+               return false;
+            for (k = 0; k < num_strides; k++) {
+               const unsigned stride_hw = k < 2 ? k : k + 2;
+
+               if (divisors[k] > 1) {
+                  /* into DS0 temporary 48, its high half (halfword 97) by the
+                   * stride: each product is used right after it is made */
+                  pds_emit(&b, pds_mul(true, PDS_IR1L, 2 * magic_word[k], false, PDS_TEMP_START));
+                  pds_emit(&b, pds_mul(false, 2 * PDS_TEMP_START + 1, stride_hw, true, 50 + 2 * k));
+               } else {
+                  pds_emit(&b, pds_mul(true, divisors[k] ? PDS_IR1L : PDS_IR0L, stride_hw,
+                                       true, 50 + 2 * k));
+                  if (!divisors[k] && (d->index_size == 4 || d->seq_blocks || d->indirect)) {
+                     pds_emit(&b, pds_mul(true, PDS_IR0H, stride_hw, false, PDS_TEMP_START));
+                     pds_emit(&b, pds_shl(false, PDS_TEMP_START, 16, false, PDS_TEMP_START));
+                     pds_emit(&b, pds_add(PDS_TEMP_START, 50 + 2 * k, true, 50 + 2 * k));
+                  }
+               }
+            }
+            for (i = 0; i < d->num_fetch; i++)
+               pds_emit(&b, pds_movsa(pds_movs(PDS_DOUTD, PDS_SRC_DS, pairs[i],
+                                               PDS_SRC_DS, 25 + stride_of[i],
+                                               PDS_S1L, PDS_S1H, PDS_S2L,
+                                               PDS_S2L)));
+            if (vs->reads_vertex_id)
+               pds_emit(&b, pds_movs(PDS_DOUTA, PDS_SRC_REG, PDS_IR0, PDS_SRC_DS, sys[0],
+                                     PDS_S1L, PDS_S2L, PDS_S1L, PDS_S2L));
+            if (vs->reads_instance_id)
+               pds_emit(&b, pds_movs(PDS_DOUTA, PDS_SRC_REG, PDS_IR1, PDS_SRC_DS, sys[1],
+                                     PDS_S1L, PDS_S2L, PDS_S1L, PDS_S2L));
+            pds_emit(&b, pds_cc(pds_doutu(kick, 1), PDS_CC_IF0));
+            pds_emit(&b, PDS_HALT);
+         }
+         if (vs->reads_vertex_id || vs->reads_instance_id)
+            vs_pa = MAX2(vs_pa, vs->sysval_pa + 4u);
+         vs_pds = put_pds(job, &b, 32, &vs_units);
+         if (vs_pds) {
+            unsigned slot = job->vs_pds_next++ % PSP2SGX_VS_PDS_CACHE;
+            job->vs_pds_cache[slot].valid = true;
+            job->vs_pds_cache[slot].code_va = d->vs->code_va;
+            job->vs_pds_cache[slot].num_temps = (uint8_t)vs->num_temps;
+            job->vs_pds_cache[slot].sysval_pa = vs->sysval_pa;
+            job->vs_pds_cache[slot].flags = vs_pds_flags;
+            job->vs_pds_cache[slot].num_fetch = (uint8_t)d->num_fetch;
+            if (d->num_fetch)
+               memcpy(job->vs_pds_cache[slot].fetch, d->fetch,
+                      d->num_fetch * sizeof(d->fetch[0]));
+            job->vs_pds_cache[slot].vs_pds = vs_pds;
+            job->vs_pds_cache[slot].vs_units = vs_units;
+            job->vs_pds_cache[slot].vs_pa = vs_pa;
+         }
+      }
    }
-   if (vs->reads_vertex_id || vs->reads_instance_id)
-      vs_pa = MAX2(vs_pa, vs->sysval_pa + 4u);
-   vs_pds = put_pds(job, &b, 32, &vs_units);
    if (!copy_pds || !vs_pds)
       return false;
    vs_pa = MAX2(vs_pa, vs->num_pa);
 
    /* 6. the control stream blocks: state copy on a rotating pipe (b),
-    *    vertex secondaries on all pipes, the index list */
-   pipe = 1 + job->num_draws % 4;
-   blk[0] = VDM_STATE | (copy_pds >> 4);
-   blk[1] = (uint32_t)copy_units << 27 | VDMS_SD | VDMS_MTE_EMIT |
-            VDMS_USEPIPE(pipe) | VDMS_PARTITIONS(1) |
-            DIV_ROUND_UP(STATE_WORDS, 4);
-   vdm_put(job, blk, 2);
-   if (d->indirect)
-      memcpy(d->indirect->state, blk, sizeof(d->indirect->state));
-   if (vs_sec) {
+    *    vertex secondaries on all pipes, the index list.  Skip redundant
+    *    VDM_STATE blocks when MTE state / vertex secondaries are unchanged. */
+   if (d->indirect || !job->has_emitted_copy_pds || job->last_emitted_copy_pds != copy_pds) {
+      pipe = 1 + job->num_draws % 4;
+      blk[0] = VDM_STATE | (copy_pds >> 4);
+      blk[1] = (uint32_t)copy_units << 27 | VDMS_SD | VDMS_MTE_EMIT |
+               VDMS_USEPIPE(pipe) | VDMS_PARTITIONS(1) |
+               DIV_ROUND_UP(STATE_WORDS, 4);
+      vdm_put(job, blk, 2);
+      if (d->indirect) {
+         memcpy(d->indirect->state, blk, sizeof(d->indirect->state));
+         job->has_emitted_copy_pds = false;
+      } else {
+         job->has_emitted_copy_pds = true;
+         job->last_emitted_copy_pds = copy_pds;
+      }
+   }
+   if (vs_sec && (d->indirect || job->last_emitted_vs_sec != vs_sec ||
+                  job->last_emitted_vs_sa_regs != vs_sa_regs)) {
       blk[0] = VDM_STATE | (vs_sec >> 4);
       blk[1] = (uint32_t)vs_sec_units << 27 | VDMS_USEPIPE_ALL |
                VDMS_SECONDARY | DIV_ROUND_UP(vs_sa_regs, 4);
       vdm_put(job, blk, 2);
+      if (d->indirect) {
+         job->last_emitted_vs_sec = 0;
+      } else {
+         job->last_emitted_vs_sec = vs_sec;
+         job->last_emitted_vs_sa_regs = vs_sa_regs;
+      }
    }
    psp2sgx_vertex_dms(vs_pa, vs->num_temps, vs_sa_regs,
                       4 + vs->num_varying_words + (vs->writes_psiz ? 1 : 0), vs->atomics,

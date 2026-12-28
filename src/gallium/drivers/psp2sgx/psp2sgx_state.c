@@ -127,6 +127,8 @@ create_sampler_state(struct pipe_context *pctx,
    so->word0 = gxm_wrap(cso->wrap_t) << 3 | gxm_wrap(cso->wrap_s) << 6 |
                mip << 9 | min << 10 | mag << 12 | (unsigned)bias << 21;
    so->use_mips = cso->min_mip_filter != PIPE_TEX_MIPFILTER_NONE;
+   so->same_filter = (min == mag);
+   so->has_lod_bias = (bias != GXM_LOD_BIAS_NONE);
    so->lod_lo = lod_level(cso->min_lod, mip, false);
    so->lod_hi = lod_level(cso->max_lod, mip, true);
    so->compare = cso->compare_mode == PIPE_TEX_COMPARE_R_TO_TEXTURE ?

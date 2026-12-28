@@ -127,7 +127,9 @@ psp2sgx_job_create(struct psp2sgx_context *ctx)
    job->bg_slot = -1;
    job->bg_slot2 = -1;
    job->ta_wait_3d = ctx->next_ta_wait_3d;
+   job->ta_wait_3d_img = ctx->next_ta_wait_3d_img;
    ctx->next_ta_wait_3d = false;
+   ctx->next_ta_wait_3d_img = false;
    if (job->cbuf.texture)
       psp2sgx_job_add_bo(job, psp2sgx_resource(job->cbuf.texture)->bo, true);
    if (job->zsbuf.texture)

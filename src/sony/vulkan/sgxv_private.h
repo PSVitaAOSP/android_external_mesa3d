@@ -129,6 +129,9 @@ struct sgxv_device_memory {
    /* the memory as one buffer resource: a buffer bound in it is an offset in it */
    struct pipe_resource *buffer;
    void *map;
+   /* enclosing byte range [start, end) written by GPU commands since last writer-wait */
+   uint64_t gpu_write_start;
+   uint64_t gpu_write_end;
 };
 
 VK_DEFINE_NONDISP_HANDLE_CASTS(sgxv_device_memory, vk.base, VkDeviceMemory,

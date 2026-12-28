@@ -382,6 +382,9 @@ struct sgx_key {
       /* units whose sampled format is non-sRGB R8G8B8A8_UNORM with identity swizzle,
        * non-shadow, non-MS (eligible for raw PDS_FCONV_NONE U8888 SOP2 fast path) */
       uint16_t tex_raw_u8888;
+      /* units with textureLod() whose bound texture+sampler is single-level / non-mipmapped
+       * with equal min/mag filters and zero LOD bias (txl(lod=0) == tex for PDS DOUTT) */
+      uint16_t tex_no_mip;
       /* the units whose view is a multisampled texture of 2 or 4 samples,
        * each pixel's samples a block of texels (psp2sgx_resource.h
        * samples_kept; sgx_nir.c lower_ms) */
@@ -611,6 +614,8 @@ struct sgx_shader {
 
    /* vertex: the attributes read (bit a); fragment: unused */
    uint32_t attribs_read;
+   /* vertex: packed even-aligned starting PA register per attribute slot */
+   uint8_t attrib_pa[SGX_MAX_ATTRIBS];
    /* vertex: the vertex PDS writes IR0 (the vertex) to pa[sysval_pa] and
     * IR1 (the instance) to pa[sysval_pa + 2] when the program reads them */
    bool reads_vertex_id, reads_instance_id;

@@ -37,12 +37,12 @@ struct psp2sgx_chunk {
 struct psp2sgx_fetch {
    uint32_t address;
    uint32_t stride;
-   uint8_t pa;
-   uint8_t words;
    /* 0: by the vertex (IR0); n: by the instance (IR1) / n, as the high
     * half of IR1 x magic when n > 1 */
    uint32_t divisor;
    uint16_t magic;
+   uint8_t pa;
+   uint8_t words;
 };
 
 /* fs_link of gl_FragCoord, which no vertex output feeds */
@@ -185,6 +185,8 @@ struct psp2sgx_job {
    bool color_invalidate_after;
    /* explicit 3D->TA barrier (Vulkan): wait for prior 3D before starting TA */
    bool ta_wait_3d;
+   /* image-only ALL_GRAPHICS/ALL_COMMANDS barrier: only wait if TA reads images/textures */
+   bool ta_wait_3d_img;
 
    /* the scene and background record slots the render uses, or NULL / -1 */
    struct psp2sgx_scene *scene;
@@ -200,6 +202,26 @@ struct psp2sgx_job {
    bool has_last_state;
    uint32_t last_state[24];
    uint32_t last_copy_pds, last_copy_units;
+   /* last emitted VDM_STATE blocks in the current control stream */
+   bool has_emitted_copy_pds;
+   uint32_t last_emitted_copy_pds;
+   uint32_t last_emitted_vs_sec;
+   unsigned last_emitted_vs_sa_regs;
+   /* 4-entry per-job vertex fetch PDS (vs_pds) memoization cache */
+#define PSP2SGX_VS_PDS_CACHE 4
+   struct {
+      bool valid;
+      uint32_t code_va;
+      uint8_t num_temps;
+      uint8_t sysval_pa;
+      uint8_t flags;
+      uint8_t num_fetch;
+      struct psp2sgx_fetch fetch[SGX_MAX_ATTRIBS];
+      uint32_t vs_pds;
+      unsigned vs_units;
+      unsigned vs_pa;
+   } vs_pds_cache[PSP2SGX_VS_PDS_CACHE];
+   unsigned vs_pds_next;
    uint32_t last_sa_va[2];
    uint32_t last_sa_len[2];
    const struct sgx_shader *last_sa_sh[2];
