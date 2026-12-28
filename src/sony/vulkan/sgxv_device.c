@@ -94,8 +94,9 @@ sgxv_cached_variant_deserialize(struct vk_pipeline_cache *cache, const void *key
    return &v->base;
 }
 
-static void *
-sgxv_variant_cache_get(void *cookie, const uint8_t key[20], size_t *out_size)
+static const void *
+sgxv_variant_cache_get(void *cookie, const uint8_t key[20],
+                       size_t *out_size, void **release_handle)
 {
    struct vk_pipeline_cache *cache = cookie;
    bool cache_hit = false;
@@ -104,13 +105,19 @@ sgxv_variant_cache_get(void *cookie, const uint8_t key[20], size_t *out_size)
    if (!obj)
       return NULL;
    struct sgxv_cached_variant *v = container_of(obj, struct sgxv_cached_variant, base);
-   void *copy = malloc(v->size);
-   if (copy) {
-      memcpy(copy, v->data, v->size);
-      *out_size = v->size;
-   }
-   vk_pipeline_cache_object_unref(cache->base.device, obj);
-   return copy;
+   *out_size = v->size;
+   *release_handle = obj;
+   return v->data;
+}
+
+static void
+sgxv_variant_cache_release(void *cookie, void *release_handle)
+{
+   struct vk_pipeline_cache *cache = cookie;
+   struct vk_pipeline_cache_object *obj = release_handle;
+
+   if (obj)
+      vk_pipeline_cache_object_unref(cache->base.device, obj);
 }
 
 static void
@@ -204,6 +211,7 @@ sgxv_CreateDevice(VkPhysicalDevice physicalDevice, const VkDeviceCreateInfo *pCr
    {
       struct psp2sgx_context *pctx = psp2sgx_context(dev->pctx);
       pctx->variant_cache_get = sgxv_variant_cache_get;
+      pctx->variant_cache_release = sgxv_variant_cache_release;
       pctx->variant_cache_put = sgxv_variant_cache_put;
       pctx->is_vulkan = true;
    }

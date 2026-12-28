@@ -196,6 +196,7 @@ bind_sampler_states(struct pipe_context *pctx, mesa_shader_stage shader,
 static void
 delete_state(struct pipe_context *pctx, void *hwcso)
 {
+   psp2sgx_evict_vcache_state(psp2sgx_context(pctx), hwcso);
    FREE(hwcso);
 }
 
@@ -707,6 +708,7 @@ set_framebuffer_state(struct pipe_context *pctx,
                          util_format_has_stencil(util_format_description(fb->zsbuf.format));
    ctx->zs_target_ok = !fb->zsbuf.texture || psp2sgx_zs_target_ok(&ctx->framebuffer.zsbuf);
    psp2sgx_update_draw_slow_flags(ctx);
+   psp2sgx_inval_fs_vcache(ctx);
    ctx->dirty |= PSP2SGX_DIRTY_FRAMEBUFFER | PSP2SGX_DIRTY_PROGRAM;
    ctx->raster_dirty = true;
    ctx->clip_dirty = true;
@@ -719,6 +721,7 @@ psp2sgx_set_fb_layer(struct psp2sgx_context *ctx, unsigned layer)
       return;
    psp2sgx_flush(ctx, NULL);
    ctx->fb_layer = layer;
+   psp2sgx_inval_fs_vcache(ctx);
    ctx->dirty |= PSP2SGX_DIRTY_FRAMEBUFFER;
    ctx->raster_dirty = true;
    ctx->clip_dirty = true;
@@ -787,6 +790,7 @@ set_min_samples(struct pipe_context *pctx, unsigned min_samples)
    struct psp2sgx_context *ctx = psp2sgx_context(pctx);
 
    ctx->min_samples = min_samples;
+   psp2sgx_inval_fs_vcache(ctx);
    ctx->dirty |= PSP2SGX_DIRTY_PROGRAM;
 }
 
@@ -797,6 +801,7 @@ set_sample_mask(struct pipe_context *pctx, unsigned mask)
 
    if (ctx->sample_mask != mask) {
       ctx->sample_mask = mask;
+      psp2sgx_inval_fs_vcache(ctx);
       ctx->dirty |= PSP2SGX_DIRTY_PROGRAM;
    }
 }

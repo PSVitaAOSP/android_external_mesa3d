@@ -382,8 +382,23 @@ struct psp2sgx_context {
    bool last_link_valid;
    struct psp2sgx_variant *last_link_vs, *last_link_fs;
    uint8_t last_link_map[SGX_MAX_VARYINGS];
-   struct psp2sgx_program *cached_vs_prog, *cached_fs_prog;
-   struct psp2sgx_variant *cached_vs_variant, *cached_fs_variant;
+#define PSP2SGX_VCACHE_SIZE 4
+   struct psp2sgx_vs_vcache_entry {
+      struct psp2sgx_program *prog;
+      struct psp2sgx_vertex_elements *vtx;
+      struct psp2sgx_variant *variant;
+      uint32_t flat_mask, flat_scalar_mask;
+      uint16_t ubo_cpu_mask;
+      bool depth_clamp, clip_halfz;
+   } vs_vcache[PSP2SGX_VCACHE_SIZE];
+   struct psp2sgx_fs_vcache_entry {
+      struct psp2sgx_program *prog;
+      struct pipe_blend_state *blend;
+      struct psp2sgx_variant *variant;
+      uint16_t ubo_cpu_mask;
+      uint8_t clip_dist_mask;
+      bool face_swap, tint_unorm;
+   } fs_vcache[PSP2SGX_VCACHE_SIZE];
 
    /* the render the draws go to, built until a flush */
    struct psp2sgx_job *job;
@@ -414,7 +429,9 @@ struct psp2sgx_context {
    bool last_syncobj_valid;
    uint64_t submit_seq;         /* monotonic submit counter (starts at 1) */
    /* optional external variant binary cache (used by sgxv VkPipelineCache) */
-   void *(*variant_cache_get)(void *cookie, const uint8_t key[20], size_t *size);
+   const void *(*variant_cache_get)(void *cookie, const uint8_t key[20],
+                                    size_t *size, void **release_handle);
+   void (*variant_cache_release)(void *cookie, void *release_handle);
    void (*variant_cache_put)(void *cookie, const uint8_t key[20], const void *data, size_t size);
    void *variant_cache_cookie;
    /* Vulkan (sgxv): explicit pipeline barriers guard 3D->TA hazards instead of
@@ -510,6 +527,43 @@ void psp2sgx_flush(struct psp2sgx_context *ctx,
 /* The layer of a layered framebuffer the next render covers: the current one submitted
  * first when it changes */
 void psp2sgx_set_fb_layer(struct psp2sgx_context *ctx, unsigned layer);
+
+static inline void
+psp2sgx_inval_vs_vcache(struct psp2sgx_context *ctx)
+{
+   for (unsigned i = 0; i < PSP2SGX_VCACHE_SIZE; i++)
+      ctx->vs_vcache[i].prog = NULL;
+}
+
+static inline void
+psp2sgx_inval_fs_vcache(struct psp2sgx_context *ctx)
+{
+   for (unsigned i = 0; i < PSP2SGX_VCACHE_SIZE; i++)
+      ctx->fs_vcache[i].prog = NULL;
+}
+
+static inline void
+psp2sgx_evict_vcache_prog(struct psp2sgx_context *ctx,
+                          const struct psp2sgx_program *prog)
+{
+   for (unsigned i = 0; i < PSP2SGX_VCACHE_SIZE; i++) {
+      if (ctx->vs_vcache[i].prog == prog)
+         ctx->vs_vcache[i].prog = NULL;
+      if (ctx->fs_vcache[i].prog == prog)
+         ctx->fs_vcache[i].prog = NULL;
+   }
+}
+
+static inline void
+psp2sgx_evict_vcache_state(struct psp2sgx_context *ctx, const void *hwcso)
+{
+   for (unsigned i = 0; i < PSP2SGX_VCACHE_SIZE; i++) {
+      if (ctx->vs_vcache[i].vtx == hwcso)
+         ctx->vs_vcache[i].prog = NULL;
+      if (ctx->fs_vcache[i].blend == hwcso)
+         ctx->fs_vcache[i].prog = NULL;
+   }
+}
 
 static inline void
 psp2sgx_update_draw_slow_flags(struct psp2sgx_context *ctx)

@@ -4663,7 +4663,8 @@ void Lowering::HoistSample2D() {
     RefList refs;
     for (std::size_t i = 1; i < insts.size(); i++) {
         const Inst& p = insts[i];
-        if ((p.op != Op::Sample2D && p.op != Op::Lda32) || p.sync || p.pred != Pred::None) {
+        if ((p.op != Op::Sample2D && p.op != Op::Lda32) || p.sync ||
+            (p.pred != Pred::None && p.op != Op::Sample2D)) {
             continue;
         }
         const uint8_t drc = p.op == Op::Sample2D ? p.u[1] : p.u[2];
@@ -4708,7 +4709,8 @@ void Lowering::HoistSample2D() {
             const Inst& inst = insts[k];
             if (inst.sync || inst.op == Op::KillUnlessP1 ||
                 inst.op == Op::DepthF || inst.op == Op::NopAfterKill ||
-                inst.op == Op::EndVertex || inst.op == Op::EndSecondary) {
+                inst.op == Op::EndVertex || inst.op == Op::EndSecondary ||
+                (p.pred != Pred::None && inst.op == Op::Test)) {
                 return true;
             }
             if (inst.op == Op::Wdf || inst.op == Op::WdfVertex) {
@@ -5126,10 +5128,20 @@ void Lowering::CoalesceVirtualMoves(bool liveness_valid) {
         }
         return true;
     };
-    RefList touch_lr, touch_pr;
+    std::vector<RefList> cached_refs;
+    std::vector<uint8_t> cached_refs_valid;
+    auto get_refs = [&](std::size_t idx) -> const RefList& {
+        if (!cached_refs_valid[idx]) {
+            Refs(insts[idx], cached_refs[idx]);
+            cached_refs_valid[idx] = 1;
+        }
+        return cached_refs[idx];
+    };
+    RefList touch_pr;
     auto touches_target_range = [&](const Inst& inst, Reg dp, uint16_t lo_reg, uint16_t hi_reg) {
         Inst& mi = const_cast<Inst&>(inst);
-        Refs(mi, touch_lr);
+        const std::size_t idx = static_cast<std::size_t>(&inst - insts.data());
+        const RefList& touch_lr = get_refs(idx);
         for (const Ref& r : touch_lr) {
             if (r.reg->bank != dp.bank) {
                 continue;
@@ -5172,11 +5184,12 @@ void Lowering::CoalesceVirtualMoves(bool liveness_valid) {
         return touches_target_range(inst, dp, reg_lane, reg_lane);
     };
 
-    RefList refs;
     for (int iter = 0; iter < 32; iter++) {
         if (iter > 0 || !liveness_valid) {
             Liveness(true);
         }
+        cached_refs.resize(insts.size());
+        cached_refs_valid.assign(insts.size(), 0);
         std::vector<bool> drop(insts.size(), false);
         std::vector<bool> touched_q(quad_count, false);
         std::array<bool, 64> touched_out{};
@@ -5227,8 +5240,8 @@ void Lowering::CoalesceVirtualMoves(bool liveness_valid) {
                         break;
                     }
                     bool bad = false;
-                    Refs(insts[k], refs);
-                    for (const Ref& r : refs) {
+                    const RefList& krefs = get_refs(k);
+                    for (const Ref& r : krefs) {
                         if (r.reg->bank == Bank::Virtual && QuadOf(*r.reg) == dq) {
                             bad = true;
                             break;
@@ -5246,7 +5259,7 @@ void Lowering::CoalesceVirtualMoves(bool liveness_valid) {
                         smp_idx = k;
                         break;
                     }
-                    for (const Ref& r : refs) {
+                    for (const Ref& r : krefs) {
                         if (r.def && r.reg->bank == Bank::Virtual && QuadOf(*r.reg) == sq) {
                             bad = true;
                             break;
@@ -5276,8 +5289,7 @@ void Lowering::CoalesceVirtualMoves(bool liveness_valid) {
                             break;
                         }
                         bool bad = false;
-                        Refs(insts[k], refs);
-                        for (const Ref& r : refs) {
+                        for (const Ref& r : get_refs(k)) {
                             if (r.reg->bank == Bank::Virtual &&
                                 (QuadOf(*r.reg) == dq || QuadOf(*r.reg) == sq)) {
                                 bad = true;
@@ -5295,6 +5307,7 @@ void Lowering::CoalesceVirtualMoves(bool liveness_valid) {
                         drop[m1] = true;
                         for (std::size_t k = smp_idx; k <= m1; k++) {
                             touched_inst[k] = true;
+                            cached_refs_valid[k] = 0;
                         }
                         touched_q[dq] = true;
                         touched_q[sq] = true;
@@ -5319,8 +5332,7 @@ void Lowering::CoalesceVirtualMoves(bool liveness_valid) {
                         break;
                     }
                     bool writes_sp = false, reads_sp = false;
-                    Refs(insts[k], refs);
-                    for (const Ref& r : refs) {
+                    for (const Ref& r : get_refs(k)) {
                         if (r.reg->bank == Bank::Virtual && (r.reg->n & ~1u) == sp) {
                             if (r.def) writes_sp = true;
                             else reads_sp = true;
@@ -5417,6 +5429,7 @@ void Lowering::CoalesceVirtualMoves(bool liveness_valid) {
                         }
                         for (std::size_t k = prod; k <= m; k++) {
                             touched_inst[k] = true;
+                            cached_refs_valid[k] = 0;
                         }
                         drop[m] = true;
                         if (dst_virt) {
@@ -5514,6 +5527,8 @@ void Lowering::CoalesceVirtualMoves(bool liveness_valid) {
                             drop[m] = true;
                             touched_inst[t_idx] = touched_inst[i0_idx] = true;
                             touched_inst[i1_idx] = touched_inst[m] = true;
+                            cached_refs_valid[t_idx] = cached_refs_valid[i0_idx] = 0;
+                            cached_refs_valid[i1_idx] = cached_refs_valid[m] = 0;
                             touched_q[dq] = true;
                             touched_q[sp / 4] = true;
                             any = true;
@@ -5559,8 +5574,7 @@ void Lowering::CoalesceVirtualMoves(bool liveness_valid) {
                         break;
                     }
                     bool writes_sp = false;
-                    Refs(insts[k], refs);
-                    for (const Ref& r : refs) {
+                    for (const Ref& r : get_refs(k)) {
                         if (r.def && r.reg->bank == Bank::Virtual && (r.reg->n & ~1u) == sp) {
                             writes_sp = true;
                         }
@@ -5574,8 +5588,7 @@ void Lowering::CoalesceVirtualMoves(bool liveness_valid) {
                 if (ok) {
                     bool safe = true;
                     for (std::size_t k = p_start; k < m && safe; k++) {
-                        Refs(insts[k], refs);
-                        for (const Ref& r : refs) {
+                        for (const Ref& r : get_refs(k)) {
                             if (r.reg->bank == Bank::Virtual && (r.reg->n & ~1u) == sp) {
                                 if (r.def && (insts[k].op == Op::Lda32 || insts[k].op == Op::Sample2D)) {
                                     safe = false;
@@ -5591,17 +5604,19 @@ void Lowering::CoalesceVirtualMoves(bool liveness_valid) {
                             touched_inst[k] = true;
                             if (drop_init && k == p_start) {
                                 drop[k] = true;
+                                cached_refs_valid[k] = 0;
                                 continue;
                             }
-                            Refs(insts[k], refs);
-                            for (const Ref& r : refs) {
+                            for (const Ref& r : get_refs(k)) {
                                 if (r.reg->bank == Bank::Virtual && (r.reg->n & ~1u) == sp) {
                                     *r.reg = Reg{dreg.bank, static_cast<uint16_t>(dp + (r.reg->n & 1u))};
                                 }
                             }
+                            cached_refs_valid[k] = 0;
                         }
                         drop[m] = true;
                         touched_inst[m] = true;
+                        cached_refs_valid[m] = 0;
                         if (dst_virt) {
                             touched_q[dq] = true;
                         } else if (dp / 2 < 64) {
@@ -5635,8 +5650,7 @@ void Lowering::CoalesceVirtualMoves(bool liveness_valid) {
                     }
                     bool bad = false;
                     bool reads_dp = false;
-                    Refs(insts[k], refs);
-                    for (const Ref& r : refs) {
+                    for (const Ref& r : get_refs(k)) {
                         if (r.def && ref_touches_pair(*r.reg, dp)) {
                             bad = true;
                             break;
@@ -5664,15 +5678,16 @@ void Lowering::CoalesceVirtualMoves(bool liveness_valid) {
                 if (ok) {
                     for (std::size_t k = m + 1; k <= last_use; k++) {
                         touched_inst[k] = true;
-                        Refs(insts[k], refs);
-                        for (const Ref& r : refs) {
+                        for (const Ref& r : get_refs(k)) {
                             if (!r.def && r.reg->bank == Bank::Virtual && (r.reg->n & ~1u) == dp) {
                                 *r.reg = Reg{sreg.bank, static_cast<uint16_t>(sreg.n + (r.reg->n & 1u))};
                             }
                         }
+                        cached_refs_valid[k] = 0;
                     }
                     drop[m] = true;
                     touched_inst[m] = true;
+                    cached_refs_valid[m] = 0;
                     touched_q[dq] = true;
                     if (sreg.bank == Bank::Virtual) {
                         touched_q[sreg.n / 4] = true;

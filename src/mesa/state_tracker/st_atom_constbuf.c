@@ -69,6 +69,27 @@ st_unbind_unused_cb0(struct st_context *st, mesa_shader_stage shader_type)
 void
 st_upload_constants(struct st_context *st, struct gl_program *prog, mesa_shader_stage stage)
 {
+   if (likely(prog && !st->screen->caps.prefer_real_buffer_in_constbuf0 &&
+              !st->ctx->Extensions.ARB_bindless_texture &&
+              !(stage == MESA_SHADER_FRAGMENT && prog->ati_fs))) {
+      struct gl_program_parameter_list *params = prog->Parameters;
+      struct gl_program *cur = st->ctx->_Shader->CurrentProgram[stage];
+
+      if (likely(params && params->NumParameters && !params->StateFlags &&
+                 !prog->info.num_inlinable_uniforms &&
+                 !(cur && cur->sh.NumSubroutineUniformRemapTable))) {
+         struct pipe_constant_buffer cb;
+
+         cb.buffer = NULL;
+         cb.user_buffer = params->ParameterValues;
+         cb.buffer_offset = 0;
+         cb.buffer_size = params->NumParameterValues * sizeof(GLfloat);
+         st->pipe->set_constant_buffer(st->pipe, stage, 0, &cb);
+         st->state.constbuf0_enabled_shader_mask |= 1 << stage;
+         return;
+      }
+   }
+
    if (!prog) {
       st_unbind_unused_cb0(st, stage);
       return;

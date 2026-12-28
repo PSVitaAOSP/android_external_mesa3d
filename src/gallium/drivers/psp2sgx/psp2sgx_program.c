@@ -13,6 +13,9 @@
  */
 #include <stdio.h>
 #include <string.h>
+#ifdef __ARM_NEON
+#include <arm_neon.h>
+#endif
 #include <unistd.h>
 
 #include "compiler/nir/nir.h"
@@ -54,10 +57,26 @@ key_equal(const void *a, const void *b)
    if (!(((uintptr_t)a | (uintptr_t)b) & 3)) {
       const uint32_t *wa = a;
       const uint32_t *wb = b;
-      for (size_t i = sz / 4; i-- > 0;) {
+      size_t i = sz / 4;
+#ifdef __ARM_NEON
+      while (i & 3) {
+         i--;
          if (wa[i] != wb[i])
             return false;
       }
+      while (i >= 4) {
+         i -= 4;
+         uint32x4_t diff = veorq_u32(vld1q_u32(wa + i), vld1q_u32(wb + i));
+         uint32x2_t d = vorr_u32(vget_low_u32(diff), vget_high_u32(diff));
+         if (vget_lane_u64(vreinterpret_u64_u32(d), 0) != 0)
+            return false;
+      }
+#else
+      while (i-- > 0) {
+         if (wa[i] != wb[i])
+            return false;
+      }
+#endif
       return true;
    }
    return memcmp(a, b, sz) == 0;
@@ -438,14 +457,7 @@ delete_program(struct pipe_context *pctx, void *hwcso)
    struct psp2sgx_context *ctx = psp2sgx_context(pctx);
    struct psp2sgx_program *prog = hwcso;
 
-   if (ctx->cached_vs_prog == prog) {
-      ctx->cached_vs_prog = NULL;
-      ctx->cached_vs_variant = NULL;
-   }
-   if (ctx->cached_fs_prog == prog) {
-      ctx->cached_fs_prog = NULL;
-      ctx->cached_fs_variant = NULL;
-   }
+   psp2sgx_evict_vcache_prog(ctx, prog);
    ctx->last_link_valid = false;
 
    /* the code's chunk goes when nothing in it lives; jobs in flight that
@@ -625,7 +637,7 @@ dump_variant(const struct psp2sgx_program *prog, const struct nir_shader *nir,
 
 /* A compiled variant's flat form: everything the draws and the upload read,
  * without the debug listing. Bump the version when the layout changes. */
-#define SHADER_CACHE_VERSION 41
+#define SHADER_CACHE_VERSION 42
 
 static void
 shader_serialize(struct blob *b, const struct sgx_shader *sh)
@@ -847,10 +859,15 @@ psp2sgx_compile_variant(struct psp2sgx_context *ctx, struct psp2sgx_program *pro
       variant_cache_key(ctx, prog, key, ckey);
    if (ext_cache) {
       size_t size;
-      void *data = ctx->variant_cache_get(ctx->variant_cache_cookie, ckey, &size);
+      void *release_handle = NULL;
+      const void *data = ctx->variant_cache_get(ctx->variant_cache_cookie, ckey,
+                                                &size, &release_handle);
       if (data) {
          v->shader = shader_deserialize(data, size);
-         free(data);
+         if (ctx->variant_cache_release)
+            ctx->variant_cache_release(ctx->variant_cache_cookie, release_handle);
+         else
+            free((void *)data);
       }
    }
    if (!v->shader && cache_ok) {

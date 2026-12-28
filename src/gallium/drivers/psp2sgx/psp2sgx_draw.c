@@ -721,7 +721,7 @@ vertex_stream(const struct psp2sgx_context *ctx, unsigned a, uint32_t first,
 static uint32_t
 build_sa(struct psp2sgx_context *ctx, struct psp2sgx_job *job,
          const struct sgx_shader *sh, unsigned stage, const struct psp2sgx_draw *d,
-         uint32_t index_address);
+         uint32_t index_address, bool *sa_fresh);
 
 /* A vertex or fragment program's: with images, its uniforms and then the units' parameters
  * (the slots sgx_nir_lower_images gave them) as constant buffer 0, the images' buffers in
@@ -729,7 +729,7 @@ build_sa(struct psp2sgx_context *ctx, struct psp2sgx_job *job,
 static uint32_t
 build_sa_images(struct psp2sgx_context *ctx, struct psp2sgx_job *job,
                 const struct sgx_shader *sh, unsigned stage, const struct psp2sgx_draw *d,
-                uint32_t index_address)
+                uint32_t index_address, bool *sa_fresh)
 {
    const struct psp2sgx_constbuf cb = ctx->constbuf[stage][0];
    const unsigned words = (sh->image_slot + 2 * sh->num_images) * 4;
@@ -738,7 +738,7 @@ build_sa_images(struct psp2sgx_context *ctx, struct psp2sgx_job *job,
    uint32_t stack_u[64];
    bool heap_u = false;
    if (!sh->num_images)
-      return build_sa(ctx, job, sh, stage, d, index_address);
+      return build_sa(ctx, job, sh, stage, d, index_address, sa_fresh);
    assert(sh->num_images <= (stage ? SGX_MAX_IMAGES : SGX_MAX_VS_IMAGES));
    if (words <= ARRAY_SIZE(stack_u)) {
       u = stack_u;
@@ -769,7 +769,7 @@ build_sa_images(struct psp2sgx_context *ctx, struct psp2sgx_job *job,
       }
    }
    ctx->constbuf[stage][0] = (struct psp2sgx_constbuf){ .user = u, .size = words * 4 };
-   va = build_sa(ctx, job, sh, stage, d, index_address);
+   va = build_sa(ctx, job, sh, stage, d, index_address, sa_fresh);
    ctx->constbuf[stage][0] = cb;
    if (heap_u)
       free(u);
@@ -780,7 +780,7 @@ build_sa_images(struct psp2sgx_context *ctx, struct psp2sgx_job *job,
 static uint32_t
 build_sa(struct psp2sgx_context *ctx, struct psp2sgx_job *job,
          const struct sgx_shader *sh, unsigned stage, const struct psp2sgx_draw *d,
-         uint32_t index_address)
+         uint32_t index_address, bool *sa_fresh)
 {
    const struct psp2sgx_constbuf *cb = &ctx->constbuf[stage][0];
    const float *consts = NULL;
@@ -788,6 +788,7 @@ build_sa(struct psp2sgx_context *ctx, struct psp2sgx_job *job,
    uint32_t va, uniforms_va, literals_va, texmem_va = 0, *img, *texmem = NULL;
    unsigned i;
 
+   *sa_fresh = false;
    if (!sh->num_sa)
       return 0;
    if (cb->user) {
@@ -813,7 +814,7 @@ build_sa(struct psp2sgx_context *ctx, struct psp2sgx_job *job,
        job->last_sa_va[stage] && job->last_sa_sh[stage] == sh &&
        job->last_sa_len[stage] == sh->num_sa)
       return job->last_sa_va[stage];
-   uint32_t img_buf[128];
+   uint32_t img_buf[128] __attribute__((aligned(16)));
    bool same = can_dedup && job->last_sa_va[stage] &&
                job->last_sa_len[stage] == sh->num_sa &&
                (!fast_dyn || reuse_lit);
@@ -831,6 +832,7 @@ build_sa(struct psp2sgx_context *ctx, struct psp2sgx_job *job,
       img = psp2sgx_job_alloc(job, false, sh->num_sa * 4, 16, &va);
       if (!img)
          return 0;
+      *sa_fresh = true;
    }
    if (fast_dyn && sh->sa_dyn_all_uniform) {
       const bool direct_consts = sh->sa_dyn_slot && sh->num_sa_dyn > 0 &&
@@ -839,7 +841,24 @@ build_sa(struct psp2sgx_context *ctx, struct psp2sgx_job *job,
       if (reuse_lit) {
          uint32_t *prev = job->last_sa_img[stage];
 
-         if (direct_consts) {
+         if (direct_consts && sh->sa_dyn_contig) {
+            const uint32_t *uconsts = (const uint32_t *)consts + sh->sa_dyn_slot_base;
+            uint32_t *p = prev + sh->sa_dyn_base;
+            const unsigned n = sh->num_sa_dyn;
+
+            for (unsigned iter = 0; iter < n; iter++) {
+               const uint32_t val = uconsts[iter];
+
+               if (val != p[iter]) {
+                  same = false;
+                  in_place = true;
+                  p[iter] = val;
+                  for (iter++; iter < n; iter++)
+                     p[iter] = uconsts[iter];
+                  break;
+               }
+            }
+         } else if (direct_consts) {
             const uint32_t *uconsts = (const uint32_t *)consts;
             const uint32_t *slots = sh->sa_dyn_slot;
 
@@ -881,6 +900,12 @@ build_sa(struct psp2sgx_context *ctx, struct psp2sgx_job *job,
                }
             }
          }
+      } else if (direct_consts && sh->sa_dyn_contig) {
+         const uint32_t *uconsts = (const uint32_t *)consts + sh->sa_dyn_slot_base;
+         uint32_t *p = img_buf + sh->sa_dyn_base;
+
+         for (unsigned iter = 0; iter < sh->num_sa_dyn; iter++)
+            p[iter] = uconsts[iter];
       } else if (direct_consts) {
          const uint32_t *uconsts = (const uint32_t *)consts;
          const uint32_t *slots = sh->sa_dyn_slot;
@@ -1415,12 +1440,24 @@ finish_sa:
             job->last_sa_va[stage] = 0;
          return 0;
       }
+      *sa_fresh = true;
       const uint32_t *src = in_place ? job->last_sa_img[stage] : img_buf;
-      for (unsigned k = 0; k < sh->num_sa; k++)
+      const unsigned n = sh->num_sa;
+      unsigned k = 0;
+#ifdef __ARM_NEON
+      for (; k + 4 <= n; k += 4)
+         vst1q_u32(dst + k, vld1q_u32(src + k));
+#endif
+      for (; k < n; k++)
          dst[k] = src[k];
       if (!in_place) {
          uint32_t *last = job->last_sa_img[stage];
-         for (unsigned k = 0; k < sh->num_sa; k++)
+         k = 0;
+#ifdef __ARM_NEON
+         for (; k + 4 <= n; k += 4)
+            vst1q_u32(last + k, vld1q_u32(img_buf + k));
+#endif
+         for (; k < n; k++)
             last[k] = img_buf[k];
       }
       job->last_sa_len[stage] = sh->num_sa;
@@ -1888,8 +1925,8 @@ mask_draw(struct psp2sgx_context *ctx, struct psp2sgx_job *job, uint8_t op,
    d.fetch[0].pa = 0;
    d.fetch[0].words = 2;
    d.num_fetch = 1;
-   d.vs_sa_address = build_sa(ctx, job, d.vs->shader, 0, &d, 0);
-   d.fs_sa_address = build_sa_images(ctx, job, d.fs->shader, 1, &d, 0);
+   d.vs_sa_address = build_sa(ctx, job, d.vs->shader, 0, &d, 0, &d.vs_sa_fresh);
+   d.fs_sa_address = build_sa_images(ctx, job, d.fs->shader, 1, &d, 0, &d.fs_sa_fresh);
    d.depth_func = PIPE_FUNC_ALWAYS;
    /* the whole target, pixel rows down as the region clip's tiles */
    d.viewport_scale[0] = d.viewport_translate[0] = job->width / 2.0f;
@@ -2600,6 +2637,7 @@ tess_control_pass(struct psp2sgx_context *ctx, const struct pipe_draw_info *info
    pctx->set_framebuffer_state(pctx, &saved_fb);
    /* a layered draw's layer, which the pass's one-layer target reset */
    ctx->fb_layer = saved_layer;
+   psp2sgx_inval_fs_vcache(ctx);
    util_unreference_framebuffer_state(&saved_fb);
    assert(!ctx->job);
    ctx->job = held;
@@ -2957,21 +2995,41 @@ draw_single(struct psp2sgx_context *ctx, const struct pipe_draw_info *info,
    d.num_fetch = 0;
    d.mask_update = 0;
    d.vis = 0;
-   const uint32_t vs_key_dirty = PSP2SGX_DIRTY_PROGRAM | PSP2SGX_DIRTY_VERTEX |
-                                 (ctx->vs->tex_units ? PSP2SGX_DIRTY_VS_TEX : 0);
-   const uint32_t fs_key_dirty = PSP2SGX_DIRTY_PROGRAM | PSP2SGX_DIRTY_FRAMEBUFFER |
-                                 PSP2SGX_DIRTY_BLEND |
-                                 (ctx->fs->tex_units ? PSP2SGX_DIRTY_FS_TEX : 0);
+   if (unlikely(ctx->dirty & PSP2SGX_DIRTY_VS_TEX))
+      psp2sgx_inval_vs_vcache(ctx);
+   if (unlikely(ctx->dirty & (PSP2SGX_DIRTY_FRAMEBUFFER | PSP2SGX_DIRTY_FS_TEX)))
+      psp2sgx_inval_fs_vcache(ctx);
+
    const bool simple_vs = !gs && !ctx->tess_pass && !xfb && !ctx->xfb_stores && !stores &&
                           !ctx->vs->flat_images && !flat_prim(ctx, info);
-   if (simple_vs && !(ctx->dirty & vs_key_dirty) &&
-       ctx->cached_vs_prog == ctx->vs && ctx->cached_vs_variant &&
-       ctx->cached_vs_variant->key.vs.depth_clamp == ctx->rasterizer->base.depth_clamp &&
-       ctx->cached_vs_variant->key.vs.clip_halfz == ctx->rasterizer->base.clip_halfz &&
-       (ctx->vs->ubo_slots <= 1 ||
-        ctx->cached_vs_variant->key.ubo_cpu_mask == ubo_cpu_mask(ctx, 0, ctx->vs->ubo_slots))) {
-      d.vs = ctx->cached_vs_variant;
-   } else {
+   const uint32_t vs_flat_mask = ctx->fs ? ctx->fs->flat_mask : 0;
+   const uint32_t vs_flat_scalar_mask = ctx->fs ? ctx->fs->flat_scalar_mask : 0;
+   const bool vs_depth_clamp = ctx->rasterizer && ctx->rasterizer->base.depth_clamp;
+   const bool vs_clip_halfz = ctx->rasterizer && ctx->rasterizer->base.clip_halfz;
+   const uint16_t vs_ubo_mask =
+      ctx->vs->ubo_slots > 1 ? ubo_cpu_mask(ctx, 0, ctx->vs->ubo_slots) : 0;
+   d.vs = NULL;
+   if (likely(simple_vs)) {
+      for (unsigned i = 0; i < PSP2SGX_VCACHE_SIZE; i++) {
+         if (ctx->vs_vcache[i].prog == ctx->vs &&
+             ctx->vs_vcache[i].vtx == ctx->vtx &&
+             ctx->vs_vcache[i].flat_mask == vs_flat_mask &&
+             ctx->vs_vcache[i].flat_scalar_mask == vs_flat_scalar_mask &&
+             ctx->vs_vcache[i].depth_clamp == vs_depth_clamp &&
+             ctx->vs_vcache[i].clip_halfz == vs_clip_halfz &&
+             ctx->vs_vcache[i].ubo_cpu_mask == vs_ubo_mask) {
+            d.vs = ctx->vs_vcache[i].variant;
+            if (i > 0) {
+               const struct psp2sgx_vs_vcache_entry hit = ctx->vs_vcache[i];
+               for (unsigned j = i; j > 0; j--)
+                  ctx->vs_vcache[j] = ctx->vs_vcache[j - 1];
+               ctx->vs_vcache[0] = hit;
+            }
+            break;
+         }
+      }
+   }
+   if (unlikely(!d.vs)) {
       vs_key(ctx, &key);
       key.vs.xfb = xfb;
       key.vs.flat_prim = flat_prim(ctx, info);
@@ -3063,31 +3121,59 @@ draw_single(struct psp2sgx_context *ctx, const struct pipe_draw_info *info,
                            ctx->rasterizer->base.rasterizer_discard;
       d.vs = psp2sgx_get_variant(ctx, ctx->vs, &key);
       if (simple_vs && d.vs && d.vs->shader) {
-         ctx->cached_vs_prog = ctx->vs;
-         ctx->cached_vs_variant = d.vs;
-      } else {
-         ctx->cached_vs_prog = NULL;
-         ctx->cached_vs_variant = NULL;
+         for (unsigned j = PSP2SGX_VCACHE_SIZE - 1; j > 0; j--)
+            ctx->vs_vcache[j] = ctx->vs_vcache[j - 1];
+         ctx->vs_vcache[0].prog = ctx->vs;
+         ctx->vs_vcache[0].vtx = ctx->vtx;
+         ctx->vs_vcache[0].variant = d.vs;
+         ctx->vs_vcache[0].flat_mask = vs_flat_mask;
+         ctx->vs_vcache[0].flat_scalar_mask = vs_flat_scalar_mask;
+         ctx->vs_vcache[0].ubo_cpu_mask = vs_ubo_mask;
+         ctx->vs_vcache[0].depth_clamp = vs_depth_clamp;
+         ctx->vs_vcache[0].clip_halfz = vs_clip_halfz;
       }
    }
-   if (!(ctx->dirty & fs_key_dirty) && !ctx->fs->flat_images &&
-       ctx->cached_fs_prog == ctx->fs && ctx->cached_fs_variant &&
-       ctx->cached_fs_variant->key.fs.face_swap ==
-          (ctx->fs->reads_face && ctx->rasterizer->base.front_ccw) &&
-       (ctx->fs->ubo_slots <= 1 ||
-        ctx->cached_fs_variant->key.ubo_cpu_mask == ubo_cpu_mask(ctx, 1, ctx->fs->ubo_slots)) &&
-       (ctx->fs->tint_uniform_slot < 0 ||
-        ctx->cached_fs_variant->key.fs.tint_unorm == fs_tint_is_unorm(ctx))) {
-      d.fs = ctx->cached_fs_variant;
-   } else {
+
+   const bool simple_fs = !ctx->fs->flat_images && !ctx->fs->formatless_images;
+   const uint8_t fs_clip_dist = ctx->vs ? ctx->vs->clip_dist_mask : 0;
+   const bool fs_face_swap = ctx->fs->reads_face && ctx->rasterizer->base.front_ccw;
+   const uint16_t fs_ubo_mask =
+      ctx->fs->ubo_slots > 1 ? ubo_cpu_mask(ctx, 1, ctx->fs->ubo_slots) : 0;
+   const bool fs_tint_unorm =
+      ctx->fs->tint_uniform_slot >= 0 ? fs_tint_is_unorm(ctx) : false;
+   d.fs = NULL;
+   if (likely(simple_fs)) {
+      for (unsigned i = 0; i < PSP2SGX_VCACHE_SIZE; i++) {
+         if (ctx->fs_vcache[i].prog == ctx->fs &&
+             ctx->fs_vcache[i].blend == ctx->blend &&
+             ctx->fs_vcache[i].clip_dist_mask == fs_clip_dist &&
+             ctx->fs_vcache[i].face_swap == fs_face_swap &&
+             ctx->fs_vcache[i].ubo_cpu_mask == fs_ubo_mask &&
+             ctx->fs_vcache[i].tint_unorm == fs_tint_unorm) {
+            d.fs = ctx->fs_vcache[i].variant;
+            if (i > 0) {
+               const struct psp2sgx_fs_vcache_entry hit = ctx->fs_vcache[i];
+               for (unsigned j = i; j > 0; j--)
+                  ctx->fs_vcache[j] = ctx->fs_vcache[j - 1];
+               ctx->fs_vcache[0] = hit;
+            }
+            break;
+         }
+      }
+   }
+   if (unlikely(!d.fs)) {
       fs_key(ctx, &key);
       d.fs = psp2sgx_get_variant(ctx, ctx->fs, &key);
-      if (!ctx->fs->flat_images && d.fs && d.fs->shader) {
-         ctx->cached_fs_prog = ctx->fs;
-         ctx->cached_fs_variant = d.fs;
-      } else {
-         ctx->cached_fs_prog = NULL;
-         ctx->cached_fs_variant = NULL;
+      if (simple_fs && d.fs && d.fs->shader) {
+         for (unsigned j = PSP2SGX_VCACHE_SIZE - 1; j > 0; j--)
+            ctx->fs_vcache[j] = ctx->fs_vcache[j - 1];
+         ctx->fs_vcache[0].prog = ctx->fs;
+         ctx->fs_vcache[0].blend = ctx->blend;
+         ctx->fs_vcache[0].variant = d.fs;
+         ctx->fs_vcache[0].ubo_cpu_mask = fs_ubo_mask;
+         ctx->fs_vcache[0].clip_dist_mask = fs_clip_dist;
+         ctx->fs_vcache[0].face_swap = fs_face_swap;
+         ctx->fs_vcache[0].tint_unorm = fs_tint_unorm;
       }
    }
    ctx->dirty &= ~(PSP2SGX_DIRTY_PROGRAM | PSP2SGX_DIRTY_VERTEX |
@@ -3207,8 +3293,8 @@ draw_single(struct psp2sgx_context *ctx, const struct pipe_draw_info *info,
    }
    if (indirect)
       ind.blocks = indirect_blocks(info, &d, gs != NULL);
-   d.vs_sa_address = build_sa_images(ctx, job, d.vs->shader, 0, &d, flat_indices);
-   d.fs_sa_address = build_sa_images(ctx, job, d.fs->shader, 1, &d, 0);
+   d.vs_sa_address = build_sa_images(ctx, job, d.vs->shader, 0, &d, flat_indices, &d.vs_sa_fresh);
+   d.fs_sa_address = build_sa_images(ctx, job, d.fs->shader, 1, &d, 0, &d.fs_sa_fresh);
    /* an image that could not be made (a texture's words, a full arena)
     * would be read from address 0 */
    bool pds_tex_ok = true;

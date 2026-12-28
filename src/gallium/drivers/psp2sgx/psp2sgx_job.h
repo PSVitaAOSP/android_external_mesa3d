@@ -96,6 +96,7 @@ struct psp2sgx_draw {
    unsigned num_fetch;
    /* the secondary attribute images, in GPU memory */
    uint32_t vs_sa_address, fs_sa_address;
+   bool vs_sa_fresh, fs_sa_fresh;
    /* fragment varying k is the vertex program's varying fs_link[k], or
     * gl_FragCoord (PSP2SGX_LINK_POSITION) */
    uint8_t fs_link[SGX_MAX_VARYINGS];
@@ -234,7 +235,7 @@ struct psp2sgx_job {
    uint32_t last_sa_va[2];
    uint32_t last_sa_len[2];
    const struct sgx_shader *last_sa_sh[2];
-   uint32_t last_sa_img[2][128];
+   uint32_t last_sa_img[2][128] __attribute__((aligned(16)));
 };
 
 struct psp2sgx_job *psp2sgx_job_create(struct psp2sgx_context *ctx);

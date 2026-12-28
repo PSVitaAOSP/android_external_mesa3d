@@ -196,162 +196,172 @@ _mesa_uniform_detach_all_driver_storage(struct gl_uniform_storage *uni)
    uni->fast_float_comps = 0;
 }
 
-static ALWAYS_INLINE bool
-uniform_float_apply(struct gl_context *ctx, struct gl_uniform_storage *uni,
-                    unsigned comps, const uint32_t *wsrc)
-{
-   uint32_t *wdst = (uint32_t *)uni->storage;
-   bool same = true;
-
-   for (unsigned i = 0; i < comps; i++) {
-      if (wdst[i] != wsrc[i]) {
-         same = false;
-         break;
-      }
-   }
-   if (same)
-      return true;
-
-   unsigned mask = uni->active_shader_mask;
-   if (mask) {
-      FLUSH_VERTICES(ctx, 0, 0);
-      do {
-         unsigned index = u_bit_scan(&mask);
-
-         assert(index < MESA_SHADER_MESH_STAGES);
-         ST_SET_STATES(ctx->NewDriverState, ctx->DriverFlags.NewShaderConstants[index]);
-      } while (mask);
-   } else {
-      FLUSH_VERTICES(ctx, _NEW_PROGRAM_CONSTANTS, 0);
-   }
-   if (uni->first_set_by) {
-      if (uni->first_set_by != ctx)
-         uni->unknown_src_ctx = true;
-   } else {
-      uni->first_set_by = ctx;
-   }
-
-   uint32_t *ddst = (uint32_t *)uni->driver_storage[0].data;
-   for (unsigned i = 0; i < comps; i++) {
-      const uint32_t v = wsrc[i];
-
-      wdst[i] = v;
-      ddst[i] = v;
-   }
-   return true;
-}
-
-static ALWAYS_INLINE bool
-uniform_float_fast(struct gl_context *ctx, GLint location,
-                   unsigned comps, const GLfloat *values)
+static ALWAYS_INLINE struct gl_uniform_storage *
+uniform_leaf_lookup(struct gl_context *ctx, GLint location,
+                    unsigned comps, bool *noop)
 {
    struct gl_shader_program *shProg = ctx->_Shader->ActiveProgram;
 
-   if (!_mesa_is_no_error_enabled(ctx) ||
-       ctx->Const.PackedDriverUniformStorage ||
-       unlikely(!shProg))
-      return false;
-   if (location == -1)
-      return true;
+   *noop = false;
+   if (unlikely(!_mesa_is_no_error_enabled(ctx) ||
+                ctx->Const.PackedDriverUniformStorage ||
+                !shProg ||
+                (ctx->Driver.NeedFlush & FLUSH_STORED_VERTICES) ||
+                (MESA_VERBOSE & VERBOSE_STATE)))
+      return NULL;
+   if (unlikely(location < 0)) {
+      if (location == -1)
+         *noop = true;
+      return NULL;
+   }
 
-   struct range_entry *e = util_range_remap(location, shProg->UniformRemapTable);
-   struct gl_uniform_storage *uni = e ? (struct gl_uniform_storage *)e->ptr : NULL;
+   const struct range_remap *r_remap = shProg->UniformRemapTable;
+   const unsigned loc = (unsigned)location;
+   if (unlikely(!r_remap->sorted_array ||
+                loc >= r_remap->sorted_array_length ||
+                r_remap->sorted_array[loc].start != loc))
+      return NULL;
 
-   if (!uni || uni == INACTIVE_UNIFORM_EXPLICIT_LOCATION)
-      return true;
+   struct gl_uniform_storage *uni =
+      (struct gl_uniform_storage *)r_remap->sorted_array[loc].ptr;
+   if (unlikely(!uni || uni == INACTIVE_UNIFORM_EXPLICIT_LOCATION)) {
+      *noop = true;
+      return NULL;
+   }
    if (unlikely(uni->fast_float_comps != comps || uni->unknown_src_ctx))
-      return false;
-
-   return uniform_float_apply(ctx, uni, comps, (const uint32_t *)values);
+      return NULL;
+   return uni;
 }
 
 static ALWAYS_INLINE bool
-uniform_float2_fast(struct gl_context *ctx, GLint location,
-                    GLfloat v0, GLfloat v1)
+uniform_leaf_mark_dirty(struct gl_context *ctx, struct gl_uniform_storage *uni)
 {
-   struct gl_shader_program *shProg = ctx->_Shader->ActiveProgram;
-
-   if (!_mesa_is_no_error_enabled(ctx) ||
-       ctx->Const.PackedDriverUniformStorage ||
-       unlikely(!shProg))
-      return false;
-   if (location == -1)
-      return true;
-
-   struct range_entry *e = util_range_remap(location, shProg->UniformRemapTable);
-   struct gl_uniform_storage *uni = e ? (struct gl_uniform_storage *)e->ptr : NULL;
-
-   if (!uni || uni == INACTIVE_UNIFORM_EXPLICIT_LOCATION)
-      return true;
-   if (unlikely(uni->fast_float_comps != 2 || uni->unknown_src_ctx))
-      return false;
-
-   const uint32_t u0 = fui(v0);
-   const uint32_t u1 = fui(v1);
-   uint32_t *wdst = (uint32_t *)uni->storage;
-
-   if (wdst[0] == u0 && wdst[1] == u1)
-      return true;
-
-   unsigned mask = uni->active_shader_mask;
-   if (mask) {
-      FLUSH_VERTICES(ctx, 0, 0);
-      do {
-         unsigned index = u_bit_scan(&mask);
-
-         assert(index < MESA_SHADER_MESH_STAGES);
-         ST_SET_STATES(ctx->NewDriverState, ctx->DriverFlags.NewShaderConstants[index]);
-      } while (mask);
+   const unsigned mask = uni->active_shader_mask;
+   if (mask == (1u << MESA_SHADER_VERTEX)) {
+      ST_SET_STATE(ctx->NewDriverState, ST_NEW_VS_CONSTANTS);
+   } else if (mask == (1u << MESA_SHADER_FRAGMENT)) {
+      ST_SET_STATE(ctx->NewDriverState, ST_NEW_FS_CONSTANTS);
    } else {
-      FLUSH_VERTICES(ctx, _NEW_PROGRAM_CONSTANTS, 0);
+      return false;
    }
-   if (uni->first_set_by) {
-      if (uni->first_set_by != ctx)
+
+   if (unlikely(uni->first_set_by != ctx)) {
+      if (!uni->first_set_by)
+         uni->first_set_by = ctx;
+      else
          uni->unknown_src_ctx = true;
-   } else {
-      uni->first_set_by = ctx;
    }
-
-   uint32_t *ddst = (uint32_t *)uni->driver_storage[0].data;
-   wdst[0] = u0;
-   wdst[1] = u1;
-   ddst[0] = u0;
-   ddst[1] = u1;
    return true;
+}
+
+static void __attribute__((noinline))
+uniform_1f_slow(struct gl_context *ctx, GLint location, uint32_t u0)
+{
+   _mesa_uniform(location, 1, &u0, ctx, ctx->_Shader->ActiveProgram, GLSL_TYPE_FLOAT, 1);
+}
+
+static void __attribute__((noinline))
+uniform_2f_slow(struct gl_context *ctx, GLint location, uint32_t u0, uint32_t u1)
+{
+   uint32_t v[2] = { u0, u1 };
+   _mesa_uniform(location, 1, v, ctx, ctx->_Shader->ActiveProgram, GLSL_TYPE_FLOAT, 2);
+}
+
+static void __attribute__((noinline))
+uniform_3f_slow(struct gl_context *ctx, GLint location,
+                uint32_t u0, uint32_t u1, uint32_t u2)
+{
+   uint32_t v[3] = { u0, u1, u2 };
+   _mesa_uniform(location, 1, v, ctx, ctx->_Shader->ActiveProgram, GLSL_TYPE_FLOAT, 3);
+}
+
+static void __attribute__((noinline))
+uniform_4f_slow(struct gl_context *ctx, GLint location,
+                uint32_t u0, uint32_t u1, uint32_t u2, uint32_t u3)
+{
+   uint32_t v[4] = { u0, u1, u2, u3 };
+   _mesa_uniform(location, 1, v, ctx, ctx->_Shader->ActiveProgram, GLSL_TYPE_FLOAT, 4);
 }
 
 void GLAPIENTRY
 _mesa_Uniform1f(GLint location, GLfloat v0)
 {
    GET_CURRENT_CONTEXT(ctx);
-   if (likely(uniform_float_fast(ctx, location, 1, &v0)))
+   const uint32_t u0 = fui(v0);
+   bool noop;
+   struct gl_uniform_storage *uni = uniform_leaf_lookup(ctx, location, 1, &noop);
+
+   if (likely(uni)) {
+      uint32_t *wdst = (uint32_t *)uni->storage;
+      if (wdst[0] == u0)
+         return;
+      if (likely(uniform_leaf_mark_dirty(ctx, uni))) {
+         uint32_t *ddst = (uint32_t *)uni->driver_storage[0].data;
+         wdst[0] = u0;
+         ddst[0] = u0;
+         return;
+      }
+   } else if (noop) {
       return;
-   _mesa_uniform(location, 1, &v0, ctx, ctx->_Shader->ActiveProgram, GLSL_TYPE_FLOAT, 1);
+   }
+   uniform_1f_slow(ctx, location, u0);
 }
 
 void GLAPIENTRY
 _mesa_Uniform2f(GLint location, GLfloat v0, GLfloat v1)
 {
    GET_CURRENT_CONTEXT(ctx);
-   if (likely(uniform_float2_fast(ctx, location, v0, v1)))
+   const uint32_t u0 = fui(v0);
+   const uint32_t u1 = fui(v1);
+   bool noop;
+   struct gl_uniform_storage *uni = uniform_leaf_lookup(ctx, location, 2, &noop);
+
+   if (likely(uni)) {
+      uint32_t *wdst = (uint32_t *)uni->storage;
+      if (wdst[0] == u0 && wdst[1] == u1)
+         return;
+      if (likely(uniform_leaf_mark_dirty(ctx, uni))) {
+         uint32_t *ddst = (uint32_t *)uni->driver_storage[0].data;
+         wdst[0] = u0;
+         wdst[1] = u1;
+         ddst[0] = u0;
+         ddst[1] = u1;
+         return;
+      }
+   } else if (noop) {
       return;
-   GLfloat v[2];
-   v[0] = v0;
-   v[1] = v1;
-   _mesa_uniform(location, 1, v, ctx, ctx->_Shader->ActiveProgram, GLSL_TYPE_FLOAT, 2);
+   }
+   uniform_2f_slow(ctx, location, u0, u1);
 }
 
 void GLAPIENTRY
 _mesa_Uniform3f(GLint location, GLfloat v0, GLfloat v1, GLfloat v2)
 {
    GET_CURRENT_CONTEXT(ctx);
-   GLfloat v[3];
-   v[0] = v0;
-   v[1] = v1;
-   v[2] = v2;
-   if (likely(uniform_float_fast(ctx, location, 3, v)))
+   const uint32_t u0 = fui(v0);
+   const uint32_t u1 = fui(v1);
+   const uint32_t u2 = fui(v2);
+   bool noop;
+   struct gl_uniform_storage *uni = uniform_leaf_lookup(ctx, location, 3, &noop);
+
+   if (likely(uni)) {
+      uint32_t *wdst = (uint32_t *)uni->storage;
+      if (wdst[0] == u0 && wdst[1] == u1 && wdst[2] == u2)
+         return;
+      if (likely(uniform_leaf_mark_dirty(ctx, uni))) {
+         uint32_t *ddst = (uint32_t *)uni->driver_storage[0].data;
+         wdst[0] = u0;
+         wdst[1] = u1;
+         wdst[2] = u2;
+         ddst[0] = u0;
+         ddst[1] = u1;
+         ddst[2] = u2;
+         return;
+      }
+   } else if (noop) {
       return;
-   _mesa_uniform(location, 1, v, ctx, ctx->_Shader->ActiveProgram, GLSL_TYPE_FLOAT, 3);
+   }
+   uniform_3f_slow(ctx, location, u0, u1, u2);
 }
 
 void GLAPIENTRY
@@ -359,14 +369,33 @@ _mesa_Uniform4f(GLint location, GLfloat v0, GLfloat v1, GLfloat v2,
                    GLfloat v3)
 {
    GET_CURRENT_CONTEXT(ctx);
-   GLfloat v[4];
-   v[0] = v0;
-   v[1] = v1;
-   v[2] = v2;
-   v[3] = v3;
-   if (likely(uniform_float_fast(ctx, location, 4, v)))
+   const uint32_t u0 = fui(v0);
+   const uint32_t u1 = fui(v1);
+   const uint32_t u2 = fui(v2);
+   const uint32_t u3 = fui(v3);
+   bool noop;
+   struct gl_uniform_storage *uni = uniform_leaf_lookup(ctx, location, 4, &noop);
+
+   if (likely(uni)) {
+      uint32_t *wdst = (uint32_t *)uni->storage;
+      if (wdst[0] == u0 && wdst[1] == u1 && wdst[2] == u2 && wdst[3] == u3)
+         return;
+      if (likely(uniform_leaf_mark_dirty(ctx, uni))) {
+         uint32_t *ddst = (uint32_t *)uni->driver_storage[0].data;
+         wdst[0] = u0;
+         wdst[1] = u1;
+         wdst[2] = u2;
+         wdst[3] = u3;
+         ddst[0] = u0;
+         ddst[1] = u1;
+         ddst[2] = u2;
+         ddst[3] = u3;
+         return;
+      }
+   } else if (noop) {
       return;
-   _mesa_uniform(location, 1, v, ctx, ctx->_Shader->ActiveProgram, GLSL_TYPE_FLOAT, 4);
+   }
+   uniform_4f_slow(ctx, location, u0, u1, u2, u3);
 }
 
 void GLAPIENTRY

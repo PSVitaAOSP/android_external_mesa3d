@@ -1699,45 +1699,60 @@ _mesa_lookup_or_create_texture(struct gl_context *ctx, GLenum target,
       /* Use a default texture object */
       newTexObj = ctx->Shared->DefaultTex[targetIndex];
    } else {
-      _mesa_HashLockMutex(&ctx->Shared->TexObjects);
-
-      /* non-default texture object */
-      newTexObj = _mesa_lookup_texture_locked(ctx, texName);
-      if (newTexObj) {
-         _mesa_HashUnlockMutex(&ctx->Shared->TexObjects);
-
+      if (likely(ctx->Shared->RefCount == 1 && !ctx->GLThread.enabled))
+         newTexObj = _mesa_lookup_texture_locked(ctx, texName);
+      if (likely(newTexObj)) {
          /* error checking */
          if (!no_error &&
              newTexObj->Target != 0 && newTexObj->Target != target) {
-            /* The named texture object's target doesn't match the
-             * given target
-             */
             _mesa_error(ctx, GL_INVALID_OPERATION,
                         "%s(target mismatch)", caller);
             return NULL;
          }
-         if (newTexObj->Target == 0) {
+         if (unlikely(newTexObj->Target == 0)) {
             finish_texture_init(ctx, target, newTexObj, targetIndex);
          }
       } else {
-         if (!no_error && _mesa_is_desktop_gl_core(ctx)) {
-            _mesa_error(ctx, GL_INVALID_OPERATION,
-                        "%s(non-gen name)", caller);
-            _mesa_HashUnlockMutex(&ctx->Shared->TexObjects);
-            return NULL;
-         }
+         _mesa_HashLockMutex(&ctx->Shared->TexObjects);
 
-         /* if this is a new texture id, allocate a texture object now */
-         newTexObj = _mesa_new_texture_object(ctx, texName, target);
-         if (!newTexObj) {
-            _mesa_error(ctx, GL_OUT_OF_MEMORY, "%s", caller);
+         /* non-default texture object */
+         newTexObj = _mesa_lookup_texture_locked(ctx, texName);
+         if (newTexObj) {
             _mesa_HashUnlockMutex(&ctx->Shared->TexObjects);
-            return NULL;
-         }
 
-         /* and insert it into hash table */
-         _mesa_HashInsertLocked(&ctx->Shared->TexObjects, texName, newTexObj);
-         _mesa_HashUnlockMutex(&ctx->Shared->TexObjects);
+            /* error checking */
+            if (!no_error &&
+                newTexObj->Target != 0 && newTexObj->Target != target) {
+               /* The named texture object's target doesn't match the
+                * given target
+                */
+               _mesa_error(ctx, GL_INVALID_OPERATION,
+                           "%s(target mismatch)", caller);
+               return NULL;
+            }
+            if (newTexObj->Target == 0) {
+               finish_texture_init(ctx, target, newTexObj, targetIndex);
+            }
+         } else {
+            if (!no_error && _mesa_is_desktop_gl_core(ctx)) {
+               _mesa_error(ctx, GL_INVALID_OPERATION,
+                           "%s(non-gen name)", caller);
+               _mesa_HashUnlockMutex(&ctx->Shared->TexObjects);
+               return NULL;
+            }
+
+            /* if this is a new texture id, allocate a texture object now */
+            newTexObj = _mesa_new_texture_object(ctx, texName, target);
+            if (!newTexObj) {
+               _mesa_error(ctx, GL_OUT_OF_MEMORY, "%s", caller);
+               _mesa_HashUnlockMutex(&ctx->Shared->TexObjects);
+               return NULL;
+            }
+
+            /* and insert it into hash table */
+            _mesa_HashInsertLocked(&ctx->Shared->TexObjects, texName, newTexObj);
+            _mesa_HashUnlockMutex(&ctx->Shared->TexObjects);
+         }
       }
    }
 
@@ -1755,11 +1770,11 @@ _mesa_lookup_or_create_texture(struct gl_context *ctx, GLenum target,
  * \param texName texture name.
  * \param texunit texture unit.
  */
-static ALWAYS_INLINE void
-bind_texture(struct gl_context *ctx, GLenum target, GLuint texName,
-             GLenum texunit, bool no_error, const char *caller)
+static void __attribute__((noinline))
+bind_texture_slow(struct gl_context *ctx, GLenum target, GLuint texName,
+                  GLenum texunit, bool no_error, const char *caller)
 {
-   if (texName != 0) {
+   if (texName != 0 && target != GL_TEXTURE_2D) {
       int targetIndex = _mesa_tex_target_to_index(ctx, target);
       if (targetIndex >= 0 && targetIndex < NUM_TEXTURE_TARGETS &&
           targetIndex != TEXTURE_EXTERNAL_INDEX &&
@@ -1779,6 +1794,22 @@ bind_texture(struct gl_context *ctx, GLenum target, GLuint texName,
       return;
 
    bind_texture_object(ctx, texunit, newTexObj);
+}
+
+static ALWAYS_INLINE void
+bind_texture(struct gl_context *ctx, GLenum target, GLuint texName,
+             GLenum texunit, bool no_error, const char *caller)
+{
+   if (likely(target == GL_TEXTURE_2D && texName != 0 &&
+              ctx->Shared->RefCount == 1)) {
+      struct gl_texture_object *cur =
+         ctx->Texture.Unit[texunit].CurrentTex[TEXTURE_2D_INDEX];
+      if (likely(cur && cur->Name == texName && !cur->DeletePending &&
+                 cur->Target == GL_TEXTURE_2D))
+         return;
+   }
+
+   bind_texture_slow(ctx, target, texName, texunit, no_error, caller);
 }
 
 void GLAPIENTRY

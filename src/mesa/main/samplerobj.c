@@ -60,7 +60,9 @@ _mesa_lookup_samplerobj(struct gl_context *ctx, GLuint name)
       return NULL;
    else
       return (struct gl_sampler_object *)
-         _mesa_HashLookup(&ctx->Shared->SamplerObjects, name);
+         _mesa_HashLookupMaybeLocked(&ctx->Shared->SamplerObjects, name,
+                                     ctx->Shared->RefCount == 1 &&
+                                     !ctx->GLThread.enabled);
 }
 
 static inline struct gl_sampler_object *
@@ -319,8 +321,8 @@ _mesa_bind_sampler(struct gl_context *ctx, GLuint unit,
                                   sampObj);
 }
 
-static ALWAYS_INLINE void
-bind_sampler(struct gl_context *ctx, GLuint unit, GLuint sampler, bool no_error)
+static void __attribute__((noinline))
+bind_sampler_slow(struct gl_context *ctx, GLuint unit, GLuint sampler, bool no_error)
 {
    struct gl_sampler_object *sampObj;
 
@@ -330,12 +332,6 @@ bind_sampler(struct gl_context *ctx, GLuint unit, GLuint sampler, bool no_error)
        */
       sampObj = NULL;
    } else {
-      if (ctx->Shared->RefCount == 1) {
-         struct gl_sampler_object *cur = ctx->Texture.Unit[unit].Sampler;
-         if (cur && cur->Name == sampler && !cur->DeletePending)
-            return;
-      }
-
       /* user-defined sampler object */
       sampObj = _mesa_lookup_samplerobj(ctx, sampler);
       if (!no_error && !sampObj) {
@@ -346,6 +342,17 @@ bind_sampler(struct gl_context *ctx, GLuint unit, GLuint sampler, bool no_error)
 
    /* bind new sampler */
    _mesa_bind_sampler(ctx, unit, sampObj);
+}
+
+static ALWAYS_INLINE void
+bind_sampler(struct gl_context *ctx, GLuint unit, GLuint sampler, bool no_error)
+{
+   if (likely(sampler != 0 && ctx->Shared->RefCount == 1)) {
+      struct gl_sampler_object *cur = ctx->Texture.Unit[unit].Sampler;
+      if (likely(cur && cur->Name == sampler && !cur->DeletePending))
+         return;
+   }
+   bind_sampler_slow(ctx, unit, sampler, no_error);
 }
 
 void GLAPIENTRY

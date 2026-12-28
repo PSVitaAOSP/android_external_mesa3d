@@ -210,8 +210,11 @@ set_shader_images(struct pipe_context *pctx, mesa_shader_stage shader, unsigned 
          memset(v, 0, sizeof(*v));
       }
    }
-   if (s < 2)
+   if (s < 2) {
       ctx->dirty_sa[s] = true;
+      if (s == 1)
+         psp2sgx_inval_fs_vcache(ctx);
+   }
 }
 
 /*
@@ -586,6 +589,7 @@ launch_grid(struct pipe_context *pctx, const struct pipe_grid_info *info)
    pctx->set_framebuffer_state(pctx, &saved_fb);
    /* a layered draw's layer, which the dispatch's one-layer target reset */
    ctx->fb_layer = saved_layer;
+   psp2sgx_inval_fs_vcache(ctx);
    util_unreference_framebuffer_state(&saved_fb);
 out_mem:
    FREE(uniforms);

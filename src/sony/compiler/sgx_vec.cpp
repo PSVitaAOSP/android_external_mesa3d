@@ -13666,14 +13666,22 @@ sgx_shader_init_sa_dyn(struct sgx_shader *sh)
    }
    uint32_t *slots = NULL;
    uint32_t max_slot = 0;
+   bool contig = false;
+   uint8_t dyn_base = 0;
+   uint32_t slot_base = 0;
    if (all_uniform && n > 0) {
       slots = static_cast<uint32_t *>(malloc(n * sizeof(uint32_t)));
       if (slots) {
+         dyn_base = dyn[0];
+         slot_base = sh->sa[dyn[0]].value;
+         contig = true;
          for (uint16_t iter = 0; iter < n; iter++) {
             const uint32_t slot = sh->sa[dyn[iter]].value;
             slots[iter] = slot;
             if (slot > max_slot)
                max_slot = slot;
+            if (dyn[iter] != dyn_base + iter || slot != slot_base + iter)
+               contig = false;
          }
       }
    }
@@ -13681,8 +13689,11 @@ sgx_shader_init_sa_dyn(struct sgx_shader *sh)
    sh->sa_dyn_slot = slots;
    sh->sa_template = tmpl;
    sh->max_sa_dyn_slot = max_slot;
+   sh->sa_dyn_slot_base = slot_base;
    sh->num_sa_dyn = n;
+   sh->sa_dyn_base = dyn_base;
    sh->sa_dyn_all_uniform = all_uniform;
+   sh->sa_dyn_contig = contig;
 }
 
 /* One `or dst, src1, src2` word for hand-built programs (psp2sgx_render.c's end-of-tile

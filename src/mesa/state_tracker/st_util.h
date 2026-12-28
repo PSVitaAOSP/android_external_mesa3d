@@ -141,17 +141,25 @@ st_validate_state(struct st_context *st, const st_state_bitset pipeline_state_ma
 static inline void
 st_validate_render_state(struct st_context *st)
 {
+   STATIC_ASSERT(BITSET_WORDBITS == 32);
+   STATIC_ASSERT(BITSET_WORDS(ST_NUM_ATOMS) == 3);
+
    struct gl_context *ctx = st->ctx;
-   st_state_bitset dirty;
+   uint32_t d0 = st->active_render_states[0] & ctx->NewDriverState[0];
+   uint32_t d1 = st->active_render_states[1] & ctx->NewDriverState[1];
+   uint32_t d2 = st->active_render_states[2] & ctx->NewDriverState[2];
 
-   BITSET_AND(dirty, st->active_render_states, ctx->NewDriverState);
+   if (unlikely(d0 | d1 | d2)) {
+      ctx->NewDriverState[0] &= ~d0;
+      ctx->NewDriverState[1] &= ~d1;
+      ctx->NewDriverState[2] &= ~d2;
 
-   if (!BITSET_IS_EMPTY(dirty)) {
-      BITSET_ANDNOT(ctx->NewDriverState, ctx->NewDriverState, dirty);
-
-      unsigned i;
-      BITSET_FOREACH_SET(i, dirty, ST_NUM_ATOMS)
-         st->update_functions[i](st);
+      while (d0)
+         st->update_functions[u_bit_scan(&d0)](st);
+      while (d1)
+         st->update_functions[32 + u_bit_scan(&d1)](st);
+      while (d2)
+         st->update_functions[64 + u_bit_scan(&d2)](st);
    }
 }
 

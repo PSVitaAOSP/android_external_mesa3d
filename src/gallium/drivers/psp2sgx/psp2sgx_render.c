@@ -724,18 +724,20 @@ psp2sgx_job_draw(struct psp2sgx_job *job, const struct psp2sgx_draw *d)
    const unsigned fs_sa_regs = MAX2(fs->num_sa, fs->gxp_sec_regs);
    {
       bool fs_sec_hit = false;
-      const unsigned mru = job->last_fs_sec_slot;
-      for (unsigned off = 0; off < PSP2SGX_SEC_PDS_CACHE; off++) {
-         const unsigned c = (mru + off) % PSP2SGX_SEC_PDS_CACHE;
-         if (job->fs_sec_cache[c].pds &&
-             job->fs_sec_cache[c].sa == d->fs_sa_address &&
-             job->fs_sec_cache[c].num_sa == fs->num_sa &&
-             job->fs_sec_cache[c].sec_va == fs_sec_va) {
-            fs_sec = job->fs_sec_cache[c].pds;
-            fs_sec_units = job->fs_sec_cache[c].units;
-            job->last_fs_sec_slot = (uint8_t)c;
-            fs_sec_hit = true;
-            break;
+      if (!d->fs_sa_fresh) {
+         const unsigned mru = job->last_fs_sec_slot;
+         for (unsigned off = 0; off < PSP2SGX_SEC_PDS_CACHE; off++) {
+            const unsigned c = (mru + off) % PSP2SGX_SEC_PDS_CACHE;
+            if (job->fs_sec_cache[c].pds &&
+                job->fs_sec_cache[c].sa == d->fs_sa_address &&
+                job->fs_sec_cache[c].num_sa == fs->num_sa &&
+                job->fs_sec_cache[c].sec_va == fs_sec_va) {
+               fs_sec = job->fs_sec_cache[c].pds;
+               fs_sec_units = job->fs_sec_cache[c].units;
+               job->last_fs_sec_slot = (uint8_t)c;
+               fs_sec_hit = true;
+               break;
+            }
          }
       }
       if (!fs_sec_hit) {
@@ -1102,18 +1104,20 @@ psp2sgx_job_draw(struct psp2sgx_job *job, const struct psp2sgx_draw *d)
    const unsigned vs_sa_regs = MAX2(vs->num_sa, vs->gxp_sec_regs);
    if (vs->num_sa || d->vs->sec_va) {
       bool vs_sec_hit = false;
-      const unsigned mru = job->last_vs_sec_slot;
-      for (unsigned off = 0; off < PSP2SGX_SEC_PDS_CACHE; off++) {
-         const unsigned c = (mru + off) % PSP2SGX_SEC_PDS_CACHE;
-         if (job->vs_sec_cache[c].pds &&
-             job->vs_sec_cache[c].sa == d->vs_sa_address &&
-             job->vs_sec_cache[c].num_sa == vs->num_sa &&
-             job->vs_sec_cache[c].sec_va == vs_sec_va) {
-            vs_sec = job->vs_sec_cache[c].pds;
-            vs_sec_units = job->vs_sec_cache[c].units;
-            job->last_vs_sec_slot = (uint8_t)c;
-            vs_sec_hit = true;
-            break;
+      if (!d->vs_sa_fresh) {
+         const unsigned mru = job->last_vs_sec_slot;
+         for (unsigned off = 0; off < PSP2SGX_SEC_PDS_CACHE; off++) {
+            const unsigned c = (mru + off) % PSP2SGX_SEC_PDS_CACHE;
+            if (job->vs_sec_cache[c].pds &&
+                job->vs_sec_cache[c].sa == d->vs_sa_address &&
+                job->vs_sec_cache[c].num_sa == vs->num_sa &&
+                job->vs_sec_cache[c].sec_va == vs_sec_va) {
+               vs_sec = job->vs_sec_cache[c].pds;
+               vs_sec_units = job->vs_sec_cache[c].units;
+               job->last_vs_sec_slot = (uint8_t)c;
+               vs_sec_hit = true;
+               break;
+            }
          }
       }
       if (!vs_sec_hit) {
