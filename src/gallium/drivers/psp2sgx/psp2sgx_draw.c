@@ -3485,7 +3485,22 @@ blit(struct pipe_context *pctx, const struct pipe_blit_info *info)
                                  info->src.level, &info->src.box);
       return;
    }
-   if (!util_blitter_is_blit_supported(ctx->blitter, info)) {
+   const struct psp2sgx_texture_format *stf = psp2sgx_texture_format(info->src.format);
+   bool blit_ok = util_blitter_is_blit_supported(ctx->blitter, info);
+   if (!blit_ok && ctx->is_vulkan && stf && stf->vulkan &&
+       !(info->mask & PIPE_MASK_S) &&
+       psp2sgx_is_format_supported(NULL, info->src.format, info->src.resource->target,
+                                   info->src.resource->nr_samples,
+                                   info->src.resource->nr_storage_samples,
+                                   PIPE_BIND_SAMPLER_VIEW) &&
+       psp2sgx_is_format_supported(NULL, info->dst.format, info->dst.resource->target,
+                                   info->dst.resource->nr_samples,
+                                   info->dst.resource->nr_storage_samples,
+                                   util_format_is_depth_or_stencil(info->dst.format)
+                                      ? PIPE_BIND_DEPTH_STENCIL
+                                      : PIPE_BIND_RENDER_TARGET))
+      blit_ok = true;
+   if (!blit_ok) {
       mesa_loge_once("psp2sgx: blit %s -> %s not supported",
                      util_format_short_name(info->src.format),
                      util_format_short_name(info->dst.format));
