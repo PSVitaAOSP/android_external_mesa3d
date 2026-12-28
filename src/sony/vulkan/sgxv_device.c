@@ -202,6 +202,7 @@ sgxv_CreateDevice(VkPhysicalDevice physicalDevice, const VkDeviceCreateInfo *pCr
       struct psp2sgx_context *pctx = psp2sgx_context(dev->pctx);
       pctx->variant_cache_get = sgxv_variant_cache_get;
       pctx->variant_cache_put = sgxv_variant_cache_put;
+      pctx->is_vulkan = true;
    }
 
    /* one queue family */

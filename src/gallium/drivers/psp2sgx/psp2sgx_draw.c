@@ -557,7 +557,10 @@ texture_state(struct psp2sgx_context *ctx, struct psp2sgx_job *job, unsigned sta
                      util_format_short_name(view->format));
       return false;
    }
-   psp2sgx_job_add_bo(job, psp2sgx_resource(view->texture)->bo, false);
+   if (stage == 0)
+      psp2sgx_job_add_bo_ta(job, psp2sgx_resource(view->texture)->bo, false);
+   else
+      psp2sgx_job_add_bo(job, psp2sgx_resource(view->texture)->bo, false);
    return true;
 }
 
@@ -620,7 +623,7 @@ tex3d_table(struct psp2sgx_context *ctx, struct psp2sgx_job *job,
  * range (reads past it are undefined, ES 3.0 2.12.6) */
 static uint32_t
 ubo_address(struct psp2sgx_context *ctx, struct psp2sgx_job *job,
-            const struct psp2sgx_constbuf *cb, unsigned reach)
+            const struct psp2sgx_constbuf *cb, unsigned reach, unsigned stage)
 {
    const unsigned size = MAX2(align(cb->size, 4), align(reach, 4));
    const char *from = cb->user ? (const char *)cb->user + cb->offset : NULL;
@@ -631,7 +634,10 @@ ubo_address(struct psp2sgx_context *ctx, struct psp2sgx_job *job,
       struct psp2sgx_resource *rsc = psp2sgx_resource(cb->buffer);
 
       if (cb->offset + reach <= cb->buffer->width0) {
-         psp2sgx_job_add_bo(job, rsc->bo, false);
+         if (stage == 0)
+            psp2sgx_job_add_bo_ta(job, rsc->bo, false);
+         else
+            psp2sgx_job_add_bo(job, rsc->bo, false);
          return rsc->bo->gpu_va + cb->offset;
       }
       from = psp2sgx_bo_map(rsc->bo);
@@ -710,8 +716,12 @@ build_sa_images(struct psp2sgx_context *ctx, struct psp2sgx_job *job,
       const struct pipe_image_view *v = &ctx->images[stage][i];
 
       psp2sgx_image_uniforms(v, &u[(sh->image_slot + 2 * i) * 4]);
-      if (v->resource)
-         psp2sgx_job_add_bo(job, psp2sgx_resource(v->resource)->bo, true);
+      if (v->resource) {
+         if (stage == 0)
+            psp2sgx_job_add_bo_ta(job, psp2sgx_resource(v->resource)->bo, true);
+         else
+            psp2sgx_job_add_bo(job, psp2sgx_resource(v->resource)->bo, true);
+      }
    }
    ctx->constbuf[stage][0] = (struct psp2sgx_constbuf){ .user = u, .size = words * 4 };
    va = build_sa(ctx, job, sh, stage, d, index_address);
@@ -781,7 +791,8 @@ build_sa(struct psp2sgx_context *ctx, struct psp2sgx_job *job,
          v.f = ctx->blend_color.color[w->value & 3];
          break;
       case SGX_SA_UBO_BASE:
-         v.u = ubo_address(ctx, job, &ctx->constbuf[stage][w->value], sh->ubo_reach[w->value]);
+         v.u = ubo_address(ctx, job, &ctx->constbuf[stage][w->value], sh->ubo_reach[w->value],
+                           stage);
          if (!v.u)
             return 0;
          v.u -= 4;
@@ -856,7 +867,10 @@ build_sa(struct psp2sgx_context *ctx, struct psp2sgx_job *job,
             if (!ctx->scratch_bo)
                return 0;
          }
-         psp2sgx_job_add_bo(job, ctx->scratch_bo, true);
+         if (stage == 0)
+            psp2sgx_job_add_bo_ta(job, ctx->scratch_bo, true);
+         else
+            psp2sgx_job_add_bo(job, ctx->scratch_bo, true);
          /* its base, the LOCAL offset words of lanes 0-3 (the stride, 4 x (lane + 1):
           * usse_ir.cpp SpillQuad), a pipe's bytes */
          v.u = w->value == 0 ? ctx->scratch_bo->gpu_va :
@@ -877,7 +891,10 @@ build_sa(struct psp2sgx_context *ctx, struct psp2sgx_job *job,
             if (!bv || bv->texture->target != PIPE_BUFFER)
                return 0;
             rsc = psp2sgx_resource(bv->texture);
-            psp2sgx_job_add_bo(job, rsc->bo, false);
+            if (stage == 0)
+               psp2sgx_job_add_bo_ta(job, rsc->bo, false);
+            else
+               psp2sgx_job_add_bo(job, rsc->bo, false);
             v.u = rsc->bo->gpu_va + bv->u.buf.offset;
             if ((w->value & 3) == 1)
                v.u -= 4;
@@ -889,7 +906,10 @@ build_sa(struct psp2sgx_context *ctx, struct psp2sgx_job *job,
          if (!sb->buffer)
             return 0;
          rsc = psp2sgx_resource(sb->buffer);
-         psp2sgx_job_add_bo(job, rsc->bo, true);
+         if (stage == 0)
+            psp2sgx_job_add_bo_ta(job, rsc->bo, true);
+         else
+            psp2sgx_job_add_bo(job, rsc->bo, true);
          v.u = rsc->bo->gpu_va + sb->buffer_offset;
          if ((w->value & 3) == 1)
             v.u -= 4;
@@ -945,7 +965,7 @@ build_sa(struct psp2sgx_context *ctx, struct psp2sgx_job *job,
 
          if (!rsc)
             return 0;
-         psp2sgx_job_add_bo(job, rsc->bo, false);
+         psp2sgx_job_add_bo_ta(job, rsc->bo, false);
          v.u = w->value & 1 ? stride : address - 4;
          break;
       }
@@ -1232,7 +1252,7 @@ prepare_indices(struct psp2sgx_context *ctx, struct psp2sgx_job *job,
           * quads all do) */
          d->index_address = rsc->bo->gpu_va + draw->start * index_size;
          d->index_size = (uint8_t)index_size;
-         psp2sgx_job_add_bo(job, rsc->bo, false);
+         psp2sgx_job_add_bo_ta(job, rsc->bo, false);
          return true;
       }
       src = psp2sgx_bo_map(rsc->bo);
@@ -1330,7 +1350,7 @@ prepare_fetch(struct psp2sgx_context *ctx, struct psp2sgx_job *job,
        * reads at any byte address; the up to 3 bytes past the element are in the buffer's
        * PSP2SGX_INDEX_FETCH_SLACK) */
       f->words = (uint8_t)DIV_ROUND_UP(util_format_get_blocksize(e->src_format), 4);
-      psp2sgx_job_add_bo(job, rsc->bo, false);
+      psp2sgx_job_add_bo_ta(job, rsc->bo, false);
    }
    return true;
 }
@@ -2208,7 +2228,7 @@ tess_control_pass(struct psp2sgx_context *ctx, const struct pipe_draw_info *info
    draw_single(ctx, &a, NULL, draw);
    ok = ctx->job != NULL;
    if (ok) {
-      psp2sgx_job_add_bo(ctx->job, psp2sgx_resource(mem)->bo, true);
+      psp2sgx_job_add_bo_ta(ctx->job, psp2sgx_resource(mem)->bo, true);
       psp2sgx_flush(ctx, NULL);
    }
    ctx->tess_pass = 0;
@@ -2760,7 +2780,7 @@ draw_single(struct psp2sgx_context *ctx, const struct pipe_draw_info *info,
 
          fit = MIN2(fit, (t->base.buffer_size - MIN2(t->filled, t->base.buffer_size)) /
                          (ctx->vs->xfb_stride[b] * vpp));
-         psp2sgx_job_add_bo(job, psp2sgx_resource(ctx->so_targets[b]->buffer)->bo, true);
+         psp2sgx_job_add_bo_ta(job, psp2sgx_resource(ctx->so_targets[b]->buffer)->bo, true);
       }
       ctx->xfb_limit = fit * vpp;
    }
