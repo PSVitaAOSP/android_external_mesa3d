@@ -6502,8 +6502,16 @@ void Lowering::AllocatePairs() {
                 continue;
             }
             std::vector<Slot>& ss = slots[c];
-            auto try_slot = [&](std::size_t k) -> bool {
+            auto try_slot = [&](std::size_t k, bool empty_pair_only = false) -> bool {
                 if (u.regs == 1) {
+                    if (empty_pair_only) {
+                        if (free_pair(ss[k], iv)) {
+                            take_lane(ss[k], 0, iv);
+                            iv.home = ss[k].base;
+                            return true;
+                        }
+                        return false;
+                    }
                     for (int lane = 0; lane < 2; lane++) {
                         if (free_lane(ss[k], lane, iv)) {
                             take_lane(ss[k], lane, iv);
@@ -6526,22 +6534,30 @@ void Lowering::AllocatePairs() {
                 }
                 return false;
             };
-            // Round-robin over already-allocated Temp/PrimAttr slots first (never grows
-            // temp_count / pa_count) to break artificial WAR/WAW reuse walls for dual-issue.
+            // Round-robin over already-allocated slots first (input PAs are already paid
+            // for up to classes[c].end!) to break artificial WAR/WAW reuse walls for dual-issue.
+            // Prefer empty pairs for scalar units before packing two unrelated scalars into
+            // lanes .x/.y of one pair.
             if (!ss.empty() &&
                 (classes[c].bank == Bank::Temp || classes[c].bank == Bank::PrimAttr)) {
-                const uint32_t cap = classes[c].bank == Bank::Temp ? temp_count : pa_count;
-                for (std::size_t off = 0; off < ss.size() && !placed; off++) {
-                    const std::size_t k = (rr_cursor[c] + off) % ss.size();
-                    if (ss[k].base.n + u.regs > cap) {
-                        continue;
-                    }
-                    if (u.regs == 4 && (k + 1 >= ss.size() || ss[k + 1].base.n + 2u > cap)) {
-                        continue;
-                    }
-                    if (try_slot(k)) {
-                        placed = true;
-                        rr_cursor[c] = (k + (u.regs == 4 ? 2u : 1u)) % ss.size();
+                const uint32_t cap = classes[c].inputs
+                                         ? classes[c].end
+                                         : (classes[c].bank == Bank::Temp ? temp_count : pa_count);
+                const int passes = (u.regs == 1) ? 2 : 1;
+                for (int pass = 0; pass < passes && !placed; pass++) {
+                    const bool empty_only = (u.regs == 1 && pass == 0);
+                    for (std::size_t off = 0; off < ss.size() && !placed; off++) {
+                        const std::size_t k = (rr_cursor[c] + off) % ss.size();
+                        if (ss[k].base.n + u.regs > cap) {
+                            continue;
+                        }
+                        if (u.regs == 4 && (k + 1 >= ss.size() || ss[k + 1].base.n + 2u > cap)) {
+                            continue;
+                        }
+                        if (try_slot(k, empty_only)) {
+                            placed = true;
+                            rr_cursor[c] = (k + (u.regs == 4 ? 2u : 1u)) % ss.size();
+                        }
                     }
                 }
             }
@@ -9995,11 +10011,48 @@ void Lowering::Encode(Encoder& e, LowerResult& result) {
                 if (bad || u_count == 0 || u_count > 2) {
                     continue;
                 }
-                // Group unified-store sources of `ci` by distinct (bank, n) so self-ops like
-                // `mul r2, r2` (Fresnel x^2, x^4) match one producer and rewrite all matching lanes.
+                // Key UGroup by (bank, n, lane_mask) so two unrelated scalars packed into
+                // .x and .y of the same pair (e.g. MUL pa0.x = pa0.y, pa0.x) stay separate.
+                auto src_lane_mask = [&](unsigned k) -> uint8_t {
+                    if (dc.f16) {
+                        const uint8_t c_f16_lanes =
+                            (ci.op == Op::Vec16 && static_cast<VecOp>(ci.u[0]) == VecOp::Dp)
+                                ? uint8_t{0xf}
+                                : ((ci.op == Op::Vec16 && ci.u[1] != 0)
+                                       ? static_cast<uint8_t>(ci.u[1] & 0xfu)
+                                       : static_cast<uint8_t>(((ci.dst.mask & 1) ? 0x3u : 0u) |
+                                                              ((ci.dst.mask & 2) ? 0xcu : 0u)));
+                        uint8_t m = 0;
+                        for (unsigned l = 0; l < 4; l++) {
+                            if ((c_f16_lanes >> l & 1) && ci.src[k].swz[l] <= Ch::W) {
+                                m |= static_cast<uint8_t>(
+                                    1u << (static_cast<unsigned>(ci.src[k].swz[l]) >> 1));
+                            }
+                        }
+                        return m;
+                    }
+                    if (ci.op == Op::Comp) {
+                        return static_cast<uint8_t>(1u << (ci.u[1] & 3u));
+                    }
+                    const uint8_t cm =
+                        ci.op == Op::Dot
+                            ? (ci.b[0] ? uint8_t{0xf} : uint8_t{0x7})
+                            : (ci.op == Op::Mad
+                                   ? static_cast<uint8_t>(ci.dst.mask & (ci.b[0] ? 0xfu : 0x7u))
+                                   : static_cast<uint8_t>(ci.dst.mask & 0xfu));
+                    uint8_t m = 0;
+                    for (unsigned l = 0; l < 4; l++) {
+                        if ((cm >> l & 1) && ci.src[k].swz[l] <= Ch::W) {
+                            m |= static_cast<uint8_t>(
+                                1u << static_cast<unsigned>(ci.src[k].swz[l]));
+                        }
+                    }
+                    return m;
+                };
                 struct UGroup {
                     Bank bank = Bank::Const;
                     uint16_t n = 0;
+                    uint8_t lane_mask = 0;
                     uint8_t k_mask = 0;
                     bool need_neg = false;
                 };
@@ -10008,9 +10061,11 @@ void Lowering::Encode(Encoder& e, LowerResult& result) {
                 for (unsigned ui = 0; ui < u_count; ui++) {
                     const unsigned k = u_srcs[ui];
                     const Reg sr = Map(ci.src[k].reg);
+                    const uint8_t lm = src_lane_mask(k);
                     bool merged = false;
                     for (unsigned g = 0; g < ngroups; g++) {
-                        if (groups[g].bank == sr.bank && groups[g].n == sr.n) {
+                        if (groups[g].bank == sr.bank && groups[g].n == sr.n &&
+                            groups[g].lane_mask == lm) {
                             groups[g].k_mask |= static_cast<uint8_t>(1u << k);
                             groups[g].need_neg |= (ci.src[k].mod == Mod::Neg);
                             merged = true;
@@ -10019,7 +10074,7 @@ void Lowering::Encode(Encoder& e, LowerResult& result) {
                     }
                     if (!merged) {
                         groups[ngroups++] =
-                            UGroup{sr.bank, sr.n, static_cast<uint8_t>(1u << k),
+                            UGroup{sr.bank, sr.n, lm, static_cast<uint8_t>(1u << k),
                                    ci.src[k].mod == Mod::Neg};
                     }
                 }
@@ -10341,8 +10396,7 @@ void Lowering::Encode(Encoder& e, LowerResult& result) {
                         internal_live_after[j + 1] == 0 && emits_one_word(insts[j + 1]) &&
                         dual_apart(d0, dj) && e.CanDual(d0, dj)) {
                         if (j > n + 1) {
-                            if (n_reads_internal &&
-                                (paired[j - 1] || !can_guard_prev(insts[j - 1]))) {
+                            if (paired[j - 1] || !can_guard_prev(insts[j - 1])) {
                                 continue;
                             }
                             std::rotate(insts.begin() + static_cast<std::ptrdiff_t>(n),
@@ -10385,6 +10439,195 @@ void Lowering::Encode(Encoder& e, LowerResult& result) {
             // Pass 2 rotations may expose new adjacent Temp-writing pairs; keep paired[] intact.
             run_retarget_pass(&paired);
         }
+        // Pass 2B: Retarget-and-Pair across Window = 16 for unpaired U-writing ops where
+        // combined U-read count <= 1 (pairs the large 0-U -> U and 1-U -> U pools directly).
+        auto count_u_reads = [](const DualOp& op) -> unsigned {
+            unsigned cnt = 0;
+            for (unsigned k = 0; k < op.count; k++) {
+                if (op.src[k].reg.bank != Bank::Const && op.src[k].reg.bank != Bank::Internal) {
+                    cnt++;
+                }
+            }
+            return cnt;
+        };
+        auto find_retarget_slot = [&](std::size_t idx, const DualOp& di, const DualOp& partner,
+                                      bool idx_first, uint8_t& free_ireg_out,
+                                      uint8_t& tm_internal_out) -> bool {
+            if (idx == 0 || idx + 1 >= insts.size() || paired[idx - 1] || paired[idx + 1] ||
+                !can_guard_prev(insts[idx - 1]) || is_sched_barrier(insts[idx + 1]) ||
+                (skip_auto && skip[idx] != skip[idx + 1]) ||
+                internal_live_after[idx + 1] != 0 ||
+                !is_retargetable_producer(insts[idx]) ||
+                (di.dst.reg.bank != Bank::Temp && di.dst.reg.bank != Bank::PrimAttr) ||
+                !is_retargetable_consumer(insts[idx + 1].op, di.f16) ||
+                !emits_one_word(insts[idx + 1])) {
+                return false;
+            }
+            const uint16_t busy_live = internal_live_after[idx];
+            for (uint8_t cand_i = 0; cand_i < 3; cand_i++) {
+                if ((busy_live & (0xfu << (cand_i * 4))) != 0 ||
+                    touches_ireg(insts[idx], cand_i) ||
+                    touches_ireg(insts[idx + 1], cand_i)) {
+                    continue;
+                }
+                bool partner_uses_i = false;
+                for (unsigned k = 0; k < partner.count; k++) {
+                    if (partner.src[k].reg.bank == Bank::Internal &&
+                        partner.src[k].reg.n == cand_i) {
+                        partner_uses_i = true;
+                    }
+                }
+                if (partner_uses_i) {
+                    continue;
+                }
+                DualOp di_i = di;
+                di_i.dst.reg = Reg::I(cand_i);
+                const DualOp& first_d = idx_first ? di_i : partner;
+                const DualOp& second_d = idx_first ? partner : di_i;
+                if (!dual_apart(first_d, second_d) || !e.CanDual(first_d, second_d)) {
+                    continue;
+                }
+                uint8_t tm_int = 0;
+                if (can_retarget_into(insts[idx], di, partner, idx_first, insts[idx + 1], idx + 2,
+                                      cand_i, tm_int)) {
+                    free_ireg_out = cand_i;
+                    tm_internal_out = tm_int;
+                    return true;
+                }
+            }
+            return false;
+        };
+        auto rewrite_consumer_src = [&](std::size_t idx, const DualOp& di, uint8_t ireg) {
+            Inst& c = insts[idx + 1];
+            const unsigned c_nsrc =
+                (c.op == Op::Mad2 || c.op == Op::Mad || c.op == Op::Mad16) ? 3u
+                : (c.op == Op::Vec || c.op == Op::Vec16 || c.op == Op::Dot) ? 2u
+                                                                            : 1u;
+            const uint16_t tn = di.dst.reg.n;
+            const Bank tb = di.dst.reg.bank;
+            insts[idx].dst.reg = Reg::I(ireg);
+            for (unsigned k = 0; k < c_nsrc; k++) {
+                const Reg sr = Map(c.src[k].reg);
+                if (sr.bank == tb && sr.n == tn) {
+                    c.src[k].reg = Reg::I(ireg);
+                }
+            }
+        };
+        bool pass2b_any = false;
+        for (std::size_t n = 1; n + 2 < insts.size();) {
+            if (paired[n] || is_sched_barrier(insts[n]) || touches_internal(insts[n]) ||
+                internal_live_after[n] != 0) {
+                n++;
+                continue;
+            }
+            DualOp dn;
+            if (!dual_of(insts[n], dn) || dn.dst.reg.bank == Bank::Internal) {
+                n++;
+                continue;
+            }
+            const unsigned u_n = count_u_reads(dn);
+            if (u_n > 1) {
+                n++;
+                continue;
+            }
+            const RegSet rn = collect_regs(insts[n]);
+            if (!rn.ok) {
+                n++;
+                continue;
+            }
+            const std::size_t limit = std::min(insts.size() - 1, n + 1 + Window);
+            bool did_pair = false;
+            bool n_indep_forward = true;
+            for (std::size_t j = n + 1; j < limit; j++) {
+                if (is_sched_barrier(insts[j]) || internal_live_after[j] != 0) {
+                    break;
+                }
+                DualOp dj;
+                if (!paired[j] && (!skip_auto || skip[j] == skip[n]) &&
+                    !touches_internal(insts[j]) && dual_of(insts[j], dj) &&
+                    dj.dst.reg.bank != Bank::Internal && dj.f16 == dn.f16 &&
+                    u_n + count_u_reads(dj) <= 1) {
+                    uint8_t free_i = 0xff, tm_int = 0;
+                    // Way 1: move n right before j (to j-1), retarget j -> free_i (consumer j+1).
+                    if (n_indep_forward && !regs_conflict(rn, collect_regs(insts[j])) &&
+                        !paired[j - 1] && can_guard_prev(insts[j - 1]) &&
+                        find_retarget_slot(j, dj, dn, false, free_i, tm_int)) {
+                        if (j > n + 1) {
+                            std::rotate(insts.begin() + static_cast<std::ptrdiff_t>(n),
+                                        insts.begin() + static_cast<std::ptrdiff_t>(n + 1),
+                                        insts.begin() + static_cast<std::ptrdiff_t>(j));
+                            if (skip_auto) {
+                                std::rotate(skip.begin() + static_cast<std::ptrdiff_t>(n),
+                                            skip.begin() + static_cast<std::ptrdiff_t>(n + 1),
+                                            skip.begin() + static_cast<std::ptrdiff_t>(j));
+                            }
+                            std::rotate(paired.begin() + static_cast<std::ptrdiff_t>(n),
+                                        paired.begin() + static_cast<std::ptrdiff_t>(n + 1),
+                                        paired.begin() + static_cast<std::ptrdiff_t>(j));
+                        }
+                        rewrite_consumer_src(j, dj, free_i);
+                        paired[j - 1] = paired[j] = 1;
+                        compute_internal_live(internal_live_after);
+                        pass2b_any = true;
+                        did_pair = true;
+                        break;
+                    }
+                    // Way 2: pull j back to n+1, retarget n -> free_i (old n+1 moves to n+2).
+                    if (j >= n + 2 && !regs_conflict(rn, collect_regs(insts[j])) &&
+                        !paired[n - 1] && can_guard_prev(insts[n - 1]) &&
+                        find_retarget_slot(n, dn, dj, true, free_i, tm_int)) {
+                        const RegSet rj = collect_regs(insts[j]);
+                        bool rj_indep = rj.ok;
+                        for (std::size_t m = n + 1; m < j && rj_indep; m++) {
+                            if (is_sched_barrier(insts[m]) ||
+                                regs_conflict(rj, collect_regs(insts[m]))) {
+                                rj_indep = false;
+                            }
+                        }
+                        if (rj_indep) {
+                            // Rotate insts[j] into n+1 (consumer moves to n+2), then retarget n.
+                            std::rotate(insts.begin() + static_cast<std::ptrdiff_t>(n + 1),
+                                        insts.begin() + static_cast<std::ptrdiff_t>(j),
+                                        insts.begin() + static_cast<std::ptrdiff_t>(j + 1));
+                            if (skip_auto) {
+                                std::rotate(skip.begin() + static_cast<std::ptrdiff_t>(n + 1),
+                                            skip.begin() + static_cast<std::ptrdiff_t>(j),
+                                            skip.begin() + static_cast<std::ptrdiff_t>(j + 1));
+                            }
+                            std::rotate(paired.begin() + static_cast<std::ptrdiff_t>(n + 1),
+                                        paired.begin() + static_cast<std::ptrdiff_t>(j),
+                                        paired.begin() + static_cast<std::ptrdiff_t>(j + 1));
+                            // Consumer of n is now at n+2 (temporarily shift index +1 for helper).
+                            Inst& c = insts[n + 2];
+                            const unsigned c_nsrc =
+                                (c.op == Op::Mad2 || c.op == Op::Mad || c.op == Op::Mad16) ? 3u
+                                : (c.op == Op::Vec || c.op == Op::Vec16 || c.op == Op::Dot) ? 2u
+                                                                                            : 1u;
+                            insts[n].dst.reg = Reg::I(free_i);
+                            for (unsigned k = 0; k < c_nsrc; k++) {
+                                const Reg sr = Map(c.src[k].reg);
+                                if (sr.bank == dn.dst.reg.bank && sr.n == dn.dst.reg.n) {
+                                    c.src[k].reg = Reg::I(free_i);
+                                }
+                            }
+                            paired[n] = paired[n + 1] = 1;
+                            compute_internal_live(internal_live_after);
+                            pass2b_any = true;
+                            did_pair = true;
+                            n += 2;
+                            break;
+                        }
+                    }
+                }
+                if (regs_conflict(rn, collect_regs(insts[j]))) {
+                    n_indep_forward = false;
+                }
+            }
+            if (!did_pair) {
+                n++;
+            }
+        }
+        (void)pass2b_any;
     }
     bool at_label = false;
     const auto guarded = [&](std::size_t n) {

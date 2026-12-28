@@ -478,6 +478,8 @@ private:
    unsigned sa_reserve;
    void SpillScratch();
    bool wait_pending = false;
+   unsigned pending_loads = 0;
+   std::vector<int> pending_load_quads;
    bool uses_kill = false;
    bool has_kill = false;
    bool use_p1_kills = false;
@@ -655,7 +657,8 @@ private:
    bool LayerDivergent(nir_tex_instr *tex);
    Operand UboLoad(nir_intrinsic_instr *in);
    Operand IndexLoad(nir_intrinsic_instr *in);
-   Reg SsboAddress(nir_intrinsic_instr *in, unsigned bi, unsigned oi, unsigned word, Operand &at);
+   Reg SsboAddress(nir_intrinsic_instr *in, unsigned bi, unsigned oi, unsigned word, Operand &at,
+                   bool batch_load = false);
    Operand SsboLoad(nir_intrinsic_instr *in);
    void SsboStore(nir_intrinsic_instr *in);
    Operand GlobalLoad(nir_intrinsic_instr *in);
@@ -1437,6 +1440,8 @@ Tx::FlushWait()
       else
          e.Wdf(0);
       wait_pending = false;
+      pending_loads = 0;
+      pending_load_quads.clear();
    }
 }
 
@@ -4283,12 +4288,22 @@ Tx::Alu(nir_alu_instr *alu)
          auto uit = unpack_u8_vec4.find(&alu->def);
          if (uit != unpack_u8_vec4.end()) {
             Operand pk = Value(uit->second.packed);
-            Operand src_even = Fresh(2);
-            MoveLane(src_even.reg, 1, pk, 0, Pred::None);
+            const bool pk_even = (pk.reg.bank == Bank::Virtual || pk.reg.bank == Bank::Temp ||
+                                  pk.reg.bank == Bank::PrimAttr) &&
+                                 (pk.reg.n & 1u) == 0 && pk.swz[0] == Ch::X &&
+                                 pk.mod == Mod::None;
+            Operand src_even;
+            Reg src_reg = pk.reg;
+            if (!pk_even) {
+               src_even = Fresh(2);
+               MoveLane(src_even.reg, 1, pk, 0, Pred::None);
+               src_reg = src_even.reg;
+            }
             r = Fresh(4);
-            e.UnpackU8({Pair(r.reg, 0), 0x3}, src_even.reg);
-            e.UnpackU8({Pair(r.reg, 1), 0x3}, src_even.reg, 0xEE);
-            Unref(src_even);
+            e.UnpackU8({Pair(r.reg, 0), 0x3}, src_reg);
+            e.UnpackU8({Pair(r.reg, 1), 0x3}, src_reg, 0xEE);
+            if (!pk_even)
+               Unref(src_even);
             for (unsigned ci = 0; ci < 4; ci++)
                r.swz[ci] = static_cast<Ch>(uit->second.swz[ci]);
             Define(d, r);
@@ -4623,20 +4638,20 @@ Tx::Alu(nir_alu_instr *alu)
             if ((u0 ^ u1) == 0x80000000u &&
                 (u0 & 0x7f800000u) != 0x7f800000u &&
                 (u0 & 0x7fffffffu) != 0u &&
-                x.swz[0] == x.swz[1] &&
-                (x.mod == Mod::None || x.mod == Mod::Neg)) {
+                x.swz[0] == x.swz[1]) {
                const uint32_t pos_bits = u0 & 0x7fffffffu;
                float pos_f;
                memcpy(&pos_f, &pos_bits, 4);
                Operand xs = x;
-               xs.mod = Mod::None;
+               xs.mod = (x.mod == Mod::Abs || x.mod == Mod::NegAbs) ? Mod::Abs : Mod::None;
                xs.swz = {x.swz[0], x.swz[0], x.swz[0], x.swz[0]};
                Operand pk = ConstVec(&pos_f, 1);
                Operand p = Binary(VecOp::Mul, xs, pk, 1);
                Operand p0 = p, p1 = p;
                p0.swz = XXXX;
                p1.swz = XXXX;
-               const bool lane0_neg = ((u0 & 0x80000000u) != 0) ^ (x.mod == Mod::Neg);
+               const bool lane0_neg = ((u0 & 0x80000000u) != 0) ^
+                                      (x.mod == Mod::Neg || x.mod == Mod::NegAbs);
                if (lane0_neg)
                   p0.mod = Mod::Neg;
                else
@@ -4644,14 +4659,16 @@ Tx::Alu(nir_alu_instr *alu)
                Operand c0 = c, c1 = c;
                c0.swz = {c.swz[0], c.swz[0], c.swz[0], c.swz[0]};
                c1.swz = {c.swz[1], c.swz[1], c.swz[1], c.swz[1]};
-               Operand r0 = Binary(VecOp::Add, p0, c0, 1);
-               Operand r1 = Binary(VecOp::Add, p1, c1, 1);
-               Unref(p);
                r = Fresh(2);
-               MoveLane(Pair(r.reg, 0), 1, r0, 0, Pred::None);
-               MoveLane(Pair(r.reg, 0), 2, r1, 0, Pred::None);
-               Unref(r0);
-               Unref(r1);
+               auto emit_add_lane = [&](uint8_t lane_mask, const Operand &po, const Operand &co) {
+                  const Src s0 = Materialize(I0, po);
+                  const Src s1 = Materialize(I1, co);
+                  e.Vec(VecOp::Add, {I2, 0xf}, s0, s1);
+                  Store(r.reg, lane_mask, I2);
+               };
+               emit_add_lane(0x1, p0, c0);
+               emit_add_lane(0x2, p1, c1);
+               Unref(p);
                break;
             }
          }
@@ -4795,17 +4812,24 @@ Tx::Alu(nir_alu_instr *alu)
             }
          }
       }
-      /* For non-exact scalar/vec2 negated ffma((-a)*b + c), -(a*b) + c is bit-exact
-       * in product sign and takes 2 ops (MUL + ADD) instead of 3 (i0/i1 + VMAD),
-       * freeing internal registers and exposing dual-issue on the ADD. */
-      if (!key->gxp_mode && n <= 2 && !(alu->fp_math_ctrl & nir_fp_exact) &&
+      /* For non-exact negated ffma (negated a, b, or c), 2-op MUL + ADD is
+       * bit-exact in sign and saves internal-register materialization / VMAD. */
+      if (!key->gxp_mode && n <= 4 && !(alu->fp_math_ctrl & nir_fp_exact) &&
           ((a.mod == Mod::Neg && b.mod == Mod::None) ||
-           (b.mod == Mod::Neg && a.mod == Mod::None))) {
+           (b.mod == Mod::Neg && a.mod == Mod::None) ||
+           (a.mod == Mod::None && b.mod == Mod::None && c.mod == Mod::Neg))) {
          Operand ap = a, bp = b;
-         ap.mod = Mod::None;
-         bp.mod = Mod::None;
+         bool neg_p = false;
+         if (ap.mod == Mod::Neg) {
+            ap.mod = Mod::None;
+            neg_p = true;
+         } else if (bp.mod == Mod::Neg) {
+            bp.mod = Mod::None;
+            neg_p = true;
+         }
          Operand p = Binary(VecOp::Mul, ap, bp, n);
-         p.mod = Mod::Neg;
+         if (neg_p)
+            p.mod = Mod::Neg;
          r = Binary(VecOp::Add, p, c, n);
          Unref(p);
          break;
@@ -5221,6 +5245,35 @@ Tx::Alu(nir_alu_instr *alu)
    Define(d, r);
 }
 
+static bool
+IsSplitNegPosVec2Const(const nir_load_const_instr *lc, bool gxp_mode)
+{
+   if (gxp_mode || lc->def.num_components != 2 || lc->def.bit_size != 32)
+      return false;
+   const uint32_t u0 = lc->value[0].u32;
+   const uint32_t u1 = lc->value[1].u32;
+   if ((u0 ^ u1) != 0x80000000u ||
+       (u0 & 0x7f800000u) == 0x7f800000u ||
+       (u0 & 0x7fffffffu) == 0u)
+      return false;
+   if (list_is_empty(&lc->def.uses))
+      return false;
+   nir_foreach_use(u, &lc->def) {
+      if (nir_src_is_if(u) || nir_src_use_instr(u)->type != nir_instr_type_alu)
+         return false;
+      nir_alu_instr *fa = nir_instr_as_alu(nir_src_use_instr(u));
+      nir_alu_src *asrc = container_of(u, nir_alu_src, src);
+      const unsigned si = static_cast<unsigned>(asrc - fa->src);
+      if (fa->op != nir_op_ffma || fa->def.num_components != 2 ||
+          (fa->fp_math_ctrl & nir_fp_exact) || si > 1 ||
+          nir_src_is_const(fa->src[1 - si].src) ||
+          fa->src[1 - si].swizzle[0] != fa->src[1 - si].swizzle[1] ||
+          (asrc->swizzle[0] == asrc->swizzle[1]))
+         return false;
+   }
+   return true;
+}
+
 void
 Tx::LoadConst(nir_load_const_instr *lc)
 {
@@ -5230,6 +5283,11 @@ Tx::LoadConst(nir_load_const_instr *lc)
    unsigned words;
    bool alu_only;
 
+   if (!in_secondary && IsSplitNegPosVec2Const(lc, key->gxp_mode)) {
+      /* Defer to Tx::Alu(nir_op_ffma), which splits (-k, +k) onto the positive scalar. */
+      Define(&lc->def, Operand{});
+      return;
+   }
    LoadConstValue(lc, v);
    words = LiteralWords(v, n, bits);
    if (words) {
@@ -5509,7 +5567,8 @@ Tx::UboLoad(nir_intrinsic_instr *in)
  * past; 0 for sta32) plus the byte offset, an integer, in one IMA32
  */
 Reg
-Tx::SsboAddress(nir_intrinsic_instr *in, unsigned bi, unsigned oi, unsigned word, Operand &at)
+Tx::SsboAddress(nir_intrinsic_instr *in, unsigned bi, unsigned oi, unsigned word, Operand &at,
+                bool batch_load)
 {
    nir_const_value *b = nir_src_as_const_value(in->src[bi]);
    std::vector<Operand> tmps;
@@ -5517,7 +5576,15 @@ Tx::SsboAddress(nir_intrinsic_instr *in, unsigned bi, unsigned oi, unsigned word
    if (!b || b[0].u32 >= SGX_MAX_BLOCKS)
       Refuse("a storage block indexed at run time or out of range");
    sh->ssbo_mask |= 1u << b[0].u32;
-   FlushWait();
+   bool need_flush = !batch_load || pending_loads >= 4;
+   if (!need_flush && !pending_load_quads.empty()) {
+      const int oq = V(in->src[oi].ssa).op.quad;
+      if (oq >= 0 && std::find(pending_load_quads.begin(), pending_load_quads.end(), oq) !=
+                        pending_load_quads.end())
+         need_flush = true;
+   }
+   if (need_flush)
+      FlushWait();
    const Reg off = OffsetWord(in->src[oi], tmps);
    const Reg base = Reg::Sa(static_cast<uint8_t>(SaUbo(SGX_SA_SSBO, b[0].u32 << 2 | word)));
 
@@ -5541,7 +5608,7 @@ Tx::FenceStores()
    stores_unfenced = false;
 }
 
-/* One to four words of a storage block: one lda32 of four */
+/* One to four words of a storage block: one lda32 of four (batched up to 4 per WDF) */
 Operand
 Tx::SsboLoad(nir_intrinsic_instr *in)
 {
@@ -5551,12 +5618,15 @@ Tx::SsboLoad(nir_intrinsic_instr *in)
       Refuse("a storage load not of 32-bit words");
    if (stores_unfenced)
       FenceStores();
-   SsboAddress(in, 0, 1, 1, at);
+   SsboAddress(in, 0, 1, 1, at, true);
    r = Fresh(4);
    /* past the core's data caches, which do not see stores (the SGX hardware notes) */
    e.Lda32(r.reg, at.reg, nullptr, 0, 4, 0, true);
    Unref(at);
    wait_pending = true;
+   pending_loads++;
+   if (r.quad >= 0)
+      pending_load_quads.push_back(r.quad);
    for (unsigned c = 0; c < 4; c++)
       r.swz[c] = static_cast<Ch>(c < in->num_components ? c : 0);
    return r;
@@ -11990,7 +12060,7 @@ Tx::Run()
             uint32_t lbits[4];
             LoadConstValue(lc, lv);
             const unsigned lwords = LiteralWords(lv, lc->def.num_components, lbits);
-            if (lwords < 2)
+            if (lwords < 2 || IsSplitNegPosVec2Const(lc, key->gxp_mode))
                continue;
             const Lit *l = FindLit(lbits, lwords);
             bool alu_only = false;
