@@ -594,8 +594,8 @@ private:
    std::bitset<4 * SGX_MAX_BLOCKS> ssbo_words; /* the blocks' words read (SGX_SA_SSBO: 4 a block) */
    unsigned plan[5] = {};            /* PlaceUniforms: budget, placed, fixed, kept back, in memory */
    /* the units whose reads take four more words: a query's sizes, a 3D
-    * slice table, a second plane, an array's layers, a border colour */
-   uint32_t tex_extra[5] = {};
+    * slice table, a second plane, an array's layers, a border colour, a lod bias */
+   uint32_t tex_extra[6] = {};
    /* the size, 3D, array and border words in the draw's block of them (SGX_SA_TEX_MEM), four
     * words a unit and kind, when the samplers' words leave them no room (PlaceUniforms) */
    bool tex_mem = false;
@@ -9139,7 +9139,7 @@ Tx::Scan()
             if (tex->op == nir_texop_txs || tex->op == nir_texop_query_levels)
                tex_extra[0] |= bit;
             else if (tex->op == nir_texop_custom_border_color_agx)
-               tex_extra[4] |= bit;
+               tex_extra[(tex->backend_flags & SGX_TEX_LOD_BIAS) ? 5 : 4] |= bit;
             else if (tex->backend_flags & SGX_TEX_SLICE)
                tex_extra[1] |= bit;
             else if (kind == SGX_TEX_PLANES || kind == SGX_TEX_RAW_PLANES)
@@ -9400,7 +9400,7 @@ Tx::PlaceUniforms()
    const unsigned samplers = static_cast<unsigned>(__builtin_popcount(samplers_used));
    const unsigned blocks = static_cast<unsigned>(__builtin_popcount(ubo_blocks));
 
-   for (unsigned i = 0; i < 5; i++)
+   for (unsigned i = 0; i < 6; i++)
       extra += 4 * static_cast<unsigned>(__builtin_popcount(tex_extra[i]));
    extra += static_cast<unsigned>(ssbo_words.count());
    if (key->stage == SGX_STAGE_FRAGMENT)
@@ -9415,7 +9415,8 @@ Tx::PlaceUniforms()
    const unsigned movable = 4 * static_cast<unsigned>(__builtin_popcount(tex_extra[0]) +
                                                       __builtin_popcount(tex_extra[1]) +
                                                       __builtin_popcount(tex_extra[3]) +
-                                                      __builtin_popcount(tex_extra[4]));
+                                                      __builtin_popcount(tex_extra[4]) +
+                                                      __builtin_popcount(tex_extra[5]));
 
    if (movable && samplers * 4 + extra + blocks * 2 + sa_reserve > SGX_MAX_SA) {
       tex_mem = true;

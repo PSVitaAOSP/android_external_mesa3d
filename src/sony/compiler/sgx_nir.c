@@ -4200,9 +4200,11 @@ read_lambda(nir_builder *b, nir_tex_instr *tex, nir_def *coord, nir_def *size, u
       lambda = nir_flog2(b, nir_fmax(b, rx, ry));
       if (bi >= 0)
          lambda = nir_fadd(b, lambda, tex->src[bi].src.ssa);
-      if (has_lod_bias)
-         lambda = nir_fadd(b, lambda, tex_lod_bias(b, tex));
    }
+   /* Vulkan mipLodBias applies to both implicit (texture) and explicit (textureLod/txl)
+    * reads before [minLod, maxLod] clamping (cf. nir_lower_tex.c lower_sampler_lod_bias). */
+   if (has_lod_bias)
+      lambda = nir_fadd(b, lambda, tex_lod_bias(b, tex));
    if (lod & 0xf)
       lambda = nir_fmax(b, lambda, nir_imm_float(b, (float)(lod & 0xf)));
    if (lod >> 4)
