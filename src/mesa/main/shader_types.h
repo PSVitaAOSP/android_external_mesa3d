@@ -792,10 +792,34 @@ struct gl_opaque_uniform_index {
 };
 
 struct gl_uniform_storage {
-   struct gl_resource_name name;
-
+   /**
+    * Hot fields for leaf glUniform{1,2,3,4}f grouped contiguously at offset 0
+    * (22 B) to fit inside a single 32-byte Cortex-A9 L1 D-cache line.
+    */
+   union gl_constant_value *storage;
+   uint32_t *fast_driver_data;
    /* The context that first set any uniform values */
    struct gl_context *first_set_by;
+   /**
+    * Mask of shader stages (1 << MESA_SHADER_xxx) where this uniform is used.
+    */
+   unsigned active_shader_mask;
+   /**
+    * The 'base location' for this uniform in the uniform remap table. For
+    * arrays this is the first element in the array.
+    * for subroutines this is in shader subroutine uniform remap table.
+    */
+   unsigned remap_location;
+   /* Set to true if the uniform storage has been updated by more than one
+    * context.
+    */
+   bool unknown_src_ctx;
+   /* Non-zero (1..4) when this uniform is a non-array, non-matrix float scalar/vec
+    * with a single aligned uniform_native driver storage slot.
+    */
+   uint8_t fast_float_comps;
+
+   struct gl_resource_name name;
 
    /** Type of this uniform data stored.
     *
@@ -814,24 +838,10 @@ struct gl_uniform_storage {
    struct gl_opaque_uniform_index opaque[MESA_SHADER_MESH_STAGES];
 
    /**
-    * Mask of shader stages (1 << MESA_SHADER_xxx) where this uniform is used.
-    */
-   unsigned active_shader_mask;
-
-   /**
     * Storage used by the driver for the uniform
     */
    unsigned num_driver_storage;
    struct gl_uniform_driver_storage *driver_storage;
-
-   /**
-    * Storage used by Mesa for the uniform
-    *
-    * This form of the uniform is used by Mesa's implementation of \c
-    * glGetUniform.  It can also be used by drivers to obtain the value of the
-    * uniform if the \c ::driver_storage interface is not used.
-    */
-   union gl_constant_value *storage;
 
    /** Fields for GL_ARB_uniform_buffer_object
     * @{
@@ -883,30 +893,12 @@ struct gl_uniform_storage {
     */
    bool is_shader_storage;
 
-   /* Set to true if the uniform storage has been updated by more than one
-    * context.
-    */
-   bool unknown_src_ctx;
-
-   /* Non-zero (1..4) when this uniform is a non-array, non-matrix float scalar/vec
-    * with a single aligned uniform_native driver storage slot.
-    */
-   uint8_t fast_float_comps;
-   uint32_t *fast_driver_data;
-
    /**
     * Index within gl_shader_program::AtomicBuffers[] of the atomic
     * counter buffer this uniform is stored in, or -1 if this is not
     * an atomic counter.
     */
    int atomic_buffer_index;
-
-   /**
-    * The 'base location' for this uniform in the uniform remap table. For
-    * arrays this is the first element in the array.
-    * for subroutines this is in shader subroutine uniform remap table.
-    */
-   unsigned remap_location;
 
    /**
     * The number of compatible subroutines with this subroutine uniform.

@@ -587,13 +587,14 @@ texture_state(struct psp2sgx_context *ctx, struct psp2sgx_job *job, unsigned sta
 {
    struct pipe_sampler_view *view = unit < SGX_MAX_SAMPLERS ? ctx->views[stage][unit] : NULL;
 
-   memset(words, 0, 4 * sizeof(*words));
    if (!view || !view->texture) {
+      memset(words, 0, 4 * sizeof(*words));
       mesa_loge_once("psp2sgx: texture unit %u read with nothing bound", unit);
       return false;
    }
    if (!psp2sgx_texture_words(view, fetch ? ctx->fetch_sampler : ctx->samplers[stage][unit],
                               words)) {
+      memset(words, 0, 4 * sizeof(*words));
       mesa_loge_once("psp2sgx: texture unit %u: format %s or layout not supported", unit,
                      util_format_short_name(view->format));
       return false;
@@ -762,19 +763,19 @@ copy_sa_span(uint32_t *dst, const uint32_t *src, unsigned len)
    }
 }
 
-static uint32_t
-build_sa_images(struct psp2sgx_context *ctx, struct psp2sgx_job *job,
-                const struct sgx_shader *sh, unsigned stage, const struct psp2sgx_draw *d,
-                uint32_t index_address, bool *sa_fresh)
+static uint32_t __attribute__((noinline))
+build_sa_images_slow(struct psp2sgx_context *ctx, struct psp2sgx_job *job,
+                     const struct sgx_shader *sh, unsigned stage,
+                     const struct psp2sgx_draw *d, uint32_t index_address,
+                     bool *sa_fresh)
 {
    const struct psp2sgx_constbuf cb = ctx->constbuf[stage][0];
    const unsigned words = (sh->image_slot + 2 * sh->num_images) * 4;
-   uint32_t *u, va;
-
    uint32_t stack_u[64];
+   uint32_t *u, va;
    bool heap_u = false;
-   if (!sh->num_images)
-      return build_sa(ctx, job, sh, stage, d, index_address, sa_fresh);
+
+   *sa_fresh = false;
    assert(sh->num_images <= (stage ? SGX_MAX_IMAGES : SGX_MAX_VS_IMAGES));
    if (words <= ARRAY_SIZE(stack_u)) {
       u = stack_u;
@@ -812,21 +813,38 @@ build_sa_images(struct psp2sgx_context *ctx, struct psp2sgx_job *job,
    return va;
 }
 
+static inline uint32_t
+build_sa_images(struct psp2sgx_context *ctx, struct psp2sgx_job *job,
+                const struct sgx_shader *sh, unsigned stage, const struct psp2sgx_draw *d,
+                uint32_t index_address, bool *sa_fresh)
+{
+   if (likely(!sh->num_images))
+      return build_sa(ctx, job, sh, stage, d, index_address, sa_fresh);
+   return build_sa_images_slow(ctx, job, sh, stage, d, index_address, sa_fresh);
+}
+
 /* The secondary attribute image of a program, in the job's data arena */
 static uint32_t
 build_sa(struct psp2sgx_context *ctx, struct psp2sgx_job *job,
          const struct sgx_shader *sh, unsigned stage, const struct psp2sgx_draw *d,
          uint32_t index_address, bool *sa_fresh)
 {
+   *sa_fresh = false;
+   if (!sh->num_sa)
+      return 0;
+   const bool can_dedup = stage < 2 && sh->num_sa <= 128 && !sh->num_mem_tex;
+   const bool per_draw = (stage == 0 && d->vs && d->vs->sa_per_draw) ||
+                         (stage == 1 && d->fs && d->fs->sa_per_draw);
+   if (can_dedup && !per_draw && !ctx->dirty_sa[stage] && !sh->num_images &&
+       job->last_sa_va[stage] && job->last_sa_sh[stage] == sh &&
+       job->last_sa_len[stage] == sh->num_sa)
+      return job->last_sa_va[stage];
    const struct psp2sgx_constbuf *cb = &ctx->constbuf[stage][0];
    const float *consts = NULL;
    unsigned num_consts = 0;
    uint32_t va, uniforms_va, literals_va, texmem_va = 0, *img, *texmem = NULL;
    unsigned i;
 
-   *sa_fresh = false;
-   if (!sh->num_sa)
-      return 0;
    if (cb->user) {
       consts = (const float *)((const char *)cb->user + cb->offset);
       num_consts = cb->size / 4;
@@ -839,17 +857,10 @@ build_sa(struct psp2sgx_context *ctx, struct psp2sgx_job *job,
          num_consts = cb->size / 4;
       }
    }
-   const bool can_dedup = stage < 2 && sh->num_sa <= 128 && !sh->num_mem_tex;
    const bool fast_dyn = can_dedup && sh->sa_dyn_idx && sh->sa_template;
    const bool reuse_lit = fast_dyn && job->last_sa_sh[stage] == sh &&
                           job->last_sa_len[stage] == sh->num_sa &&
                           job->last_sa_va[stage] != 0;
-   const bool per_draw = (stage == 0 && d->vs && d->vs->sa_per_draw) ||
-                         (stage == 1 && d->fs && d->fs->sa_per_draw);
-   if (can_dedup && !per_draw && !ctx->dirty_sa[stage] && !sh->num_images &&
-       job->last_sa_va[stage] && job->last_sa_sh[stage] == sh &&
-       job->last_sa_len[stage] == sh->num_sa)
-      return job->last_sa_va[stage];
    uint32_t img_buf[128] __attribute__((aligned(16)));
    bool same = can_dedup && job->last_sa_va[stage] &&
                job->last_sa_len[stage] == sh->num_sa &&
@@ -3048,13 +3059,12 @@ draw_single(struct psp2sgx_context *ctx, const struct pipe_draw_info *info,
    /* transform feedback of lists (strips and fans converted, draw_vbo): each vertex has
     * its place, an indexed draw's corners listed in order; the draw keeps the whole
     * primitives only */
-   const bool xfb = ctx->num_so_targets && ctx->vs->xfb_buffers;
-   const unsigned vpp = info->mode == MESA_PRIM_POINTS ? 1 :
-                        info->mode == MESA_PRIM_LINES ? 2 :
-                        info->mode == MESA_PRIM_TRIANGLES ? 3 : 0;
+   const bool xfb = (ctx->draw_slow_flags & PSP2SGX_SLOW_XFB) != 0;
+   unsigned vpp = 0;
+
    /* a dispatch's draws are no primitives a query counts, nor an indirect draw's (ES 3.1
     * has no query that would) */
-   if (!ctx->dispatching && !indirect && ctx->prims_query[1]) {
+   if (unlikely(!ctx->dispatching && !indirect && ctx->prims_query[1])) {
       uint64_t prims = (uint64_t)u_prims_for_vertices(info->mode, draw->count) *
                        info->instance_count;
 
@@ -3067,23 +3077,28 @@ draw_single(struct psp2sgx_context *ctx, const struct pipe_draw_info *info,
     * viewport (key vs.xfb_discard), as transform feedback's */
    const bool stores = ctx->vs->writes_memory || (gs && gs->writes_memory);
 
-   if (ctx->rasterizer->base.rasterizer_discard && !xfb && !ctx->xfb_stores && !stores)
+   if (unlikely(ctx->rasterizer->base.rasterizer_discard && !xfb && !ctx->xfb_stores && !stores))
       return;
    /* points whose program writes no size have none (ES 3.2 13.3.1: undefined): drawn
     * nowhere, as Sony's GLES2 driver has them (drawvarray.c). Drawn at whatever the TA found,
     * dEQP's primitive_restart points cases drew each split draw at another size */
-   if (info->mode == MESA_PRIM_POINTS && !xfb && !ctx->xfb_stores && !ctx->dispatching &&
-       !ctx->gs && !ctx->tes && !ctx->vs->writes_psiz && !ctx->vs->writes_memory)
+   if (unlikely(info->mode == MESA_PRIM_POINTS && !xfb && !ctx->xfb_stores &&
+                !ctx->dispatching && !ctx->gs && !ctx->tes &&
+                !ctx->vs->writes_psiz && !ctx->vs->writes_memory))
       return;
    /* a target a tessellated draw filled: its bytes counted on the GPU, waited for */
-   if (xfb)
+   if (unlikely(xfb)) {
+      vpp = info->mode == MESA_PRIM_POINTS ? 1 :
+            info->mode == MESA_PRIM_LINES ? 2 :
+            info->mode == MESA_PRIM_TRIANGLES ? 3 : 0;
       u_foreach_bit(b, ctx->vs->xfb_buffers)
          if (b < ctx->num_so_targets && ctx->so_targets[b])
             psp2sgx_so_filled((struct psp2sgx_so_target *)ctx->so_targets[b]);
-   if (xfb && (!vpp || indirect)) {
-      mesa_loge_once("psp2sgx: transform feedback of an indirect draw or of mode %u",
-                     info->mode);
-      return;
+      if (!vpp || indirect) {
+         mesa_loge_once("psp2sgx: transform feedback of an indirect draw or of mode %u",
+                        info->mode);
+         return;
+      }
    }
 
    d.gs_prims = 0;
@@ -3408,9 +3423,13 @@ draw_single(struct psp2sgx_context *ctx, const struct pipe_draw_info *info,
       job->zs_used = job->zs_store = true;
    if (d.raster->depth_write || d.raster->stencil)
       job->zs_written = true;
-   if (!ctx->dispatching && psp2sgx_query_vis_slot(ctx) >= 0) {
-      d.vis = (uint16_t)(psp2sgx_query_vis_slot(ctx) + 1);
-      psp2sgx_job_add_bo(job, ctx->vis_bo, true);
+   if (unlikely(!ctx->dispatching && ctx->vis_query && !ctx->queries_off)) {
+      const int vis_slot = psp2sgx_query_vis_slot(ctx);
+
+      if (vis_slot >= 0) {
+         d.vis = (uint16_t)(vis_slot + 1);
+         psp2sgx_job_add_bo(job, ctx->vis_bo, true);
+      }
    }
    if (job->ta_wait_3d_img &&
        (ctx->dispatching || ctx->gs || ctx->tcs || ctx->tes ||
