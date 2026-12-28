@@ -347,6 +347,28 @@ struct psp2sgx_context {
    unsigned dispatched;         /* dispatch draws that went into jobs */
    unsigned sample_mask;
    uint32_t dirty;
+   bool zs_has_stencil;
+   bool clip_dirty, raster_dirty;
+   bool cached_clip_scissor;
+   uint16_t cached_clip_r[4];
+   uint32_t cached_clip_w, cached_clip_h;
+   struct {
+      bool valid;
+      uint32_t w, h;
+      bool cull_front, cull_back, front_ccw;
+      uint8_t tri_obj;
+      bool depth_test, depth_write;
+      uint8_t depth_func;
+      bool scissor;
+      uint16_t scissor_minx, scissor_miny, scissor_maxx, scissor_maxy;
+      float viewport_scale[3], viewport_translate[3];
+      bool stencil;
+      uint32_t stencil_c[2];
+      uint8_t stencil_ref[2];
+   } cached_raster;
+   bool last_link_valid;
+   struct psp2sgx_variant *last_link_vs, *last_link_fs;
+   uint8_t last_link_map[SGX_MAX_VARYINGS];
    struct psp2sgx_program *cached_vs_prog, *cached_fs_prog;
    struct psp2sgx_variant *cached_vs_variant, *cached_fs_variant;
 

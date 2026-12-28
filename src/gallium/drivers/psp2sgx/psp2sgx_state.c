@@ -308,7 +308,9 @@ linear_words(struct psp2sgx_resource *rsc, unsigned level, unsigned layer,
  * (faces touching); any other value leaves each face its whole chain to
  * 1x1 (docs/sgx/textures.md: whatever the clamp; the PowerVR driver writes
  * 0 and 13 to mipmapped cubes alike), so it is the highest level sampled,
- * `levels` - 1, up to 14.  A base level above 0 is refused.
+ * `levels` - 1, up to 14.  A base level above 0 is refused (shifting
+ * LODMIN/MIPMAPCLAMP with level 0's address hangs SGX543 on base_level and
+ * generate.rgba5551).
  */
 static bool
 cube_words(struct psp2sgx_resource *rsc, const struct psp2sgx_texture_format *fmt,
@@ -526,6 +528,7 @@ bind_zsa_state(struct pipe_context *pctx, void *hwcso)
 
    ctx->zsa = hwcso;
    ctx->dirty |= PSP2SGX_DIRTY_ZSA;
+   ctx->raster_dirty = true;
 }
 
 static void *
@@ -547,6 +550,8 @@ bind_rasterizer_state(struct pipe_context *pctx, void *hwcso)
 
    ctx->rasterizer = hwcso;
    ctx->dirty |= PSP2SGX_DIRTY_RASTERIZER;
+   ctx->raster_dirty = true;
+   ctx->clip_dirty = true;
 }
 
 /* ---- vertex input ---- */
@@ -648,7 +653,11 @@ set_framebuffer_state(struct pipe_context *pctx,
    /* a draw or clear over the layers keeps its layer across the passes' own framebuffers */
    if (!ctx->layer_held || ctx->fb_layer >= ctx->fb_layers)
       ctx->fb_layer = 0;
+   ctx->zs_has_stencil = fb->zsbuf.texture &&
+                         util_format_has_stencil(util_format_description(fb->zsbuf.format));
    ctx->dirty |= PSP2SGX_DIRTY_FRAMEBUFFER | PSP2SGX_DIRTY_PROGRAM;
+   ctx->raster_dirty = true;
+   ctx->clip_dirty = true;
 }
 
 void
@@ -659,6 +668,8 @@ psp2sgx_set_fb_layer(struct psp2sgx_context *ctx, unsigned layer)
    psp2sgx_flush(ctx, NULL);
    ctx->fb_layer = layer;
    ctx->dirty |= PSP2SGX_DIRTY_FRAMEBUFFER;
+   ctx->raster_dirty = true;
+   ctx->clip_dirty = true;
 }
 
 static void
@@ -673,6 +684,8 @@ set_viewport_states(struct pipe_context *pctx, unsigned start, unsigned num,
    ctx->viewport_rect[2] = lroundf(vp->translate[0] + fabsf(vp->scale[0]));
    ctx->viewport_rect[3] = lroundf(vp->translate[1] + fabsf(vp->scale[1]));
    ctx->dirty |= PSP2SGX_DIRTY_VIEWPORT;
+   ctx->raster_dirty = true;
+   ctx->clip_dirty = true;
 }
 
 static void
@@ -683,6 +696,8 @@ set_scissor_states(struct pipe_context *pctx, unsigned start, unsigned num,
 
    ctx->scissor = *s;
    ctx->dirty |= PSP2SGX_DIRTY_SCISSOR;
+   ctx->raster_dirty = true;
+   ctx->clip_dirty = true;
 }
 
 static void
@@ -702,6 +717,7 @@ set_stencil_ref(struct pipe_context *pctx, const struct pipe_stencil_ref r)
 
    ctx->stencil_ref = r;
    ctx->dirty |= PSP2SGX_DIRTY_ZSA;
+   ctx->raster_dirty = true;
 }
 
 /* the vertices of a patch (sgx_nir_tess.c) */

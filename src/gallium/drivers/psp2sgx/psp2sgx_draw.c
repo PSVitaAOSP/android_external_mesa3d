@@ -824,6 +824,46 @@ build_sa(struct psp2sgx_context *ctx, struct psp2sgx_job *job,
       if (!img)
          return 0;
    }
+   if (fast_dyn && sh->sa_dyn_all_uniform) {
+      if (reuse_lit) {
+         const uint32_t *prev = job->last_sa_img[stage];
+
+         for (unsigned iter = 0; iter < sh->num_sa_dyn; iter++) {
+            i = sh->sa_dyn_idx[iter];
+            const unsigned slot = sh->sa[i].value;
+            uint32_t val = 0;
+
+            if (slot < num_consts)
+               memcpy(&val, &consts[slot], 4);
+            if (val != prev[i]) {
+               same = false;
+               memcpy(img_buf, prev, sh->num_sa * 4);
+               img_buf[i] = val;
+               for (iter++; iter < sh->num_sa_dyn; iter++) {
+                  const unsigned j = sh->sa_dyn_idx[iter];
+                  const unsigned s = sh->sa[j].value;
+                  uint32_t v2 = 0;
+
+                  if (s < num_consts)
+                     memcpy(&v2, &consts[s], 4);
+                  img_buf[j] = v2;
+               }
+               break;
+            }
+         }
+      } else {
+         for (unsigned iter = 0; iter < sh->num_sa_dyn; iter++) {
+            i = sh->sa_dyn_idx[iter];
+            const unsigned slot = sh->sa[i].value;
+            uint32_t val = 0;
+
+            if (slot < num_consts)
+               memcpy(&val, &consts[slot], 4);
+            img_buf[i] = val;
+         }
+      }
+      goto finish_sa;
+   }
    if (sh->num_mem_tex) {
       texmem = psp2sgx_job_alloc(job, false, sh->num_mem_tex * 4, 16, &texmem_va);
       if (!texmem)
@@ -1322,6 +1362,7 @@ build_sa(struct psp2sgx_context *ctx, struct psp2sgx_job *job,
             same = false;
       }
    }
+finish_sa:
    if (can_dedup) {
       if (same) {
          job->last_sa_sh[stage] = sh;
@@ -1522,11 +1563,17 @@ prepare_fetch(struct psp2sgx_context *ctx, struct psp2sgx_job *job,
 }
 
 static bool
-link_varyings(struct psp2sgx_draw *d)
+link_varyings(struct psp2sgx_context *ctx, struct psp2sgx_draw *d)
 {
    const struct sgx_shader *vs = d->vs->shader, *fs = d->fs->shader;
    unsigned k, j;
 
+   if (ctx && ctx->last_link_valid &&
+       ctx->last_link_vs == d->vs && ctx->last_link_fs == d->fs) {
+      if (fs->num_varyings)
+         memcpy(d->fs_link, ctx->last_link_map, fs->num_varyings);
+      return true;
+   }
    for (k = 0; k < fs->num_varyings; k++) {
       if (fs->varyings[k].slot == VARYING_SLOT_POS) {
          d->fs_link[k] = PSP2SGX_LINK_POSITION;
@@ -1554,6 +1601,13 @@ link_varyings(struct psp2sgx_draw *d)
       }
       d->fs_link[k] = (uint8_t)j;
    }
+   if (ctx) {
+      ctx->last_link_vs = d->vs;
+      ctx->last_link_fs = d->fs;
+      if (fs->num_varyings)
+         memcpy(ctx->last_link_map, d->fs_link, fs->num_varyings);
+      ctx->last_link_valid = true;
+   }
    return true;
 }
 
@@ -1564,8 +1618,13 @@ link_varyings(struct psp2sgx_draw *d)
  * Returns whether it is smaller than the target.
  */
 static bool
-clip_rect(const struct psp2sgx_context *ctx, const struct psp2sgx_job *job, uint16_t r[4])
+clip_rect(struct psp2sgx_context *ctx, const struct psp2sgx_job *job, uint16_t r[4])
 {
+   if (!ctx->clip_dirty && ctx->cached_clip_w == job->width &&
+       ctx->cached_clip_h == job->height) {
+      memcpy(r, ctx->cached_clip_r, sizeof(ctx->cached_clip_r));
+      return ctx->cached_clip_scissor;
+   }
    const struct pipe_scissor_state *s = &ctx->scissor;
    long x0 = ctx->viewport_rect[0], y0 = ctx->viewport_rect[1];
    long x1 = ctx->viewport_rect[2], y1 = ctx->viewport_rect[3];
@@ -1590,7 +1649,13 @@ clip_rect(const struct psp2sgx_context *ctx, const struct psp2sgx_job *job, uint
    r[1] = (uint16_t)y0;
    r[2] = (uint16_t)x1;
    r[3] = (uint16_t)y1;
-   return x0 || y0 || x1 != (long)job->width || y1 != (long)job->height;
+   const bool partial = x0 || y0 || x1 != (long)job->width || y1 != (long)job->height;
+   memcpy(ctx->cached_clip_r, r, sizeof(ctx->cached_clip_r));
+   ctx->cached_clip_w = job->width;
+   ctx->cached_clip_h = job->height;
+   ctx->cached_clip_scissor = partial;
+   ctx->clip_dirty = false;
+   return partial;
 }
 
 /* ISP C's operations, in libgxm's order (the SGX hardware notes) */
@@ -1608,6 +1673,35 @@ stencil_op(unsigned op)
 static void
 raster_state(struct psp2sgx_context *ctx, struct psp2sgx_draw *d)
 {
+   struct psp2sgx_job *job = ctx->job;
+
+   if (!ctx->raster_dirty && ctx->cached_raster.valid &&
+       ctx->cached_raster.w == job->width && ctx->cached_raster.h == job->height) {
+      d->front_ccw = ctx->cached_raster.front_ccw;
+      d->tri_obj = ctx->cached_raster.tri_obj;
+      d->cull_front = ctx->cached_raster.cull_front;
+      d->cull_back = ctx->cached_raster.cull_back;
+      d->depth_test = ctx->cached_raster.depth_test;
+      d->depth_write = ctx->cached_raster.depth_write;
+      d->depth_func = ctx->cached_raster.depth_func;
+      d->scissor = ctx->cached_raster.scissor;
+      d->scissor_minx = ctx->cached_raster.scissor_minx;
+      d->scissor_miny = ctx->cached_raster.scissor_miny;
+      d->scissor_maxx = ctx->cached_raster.scissor_maxx;
+      d->scissor_maxy = ctx->cached_raster.scissor_maxy;
+      memcpy(d->viewport_scale, ctx->cached_raster.viewport_scale,
+             sizeof(d->viewport_scale));
+      memcpy(d->viewport_translate, ctx->cached_raster.viewport_translate,
+             sizeof(d->viewport_translate));
+      d->stencil = ctx->cached_raster.stencil;
+      if (d->stencil) {
+         d->stencil_c[0] = ctx->cached_raster.stencil_c[0];
+         d->stencil_c[1] = ctx->cached_raster.stencil_c[1];
+         d->stencil_ref[0] = ctx->cached_raster.stencil_ref[0];
+         d->stencil_ref[1] = ctx->cached_raster.stencil_ref[1];
+      }
+      return;
+   }
    const struct pipe_rasterizer_state *rs = &ctx->rasterizer->base;
    const struct pipe_depth_stencil_alpha_state *zsa = ctx->zsa;
    unsigned i;
@@ -1625,7 +1719,7 @@ raster_state(struct psp2sgx_context *ctx, struct psp2sgx_draw *d)
       uint16_t r[4];
 
       /* region clip on the clip rectangle's tiles (scissor_mask the rest) */
-      d->scissor = clip_rect(ctx, ctx->job, r);
+      d->scissor = clip_rect(ctx, job, r);
       d->scissor_minx = r[0];
       d->scissor_miny = r[1];
       d->scissor_maxx = r[2];
@@ -1635,8 +1729,7 @@ raster_state(struct psp2sgx_context *ctx, struct psp2sgx_draw *d)
       d->viewport_scale[i] = ctx->viewport.scale[i];
       d->viewport_translate[i] = ctx->viewport.translate[i];
    }
-   d->stencil = zsa && zsa->stencil[0].enabled && ctx->framebuffer.zsbuf.texture &&
-                util_format_has_stencil(util_format_description(ctx->framebuffer.zsbuf.format));
+   d->stencil = zsa && zsa->stencil[0].enabled && ctx->zs_has_stencil;
    if (d->stencil) {
       /* GL's back faces are the hardware's back words when culling them
        * takes cull mode 2 (psp2sgx_render.c cull_mode), the front words
@@ -1653,6 +1746,33 @@ raster_state(struct psp2sgx_context *ctx, struct psp2sgx_draw *d)
          d->stencil_ref[i] = ctx->stencil_ref.ref_value[face];
       }
    }
+   ctx->cached_raster.valid = true;
+   ctx->cached_raster.w = job->width;
+   ctx->cached_raster.h = job->height;
+   ctx->cached_raster.front_ccw = d->front_ccw;
+   ctx->cached_raster.tri_obj = d->tri_obj;
+   ctx->cached_raster.cull_front = d->cull_front;
+   ctx->cached_raster.cull_back = d->cull_back;
+   ctx->cached_raster.depth_test = d->depth_test;
+   ctx->cached_raster.depth_write = d->depth_write;
+   ctx->cached_raster.depth_func = d->depth_func;
+   ctx->cached_raster.scissor = d->scissor;
+   ctx->cached_raster.scissor_minx = d->scissor_minx;
+   ctx->cached_raster.scissor_miny = d->scissor_miny;
+   ctx->cached_raster.scissor_maxx = d->scissor_maxx;
+   ctx->cached_raster.scissor_maxy = d->scissor_maxy;
+   memcpy(ctx->cached_raster.viewport_scale, d->viewport_scale,
+          sizeof(d->viewport_scale));
+   memcpy(ctx->cached_raster.viewport_translate, d->viewport_translate,
+          sizeof(d->viewport_translate));
+   ctx->cached_raster.stencil = d->stencil;
+   if (d->stencil) {
+      ctx->cached_raster.stencil_c[0] = d->stencil_c[0];
+      ctx->cached_raster.stencil_c[1] = d->stencil_c[1];
+      ctx->cached_raster.stencil_ref[0] = d->stencil_ref[0];
+      ctx->cached_raster.stencil_ref[1] = d->stencil_ref[1];
+   }
+   ctx->raster_dirty = false;
 }
 
 /*
@@ -1680,7 +1800,7 @@ mask_draw(struct psp2sgx_context *ctx, struct psp2sgx_job *job, uint8_t op,
    key.stage = SGX_STAGE_FRAGMENT;
    key.fs.color_fmt = SGX_COLOR_U8888;
    d.fs = psp2sgx_get_variant(ctx, (struct psp2sgx_program *)ctx->mask_fs, &key);
-   if (!d.vs || !d.vs->shader || !d.fs || !d.fs->shader || !link_varyings(&d))
+   if (!d.vs || !d.vs->shader || !d.fs || !d.fs->shader || !link_varyings(NULL, &d))
       return false;
    v = psp2sgx_job_alloc(job, false, n * 6 * 2 * 4, 16, &va);
    idx = psp2sgx_job_alloc(job, false, n * 6 * 2, 16, &iva);
@@ -2871,7 +2991,7 @@ draw_single(struct psp2sgx_context *ctx, const struct pipe_draw_info *info,
    ctx->dirty &= ~(vs_key_dirty | fs_key_dirty);
    if (!d.vs || !d.vs->shader || !d.fs || !d.fs->shader)
       return;           /* reported when the variant failed to compile */
-   if (!link_varyings(&d))
+   if (!link_varyings(ctx, &d))
       return;           /* reported there */
 
    /* the depth-stencil buffer the pending render wrote, sampled (a Vulkan input attachment
@@ -3141,6 +3261,7 @@ clear(struct pipe_context *pctx, unsigned buffers, uint32_t color_clear_mask,
       if (!psp2sgx_get_job(ctx))
          return;
       ctx->clear_rect = scissor;
+      ctx->clip_dirty = ctx->raster_dirty = true;
       if (colours)
          clear_quad(ctx, colours, color);
       if (zs) {
@@ -3149,6 +3270,7 @@ clear(struct pipe_context *pctx, unsigned buffers, uint32_t color_clear_mask,
                             1, zs, color, depth, stencil, false);
       }
       ctx->clear_rect = NULL;
+      ctx->clip_dirty = ctx->raster_dirty = true;
       return;
    }
 

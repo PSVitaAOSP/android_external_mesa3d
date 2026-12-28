@@ -52,6 +52,7 @@
 #include "st_draw.h"
 #include "st_extensions.h"
 #include "st_gen_mipmap.h"
+#include "st_glsl_to_nir.h"
 #include "st_pbo.h"
 #include "st_program.h"
 #include "st_sampler_view.h"
@@ -765,6 +766,7 @@ st_init_driver_functions(struct pipe_screen *screen,
       st_serialise_nir_program_binary;
    functions->ProgramBinaryDeserializeDriverBlob =
       st_deserialise_nir_program;
+   functions->LinkShader = st_call_link_shader;
 }
 
 

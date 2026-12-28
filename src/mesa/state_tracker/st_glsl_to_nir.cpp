@@ -22,6 +22,7 @@
  */
 
 #include "st_nir.h"
+#include "st_glsl_to_nir.h"
 
 #include "pipe/p_defines.h"
 #include "pipe/p_screen.h"
@@ -434,7 +435,7 @@ st_nir_lower_wpos_ytransform(struct nir_shader *nir,
    return progress;
 }
 
-static void
+void
 st_call_link_shader(struct gl_context *ctx,
                     struct gl_shader_program *shader_program)
 {

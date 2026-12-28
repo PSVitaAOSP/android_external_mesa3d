@@ -7489,6 +7489,13 @@ Tx::Tex(nir_tex_instr *tex)
       }
       if (need_flush)
          FlushWait();
+      const bool nolod_cube =
+         key->stage == SGX_STAGE_FRAGMENT && tex->texture_index < SGX_MAX_SAMPLERS &&
+         (key->fs.nolod_tex_mask & (1u << tex->texture_index)) && tex->op == nir_texop_tex;
+      const bool cube_mip_nearest =
+         key->stage == SGX_STAGE_FRAGMENT && !replace && !nolod_cube &&
+         tex->op == nir_texop_tex && tex->texture_index < SGX_MAX_SAMPLERS &&
+         (key->tex.mip_nearest & (1u << tex->texture_index));
       Operand copy = Fresh(3), level;
 
       StoreOperand(copy.reg, 0x7, coord);
@@ -7496,16 +7503,22 @@ Tx::Tex(nir_tex_instr *tex)
          level = BiasLevel(tex);
       else if (replace)
          level = ExplicitLevel(tex);
+      else if (cube_mip_nearest) {
+         /* Strictly below 0.5 (127/256, exact in f16/f32) so GL ES 3.0's
+          * ceil(lod + 0.5) - 1 ties stay on the lower level (e.g. Level 3 stays 3). */
+         const float half = 0.49609375f;
+
+         level = Fresh(1, true);
+         StoreOperand(level.reg, 0x1, ConstVec(&half, 1));
+      }
       r = Fresh(4);
       if (replace) {
          e.SampleCubeLod(r.reg, copy.reg, static_cast<uint8_t>(SaSampler(tex->texture_index, tex->backend_flags & SGX_TEX_FETCH)),
                          level.reg, 0, fconv);
       } else {
-         const bool nolod_cube =
-            key->stage == SGX_STAGE_FRAGMENT && tex->texture_index < SGX_MAX_SAMPLERS &&
-            (key->fs.nolod_tex_mask & (1u << tex->texture_index)) && tex->op == nir_texop_tex;
          e.SampleCube(r.reg, copy.reg, static_cast<uint8_t>(SaSampler(tex->texture_index, tex->backend_flags & SGX_TEX_FETCH)), 0,
-                      tex->op == nir_texop_txb ? &level.reg : nullptr, fconv, nolod_cube);
+                      (tex->op == nir_texop_txb || cube_mip_nearest) ? &level.reg : nullptr,
+                      fconv, nolod_cube);
       }
       wait_pending = true;
       if (r.quad >= 0) {
@@ -7515,7 +7528,7 @@ Tx::Tex(nir_tex_instr *tex)
       } else {
          wait_has_other = true;
       }
-      if (tex->op == nir_texop_txb || replace)
+      if (tex->op == nir_texop_txb || cube_mip_nearest || replace)
          Unref(level);
       /* the coordinate's own reference stays its value's (Value takes none) */
       Unref(copy);
@@ -13639,15 +13652,20 @@ sgx_shader_init_sa_dyn(struct sgx_shader *sh)
       return;
    }
    uint16_t n = 0;
+   bool all_uniform = true;
    for (unsigned i = 0; i < sh->num_sa; i++) {
-      if (sh->sa[i].kind == SGX_SA_LITERAL)
+      if (sh->sa[i].kind == SGX_SA_LITERAL) {
          tmpl[i] = sh->sa[i].value;
-      else
+      } else {
+         if (sh->sa[i].kind != SGX_SA_UNIFORM)
+            all_uniform = false;
          dyn[n++] = static_cast<uint8_t>(i);
+      }
    }
    sh->sa_dyn_idx = dyn;
    sh->sa_template = tmpl;
    sh->num_sa_dyn = n;
+   sh->sa_dyn_all_uniform = all_uniform;
 }
 
 /* One `or dst, src1, src2` word for hand-built programs (psp2sgx_render.c's end-of-tile

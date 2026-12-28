@@ -231,6 +231,9 @@ struct dd_function_table {
    void (*ProgramBinaryDeserializeDriverBlob)(struct gl_context *ctx,
                                               struct gl_shader_program *shProg,
                                               struct gl_program *prog);
+
+   void (*LinkShader)(struct gl_context *ctx,
+                      struct gl_shader_program *shProg);
    /*@}*/
 
    /**

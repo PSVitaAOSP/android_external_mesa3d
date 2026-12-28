@@ -31,6 +31,10 @@ extern "C" {
 void
 st_link_shader(struct gl_context *ctx, struct gl_shader_program *prog);
 
+void
+st_call_link_shader(struct gl_context *ctx,
+                    struct gl_shader_program *shader_program);
+
 #ifdef __cplusplus
 }
 #endif

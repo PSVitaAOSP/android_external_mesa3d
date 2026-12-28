@@ -95,12 +95,17 @@ void
 pds_write(const struct pds_builder *b, void *dst)
 {
    uint32_t *out = dst;
-   unsigned units = pds_units(b), n;
+   unsigned units = pds_units(b);
+   const unsigned len0 = b->ds_len[0], len1 = b->ds_len[1];
 
    /* each word once: the program is in the GPU's memory */
-   for (n = 0; n < units * 2; n++) {
-      out[(n / 2) * 4 + n % 2] = n < b->ds_len[0] ? b->ds[0][n] : 0;
-      out[(n / 2) * 4 + 2 + n % 2] = n < b->ds_len[1] ? b->ds[1][n] : 0;
+   for (unsigned u = 0; u < units; u++, out += 4) {
+      unsigned n = u * 2;
+
+      out[0] = n < len0 ? b->ds[0][n] : 0;
+      out[1] = n + 1 < len0 ? b->ds[0][n + 1] : 0;
+      out[2] = n < len1 ? b->ds[1][n] : 0;
+      out[3] = n + 1 < len1 ? b->ds[1][n + 1] : 0;
    }
-   memcpy(out + units * 4, b->code, b->code_len * 4);
+   memcpy(out, b->code, b->code_len * 4);
 }

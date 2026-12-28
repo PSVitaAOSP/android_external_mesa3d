@@ -430,6 +430,7 @@ delete_program(struct pipe_context *pctx, void *hwcso)
       ctx->cached_fs_prog = NULL;
       ctx->cached_fs_variant = NULL;
    }
+   ctx->last_link_valid = false;
 
    /* the code's chunk goes when nothing in it lives; jobs in flight that
     * run it hold its BO (psp2sgx_job_draw) */
@@ -596,7 +597,7 @@ dump_variant(const struct psp2sgx_program *prog, const struct nir_shader *nir,
 
 /* A compiled variant's flat form: everything the draws and the upload read,
  * without the debug listing. Bump the version when the layout changes. */
-#define SHADER_CACHE_VERSION 37
+#define SHADER_CACHE_VERSION 38
 
 static void
 shader_serialize(struct blob *b, const struct sgx_shader *sh)

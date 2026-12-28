@@ -586,19 +586,38 @@ static uint32_t
 secondary_pds(struct psp2sgx_job *job, uint32_t sa, unsigned count,
               uint32_t doutu0_val, uint32_t doutu1_val, unsigned *units)
 {
-   struct pds_builder b;
-   unsigned dma = 0, kick;
+   uint32_t va;
+   uint32_t *out;
 
-   pds_init(&b);
-   if (count)
-      dma = pds_pair(&b, 0, sa, pds_doutd1(0, count));
-   kick = pds_pair(&b, 0, doutu0_val, doutu1_val);
-   pds_word(&b, 1, 0);                  /* DOUTU word 2 */
-   if (count)
-      pds_emit(&b, pds_doutd(dma));
-   pds_emit(&b, pds_doutu(kick, 0));
-   pds_emit(&b, PDS_HALT);
-   return put_pds(job, &b, 16, units);
+   if (count) {
+      out = psp2sgx_job_alloc(job, true, 2 * PDS_UNIT_BYTES + 3 * 4, 16, &va);
+      if (!out)
+         return 0;
+      out[0] = sa;
+      out[1] = pds_doutd1(0, count);
+      out[2] = 0;
+      out[3] = 0;
+      out[4] = doutu0_val;
+      out[5] = doutu1_val;
+      out[6] = 0;
+      out[7] = 0;
+      out[8] = pds_doutd(0);
+      out[9] = pds_doutu(1, 0);
+      out[10] = PDS_HALT;
+      *units = 2;
+      return va;
+   }
+   out = psp2sgx_job_alloc(job, true, PDS_UNIT_BYTES + 2 * 4, 16, &va);
+   if (!out)
+      return 0;
+   out[0] = doutu0_val;
+   out[1] = doutu1_val;
+   out[2] = 0;
+   out[3] = 0;
+   out[4] = pds_doutu(0, 0);
+   out[5] = PDS_HALT;
+   *units = 1;
+   return va;
 }
 
 /* The PDS state pointer words of the MTE state and the background object:
@@ -620,8 +639,12 @@ pds_msbs(uint32_t sec, uint32_t prim)
 static void
 vdm_put(struct psp2sgx_job *job, const uint32_t *w, unsigned n)
 {
-   for (unsigned i = 0; i < n; i++)
-      util_dynarray_append_typed(&job->vdm, uint32_t, w[i]);
+   uint32_t *dst = util_dynarray_grow_bytes(&job->vdm, n, sizeof(uint32_t));
+
+   if (dst) {
+      for (unsigned i = 0; i < n; i++)
+         dst[i] = w[i];
+   }
 }
 
 /* Winding the hardware culls, gallium's: CULLMODE 1 culls clockwise and 2

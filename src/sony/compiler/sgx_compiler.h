@@ -604,6 +604,7 @@ struct sgx_shader {
    uint8_t *sa_dyn_idx;         /* non-SGX_SA_LITERAL indices in sa[] (when num_sa <= 128) */
    uint32_t *sa_template;       /* pre-filled literal values (0 for dynamic slots) */
    uint16_t num_sa_dyn;
+   bool sa_dyn_all_uniform;     /* every dynamic slot in sa_dyn_idx is SGX_SA_UNIFORM */
    /* SGX_SA_UNIFORM_BASE: the slots of constant buffer 0 the copy in
     * memory must hold (a load reaches no further) */
    unsigned uniform_mem_slots;

@@ -214,6 +214,9 @@ read_program_payload(struct gl_context *ctx, struct blob_reader *blob,
                                                      shader->Program);
    }
 
+   if (ctx->Driver.LinkShader)
+      ctx->Driver.LinkShader(ctx, sh_prog);
+
    return true;
 }
 

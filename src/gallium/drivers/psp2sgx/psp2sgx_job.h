@@ -15,9 +15,8 @@
 #include "pipe/p_state.h"
 #include "util/u_dynarray.h"
 
+#include "psp2sgx_bo.h"
 #include "psp2sgx_context.h"
-
-struct psp2sgx_bo;
 
 /* A bump allocator over BOs of one heap for the job's data */
 struct psp2sgx_arena {
@@ -241,10 +240,38 @@ void psp2sgx_job_destroy(struct psp2sgx_job *job);
 /* The job of the current framebuffer, created on first use */
 struct psp2sgx_job *psp2sgx_get_job(struct psp2sgx_context *ctx);
 
-void psp2sgx_job_add_bo(struct psp2sgx_job *job, struct psp2sgx_bo *bo,
-                        bool write);
-void psp2sgx_job_add_bo_ta(struct psp2sgx_job *job, struct psp2sgx_bo *bo,
-                           bool write);
+void psp2sgx_job_add_bo_flags_slow(struct psp2sgx_job *job,
+                                   struct psp2sgx_bo *bo, uint8_t flags);
+
+static inline void
+psp2sgx_job_add_bo_flags(struct psp2sgx_job *job, struct psp2sgx_bo *bo,
+                         uint8_t flags)
+{
+   unsigned n = util_dynarray_num_elements(&job->bos, struct psp2sgx_bo *);
+   struct psp2sgx_bo **bos = (struct psp2sgx_bo **)job->bos.data;
+
+   if (bo->last_job == job && bo->last_job_idx < n && bos[bo->last_job_idx] == bo) {
+      if (flags & PSP2SGX_SUBMIT_BO_WRITE)
+         bo->gpu_written = true;
+      ((uint8_t *)job->bo_flags.data)[bo->last_job_idx] |= flags;
+      return;
+   }
+   psp2sgx_job_add_bo_flags_slow(job, bo, flags);
+}
+
+static inline void
+psp2sgx_job_add_bo(struct psp2sgx_job *job, struct psp2sgx_bo *bo, bool write)
+{
+   psp2sgx_job_add_bo_flags(job, bo, write ? PSP2SGX_SUBMIT_BO_WRITE : 0);
+}
+
+static inline void
+psp2sgx_job_add_bo_ta(struct psp2sgx_job *job, struct psp2sgx_bo *bo, bool write)
+{
+   psp2sgx_job_add_bo_flags(job, bo,
+                            (write ? PSP2SGX_SUBMIT_BO_WRITE : 0) |
+                            (job->ctx->is_vulkan ? 0 : PSP2SGX_SUBMIT_BO_TA));
+}
 bool psp2sgx_job_uses_bo(struct psp2sgx_job *job, struct psp2sgx_bo *bo,
                          bool write_only);
 /* Space in the job's data (general heap) or PDS arena: CPU pointer, GPU

@@ -231,6 +231,7 @@ psp2sgx_context_create(struct pipe_screen *pscreen, void *priv, unsigned flags)
    ctx->base.get_device_reset_status = get_device_reset_status;
    ctx->sample_mask = ~0u;
    ctx->dirty = PSP2SGX_DIRTY_ALL;
+   ctx->clip_dirty = ctx->raster_dirty = true;
    slab_create_child(&ctx->transfer_pool, &screen->transfer_pool);
 
    pctx->destroy = context_destroy;

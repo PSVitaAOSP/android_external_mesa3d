@@ -180,8 +180,9 @@ find_bo(struct psp2sgx_job *job, struct psp2sgx_bo *bo)
    return -1;
 }
 
-static void
-job_add_bo_flags(struct psp2sgx_job *job, struct psp2sgx_bo *bo, uint8_t flags)
+void
+psp2sgx_job_add_bo_flags_slow(struct psp2sgx_job *job, struct psp2sgx_bo *bo,
+                              uint8_t flags)
 {
    int i = find_bo(job, bo);
 
@@ -196,20 +197,6 @@ job_add_bo_flags(struct psp2sgx_job *job, struct psp2sgx_bo *bo, uint8_t flags)
    util_dynarray_append_typed(&job->bos, struct psp2sgx_bo *,
                               psp2sgx_bo_reference(bo));
    util_dynarray_append_typed(&job->bo_flags, uint8_t, flags);
-}
-
-void
-psp2sgx_job_add_bo(struct psp2sgx_job *job, struct psp2sgx_bo *bo, bool write)
-{
-   job_add_bo_flags(job, bo, write ? PSP2SGX_SUBMIT_BO_WRITE : 0);
-}
-
-void
-psp2sgx_job_add_bo_ta(struct psp2sgx_job *job, struct psp2sgx_bo *bo, bool write)
-{
-   job_add_bo_flags(job, bo,
-                    (write ? PSP2SGX_SUBMIT_BO_WRITE : 0) |
-                    (job->ctx->is_vulkan ? 0 : PSP2SGX_SUBMIT_BO_TA));
 }
 
 bool
