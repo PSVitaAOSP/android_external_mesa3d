@@ -4537,7 +4537,8 @@ Tx::Alu(nir_alu_instr *alu)
 
       /* Bit-exact IEEE-754 sign folding so vmad2 can accept src0 without Mod::Neg:
        * (-a) * (-b) == a * b, and (-a) * const_b == a * (-const_b). */
-      const bool sa_room_ok = key->gxp_mode || sh->num_sa + 4u < SGX_MAX_SA;
+      const bool sa_room_ok =
+         !in_secondary && (key->gxp_mode || sh->num_sa + 4u < SGX_MAX_SA);
       if (a.mod == Mod::Neg && b.mod == Mod::Neg) {
          a.mod = Mod::None;
          b.mod = Mod::None;
@@ -4593,7 +4594,7 @@ Tx::Alu(nir_alu_instr *alu)
          };
          const unsigned const_sa_margin = n <= 2 ? 4u : 8u;
          const bool allow_const_sa =
-            key->gxp_mode || sh->num_sa + const_sa_margin < SGX_MAX_SA;
+            !in_secondary && (key->gxp_mode || sh->num_sa + const_sa_margin < SGX_MAX_SA);
          auto pair_ok_or_const = [&](const Operand &o, unsigned base_lane, unsigned pw, Src &out,
                                      bool &is_const, uint32_t &bits_out) -> bool {
             is_const = false;
@@ -6795,7 +6796,7 @@ Tx::Tex(nir_tex_instr *tex)
                  false, fconv, true);
       Unref(bias);
    } else if (key->stage == SGX_STAGE_FRAGMENT && tex->texture_index < SGX_MAX_SAMPLERS &&
-              (key->fs.point_tex_mask & (1u << tex->texture_index)) &&
+              (key->fs.nolod_tex_mask & (1u << tex->texture_index)) &&
               tex->sampler_dim == GLSL_SAMPLER_DIM_2D && !tex->is_array) {
       e.Sample2DPoint(r.reg, at,
                       static_cast<uint8_t>(SaSampler(tex->texture_index, tex->backend_flags & SGX_TEX_FETCH)),

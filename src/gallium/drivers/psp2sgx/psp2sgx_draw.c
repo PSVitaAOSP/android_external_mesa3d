@@ -446,10 +446,10 @@ fs_key(struct psp2sgx_context *ctx, struct sgx_key *key)
       const struct psp2sgx_sampler_state *so = ctx->samplers[1][unit];
 
       if (v && so && v->target == PIPE_TEXTURE_2D && v->texture->nr_samples <= 1 &&
-          !(so->use_mips && v->u.tex.last_level > v->u.tex.first_level) &&
-          so->same_filter && !(so->npot & (SGX_NPOT_MAG_LINEAR | SGX_NPOT_MIN_LINEAR)) &&
-          !so->has_lod_bias && so->lod_lo == 0)
-         key->fs.point_tex_mask |= (uint16_t)(1u << unit);
+          !(so->use_mips &&
+            MIN2(v->u.tex.last_level, v->texture->last_level) > v->u.tex.first_level) &&
+          so->same_filter && !so->has_lod_bias && so->lod_lo == 0)
+         key->fs.nolod_tex_mask |= (uint16_t)(1u << unit);
    }
    key->fs.image_faces = image_faces(ctx, 1, ctx->fs->flat_images);
    u_foreach_bit(i, ctx->fs->formatless_images & BITFIELD_MASK(SGX_MAX_IMAGES))

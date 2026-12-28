@@ -525,9 +525,10 @@ struct sgx_key {
          uint8_t clip_dist_mask;
          /* true when the shader's tint uniform vec4 is in [0, 1] (safe for U8888 SOP2) */
          bool tint_unorm;
-         /* fragment sampler units bound to single-level NEAREST/NEAREST 2D textures
-          * with zero LOD bias and lod_lo == 0 (safe for SKIPINV on Sample2D) */
-         uint16_t point_tex_mask;
+         /* fragment sampler units bound to single-level NEAREST or LINEAR 2D textures
+          * with matching min/mag filters, zero LOD bias, and lod_lo == 0 (safe for
+          * SKIPINV on Sample2D) */
+         uint16_t nolod_tex_mask;
          /* GL_SAMPLE_ALPHA_TO_COVERAGE on a multisampled target: runs per sample
           * and discards samples whose color0.a falls below (sample_id + 0.5) / ns */
          bool alpha_to_coverage;
