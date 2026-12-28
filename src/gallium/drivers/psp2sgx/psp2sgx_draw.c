@@ -814,11 +814,16 @@ build_sa(struct psp2sgx_context *ctx, struct psp2sgx_job *job,
    bool same = can_dedup && job->last_sa_va[stage] &&
                job->last_sa_len[stage] == sh->num_sa &&
                (!fast_dyn || reuse_lit);
+   bool in_place = false;
    if (can_dedup) {
       img = img_buf;
       va = 0;
-      if (fast_dyn && !reuse_lit)
-         memcpy(img_buf, sh->sa_template, sh->num_sa * 4);
+      if (fast_dyn && !reuse_lit) {
+         const uint32_t *tmpl = sh->sa_template;
+
+         for (unsigned k = 0; k < sh->num_sa; k++)
+            img_buf[k] = tmpl[k];
+      }
    } else {
       img = psp2sgx_job_alloc(job, false, sh->num_sa * 4, 16, &va);
       if (!img)
@@ -826,7 +831,7 @@ build_sa(struct psp2sgx_context *ctx, struct psp2sgx_job *job,
    }
    if (fast_dyn && sh->sa_dyn_all_uniform) {
       if (reuse_lit) {
-         const uint32_t *prev = job->last_sa_img[stage];
+         uint32_t *prev = job->last_sa_img[stage];
 
          for (unsigned iter = 0; iter < sh->num_sa_dyn; iter++) {
             i = sh->sa_dyn_idx[iter];
@@ -837,8 +842,8 @@ build_sa(struct psp2sgx_context *ctx, struct psp2sgx_job *job,
                memcpy(&val, &consts[slot], 4);
             if (val != prev[i]) {
                same = false;
-               memcpy(img_buf, prev, sh->num_sa * 4);
-               img_buf[i] = val;
+               in_place = true;
+               prev[i] = val;
                for (iter++; iter < sh->num_sa_dyn; iter++) {
                   const unsigned j = sh->sa_dyn_idx[iter];
                   const unsigned s = sh->sa[j].value;
@@ -846,7 +851,7 @@ build_sa(struct psp2sgx_context *ctx, struct psp2sgx_job *job,
 
                   if (s < num_consts)
                      memcpy(&v2, &consts[s], 4);
-                  img_buf[j] = v2;
+                  prev[j] = v2;
                }
                break;
             }
@@ -1347,8 +1352,11 @@ build_sa(struct psp2sgx_context *ctx, struct psp2sgx_job *job,
       } else if (reuse_lit) {
          if (same) {
             if (v.u != job->last_sa_img[stage][i]) {
+               const uint32_t *prev = job->last_sa_img[stage];
+
                same = false;
-               memcpy(img_buf, job->last_sa_img[stage], sh->num_sa * 4);
+               for (unsigned k = 0; k < sh->num_sa; k++)
+                  img_buf[k] = prev[k];
                img[i] = v.u;
             }
          } else {
@@ -1371,10 +1379,19 @@ finish_sa:
          return job->last_sa_va[stage];
       }
       uint32_t *dst = psp2sgx_job_alloc(job, false, sh->num_sa * 4, 16, &va);
-      if (!dst)
+      if (!dst) {
+         if (in_place)
+            job->last_sa_va[stage] = 0;
          return 0;
-      memcpy(dst, img_buf, sh->num_sa * 4);
-      memcpy(job->last_sa_img[stage], img_buf, sh->num_sa * 4);
+      }
+      const uint32_t *src = in_place ? job->last_sa_img[stage] : img_buf;
+      for (unsigned k = 0; k < sh->num_sa; k++)
+         dst[k] = src[k];
+      if (!in_place) {
+         uint32_t *last = job->last_sa_img[stage];
+         for (unsigned k = 0; k < sh->num_sa; k++)
+            last[k] = img_buf[k];
+      }
       job->last_sa_len[stage] = sh->num_sa;
       job->last_sa_va[stage] = va;
       job->last_sa_sh[stage] = sh;

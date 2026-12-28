@@ -73,6 +73,9 @@
 #ifndef CSO_CACHE_H
 #define CSO_CACHE_H
 
+#include <stdint.h>
+#include <string.h>
+
 #include "pipe/p_context.h"
 #include "pipe/p_state.h"
 
@@ -190,6 +193,33 @@ cso_construct_key(const void *key, int key_size)
    return hash;
 }
 
+static inline bool
+cso_mem_eq(const void *a, const void *b, size_t size)
+{
+   if (size >= 4 && !(((uintptr_t)a | (uintptr_t)b) & 3)) {
+      const uint32_t *wa = (const uint32_t *)a;
+      const uint32_t *wb = (const uint32_t *)b;
+      size_t words = size >> 2;
+
+      for (size_t i = 0; i < words; i++) {
+         if (wa[i] != wb[i])
+            return false;
+      }
+      size_t rem = size & 3;
+      if (rem) {
+         const uint8_t *ba = (const uint8_t *)(wa + words);
+         const uint8_t *bb = (const uint8_t *)(wb + words);
+
+         for (size_t i = 0; i < rem; i++) {
+            if (ba[i] != bb[i])
+               return false;
+         }
+      }
+      return true;
+   }
+   return memcmp(a, b, size) == 0;
+}
+
 static ALWAYS_INLINE struct cso_hash_iter
 cso_find_state_template(struct cso_cache *sc, unsigned hash_key,
                         enum cso_cache_type type, const void *key,
@@ -200,7 +230,7 @@ cso_find_state_template(struct cso_cache *sc, unsigned hash_key,
 
    while (!cso_hash_iter_is_null(iter)) {
       void *iter_data = cso_hash_iter_data(iter);
-      if (!memcmp(iter_data, key, key_size))
+      if (cso_mem_eq(iter_data, key, key_size))
          return iter;
       iter = cso_hash_iter_next(iter);
    }

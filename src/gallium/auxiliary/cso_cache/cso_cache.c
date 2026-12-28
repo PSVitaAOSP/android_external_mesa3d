@@ -112,33 +112,6 @@ cso_insert_state(struct cso_cache *sc,
 }
 
 
-static inline bool
-cso_mem_eq(const void *a, const void *b, int size)
-{
-   if (size >= 4 && !(((uintptr_t)a | (uintptr_t)b) & 3)) {
-      const uint32_t *wa = a;
-      const uint32_t *wb = b;
-      int words = size >> 2;
-
-      for (int i = 0; i < words; i++) {
-         if (wa[i] != wb[i])
-            return false;
-      }
-      int rem = size & 3;
-      if (rem) {
-         const uint8_t *ba = (const uint8_t *)(wa + words);
-         const uint8_t *bb = (const uint8_t *)(wb + words);
-
-         for (int i = 0; i < rem; i++) {
-            if (ba[i] != bb[i])
-               return false;
-         }
-      }
-      return true;
-   }
-   return memcmp(a, b, size) == 0;
-}
-
 void *
 cso_hash_find_data_from_template(struct cso_hash *hash,
                                  unsigned hash_key,

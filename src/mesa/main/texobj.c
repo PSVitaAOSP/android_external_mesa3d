@@ -1761,7 +1761,9 @@ bind_texture(struct gl_context *ctx, GLenum target, GLuint texName,
 {
    if (texName != 0) {
       int targetIndex = _mesa_tex_target_to_index(ctx, target);
-      if (targetIndex >= 0 && targetIndex < NUM_TEXTURE_TARGETS) {
+      if (targetIndex >= 0 && targetIndex < NUM_TEXTURE_TARGETS &&
+          targetIndex != TEXTURE_EXTERNAL_INDEX &&
+          ctx->Shared->RefCount == 1) {
          struct gl_texture_object *cur =
             ctx->Texture.Unit[texunit].CurrentTex[targetIndex];
          if (cur && cur->Name == texName && !cur->DeletePending &&

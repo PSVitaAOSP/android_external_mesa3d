@@ -7504,9 +7504,10 @@ Tx::Tex(nir_tex_instr *tex)
       else if (replace)
          level = ExplicitLevel(tex);
       else if (cube_mip_nearest) {
-         /* Strictly below 0.5 (127/256, exact in f16/f32) so GL ES 3.0's
-          * ceil(lod + 0.5) - 1 ties stay on the lower level (e.g. Level 3 stays 3). */
-         const float half = 0.49609375f;
+         /* Strictly below 0.5 (31/64, exact in f16/f32) so GL ES 3.0's
+          * ceil(lod + 0.5) - 1 ties stay on the lower level (e.g. Level 3 stays 3),
+          * with 4x more headroom than 127/256 for cubemap face edge ties. */
+         const float half = 0.484375f;
 
          level = Fresh(1, true);
          StoreOperand(level.reg, 0x1, ConstVec(&half, 1));

@@ -22,4 +22,10 @@
 #endif
 #endif /* defined(REALLY_INITIAL_EXEC) */
 
+#if !defined(_GLAPI_ENTRY_ARCH_TLS_H) && DETECT_OS_ANDROID && defined(__arm__) && \
+    defined(ANDROID_API_LEVEL) && ANDROID_API_LEVEL < 29 && \
+    !defined(MAPI_MODE_SHARED_GLAPI)
+#define _GLAPI_ENTRY_ARCH_TLS_H "glapi/entry_armv7_android_tls.h"
+#endif
+
 #endif /* _GLAPI_PRIV_H */

@@ -107,5 +107,7 @@ pds_write(const struct pds_builder *b, void *dst)
       out[2] = n < len1 ? b->ds[1][n] : 0;
       out[3] = n + 1 < len1 ? b->ds[1][n + 1] : 0;
    }
-   memcpy(out, b->code, b->code_len * 4);
+   const unsigned code_len = b->code_len;
+   for (unsigned i = 0; i < code_len; i++)
+      out[i] = b->code[i];
 }

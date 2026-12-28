@@ -44,6 +44,16 @@ key_hash(const void *key)
 static bool
 key_equal(const void *a, const void *b)
 {
+   STATIC_ASSERT(sizeof(struct sgx_key) % 4 == 0);
+   if (!(((uintptr_t)a | (uintptr_t)b) & 3)) {
+      const uint32_t *wa = a;
+      const uint32_t *wb = b;
+      for (size_t i = 0; i < sizeof(struct sgx_key) / 4; i++) {
+         if (wa[i] != wb[i])
+            return false;
+      }
+      return true;
+   }
    return memcmp(a, b, sizeof(struct sgx_key)) == 0;
 }
 
@@ -597,7 +607,7 @@ dump_variant(const struct psp2sgx_program *prog, const struct nir_shader *nir,
 
 /* A compiled variant's flat form: everything the draws and the upload read,
  * without the debug listing. Bump the version when the layout changes. */
-#define SHADER_CACHE_VERSION 38
+#define SHADER_CACHE_VERSION 39
 
 static void
 shader_serialize(struct blob *b, const struct sgx_shader *sh)

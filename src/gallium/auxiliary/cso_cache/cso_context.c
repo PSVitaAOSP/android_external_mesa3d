@@ -1551,8 +1551,8 @@ set_samplers(struct cso_context_priv *ctx,
        * - XCOM 2: 55%
        */
       if (last >= 0 &&
-          !memcmp(templates[i], templates[last],
-                  key_size)) {
+          cso_mem_eq(templates[i], templates[last],
+                     key_size)) {
          ctx->samplers[shader_stage].cso_samplers[i] =
             ctx->samplers[shader_stage].cso_samplers[last];
          ctx->samplers[shader_stage].samplers[i] =

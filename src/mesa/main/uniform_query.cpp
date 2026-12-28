@@ -1316,6 +1316,30 @@ copy_uniforms_to_storage(gl_constant_value *storage,
    if (!glsl_type_is_boolean(uni->type) && !copy_as_uint64 && !copy_to_float16) {
       unsigned size = sizeof(storage[0]) * components * count * size_mul;
 
+      if (size <= 64 && (size & 3) == 0 &&
+          !(((uintptr_t)storage | (uintptr_t)values) & 3)) {
+         const uint32_t *wsrc = (const uint32_t *)values;
+         uint32_t *wdst = (uint32_t *)storage;
+         unsigned words = size >> 2;
+         bool same = true;
+
+         for (unsigned i = 0; i < words; i++) {
+            if (wdst[i] != wsrc[i]) {
+               same = false;
+               break;
+            }
+         }
+         if (same)
+            return false;
+
+         if (flush)
+            _mesa_flush_vertices_for_uniforms(ctx, uni);
+
+         for (unsigned i = 0; i < words; i++)
+            wdst[i] = wsrc[i];
+         return true;
+      }
+
       if (!memcmp(storage, values, size))
          return false;
 
