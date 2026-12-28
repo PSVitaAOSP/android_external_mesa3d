@@ -396,8 +396,10 @@ psp2sgx_format_supported_vertex(enum pipe_format format)
 {
    /* the compiler reads attributes as 32-bit floats or integers, a 2_10_10_10
     * word as it is (sgx_nir_unpack_attribs, no u_vbuf fallback has them) and
-    * 8- and 16-bit integers as their words, taken apart there too; u_vbuf
-    * converts the rest */
+    * 8- and 16-bit channels as their words, taken apart by the program (VPCK /
+    * sgx_nir_unpack_attribs); vertex_input_alignment = 4BYTE keeps Lda32 aligned */
+   if (psp2sgx_vertex_unpacked(format))
+      return true;
    if (util_format_is_pure_integer(format)) {
       const unsigned bits = util_format_description(format)->channel[0].size;
 

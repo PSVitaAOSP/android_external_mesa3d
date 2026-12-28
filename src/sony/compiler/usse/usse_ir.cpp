@@ -3617,9 +3617,11 @@ void ForEachRead(Inst& inst, RefList& refs, F&& f) {
     case Op::PackS16:
         f(inst.reg[1], static_cast<uint8_t>(1u << (inst.u[0] & 3)));
         break;
-    case Op::UnpackInt:
-        f(inst.reg[1], 1);
+    case Op::UnpackInt: {
+        const bool hi_word = (inst.u[1] == 3 || inst.u[1] == 4) && inst.u[0] >= 2;
+        f(inst.reg[1], hi_word ? 0x2 : 0x1);
         break;
+    }
     case Op::PackU8:
         if (inst.reg[1].bank == Bank::Internal && !inst.b[1]) {
             uint8_t lanes = 0;

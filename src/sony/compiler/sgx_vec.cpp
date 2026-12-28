@@ -6439,11 +6439,15 @@ Tx::Intrinsic(nir_intrinsic_instr *in)
       e.Lda32(r.reg, at.reg, nullptr, 0, 4, 0);
       Unref(at);
       const bool hw_ok = sgx_vs_hw_unpack_ok(key) && in->def.bit_size == 32;
+      const bool is_int8 = (key->vs.attrib_int8 & (1u << loc)) != 0;
+      const bool is_int16 = (key->vs.attrib_int16 & (1u << loc)) != 0;
+      const bool is_sgn = (key->vs.attrib_signed & (1u << loc)) != 0;
+      const bool is_flt = (key->vs.attrib_float & (1u << loc)) != 0;
+      const bool is_norm = (key->vs.attrib_norm & (1u << loc)) != 0;
       const bool is_hw_half = hw_ok && (key->vs.attrib_half & (1u << loc));
-      const bool is_hw_unorm8 = hw_ok && (key->vs.attrib_int8 & (1u << loc)) &&
-                                !(key->vs.attrib_signed & (1u << loc)) &&
-                                (key->vs.attrib_float & (1u << loc)) &&
-                                (key->vs.attrib_norm & (1u << loc));
+      const bool is_hw_unorm8 = hw_ok && is_int8 && !is_sgn && is_flt && is_norm;
+      const bool is_hw_int =
+         hw_ok && (is_int8 || is_int16) && is_flt && !is_hw_half && !is_hw_unorm8;
       const unsigned comps = key->vs.attrib_components[loc];
       if (is_hw_half) {
          const unsigned n_unp = std::min<unsigned>(comps, 4u);
@@ -6481,6 +6485,44 @@ Tx::Intrinsic(nir_intrinsic_instr *in)
                r.swz[c] = k == 3 ? Ch::One : Ch::Zero;
             }
          }
+      } else if (is_hw_int) {
+         const unsigned n_unp = std::min<unsigned>(comps, 4u);
+         const bool bgra = comps >= 3 && (key->vs.attrib_bgra & (1u << loc)) != 0;
+         wait_pending = true;
+         wait_has_other = true;
+         if (n_unp) {
+            const uint8_t fmt = is_int8 ? (is_sgn ? 1u : 0u) : (is_sgn ? 4u : 3u);
+            FlushWait();
+            Operand u = Fresh(n_unp);
+            for (unsigned c = 0; c < n_unp; c++)
+               e.UnpackInt(Reg{u.reg.bank, static_cast<uint16_t>(u.reg.n + c)}, r.reg,
+                           static_cast<uint8_t>(c), fmt);
+            Unref(r);
+            if (is_norm) {
+               const float inv =
+                  1.0f / static_cast<float>((1u << ((is_int8 ? 8u : 16u) - (is_sgn ? 1u : 0u))) - 1u);
+               Operand old = u;
+               u = Binary(VecOp::Mul, u, ConstVec(&inv, 1), n_unp);
+               Unref(old);
+               if (is_sgn) {
+                  const float neg1 = -1.0f;
+                  old = u;
+                  u = Binary(VecOp::Max, u, ConstVec(&neg1, 1), n_unp);
+                  Unref(old);
+               }
+            }
+            r = u;
+         }
+         for (unsigned c = 0; c < 4; c++) {
+            unsigned k = c;
+            if (k < comps) {
+               if (bgra && (k == 0 || k == 2))
+                  k ^= 2u;
+               r.swz[c] = static_cast<Ch>(k);
+            } else {
+               r.swz[c] = k == 3 ? Ch::One : Ch::Zero;
+            }
+         }
       } else {
          wait_pending = true;
          wait_has_other = true;
@@ -6502,11 +6544,15 @@ Tx::Intrinsic(nir_intrinsic_instr *in)
             Refuse("too many vertex attributes");
          sh->attribs_read |= 1u << loc;
          const bool hw_ok = sgx_vs_hw_unpack_ok(key) && in->def.bit_size == 32;
+         const bool is_int8 = (key->vs.attrib_int8 & (1u << loc)) != 0;
+         const bool is_int16 = (key->vs.attrib_int16 & (1u << loc)) != 0;
+         const bool is_sgn = (key->vs.attrib_signed & (1u << loc)) != 0;
+         const bool is_flt = (key->vs.attrib_float & (1u << loc)) != 0;
+         const bool is_norm = (key->vs.attrib_norm & (1u << loc)) != 0;
          const bool is_hw_half = hw_ok && (key->vs.attrib_half & (1u << loc));
-         const bool is_hw_unorm8 = hw_ok && (key->vs.attrib_int8 & (1u << loc)) &&
-                                   !(key->vs.attrib_signed & (1u << loc)) &&
-                                   (key->vs.attrib_float & (1u << loc)) &&
-                                   (key->vs.attrib_norm & (1u << loc));
+         const bool is_hw_unorm8 = hw_ok && is_int8 && !is_sgn && is_flt && is_norm;
+         const bool is_hw_int =
+            hw_ok && (is_int8 || is_int16) && is_flt && !is_hw_half && !is_hw_unorm8;
          const unsigned comps = key->vs.attrib_components[loc];
          const Reg pa = Reg::Pa(sh->attrib_pa[loc]);
          if (is_hw_half) {
@@ -6531,6 +6577,42 @@ Tx::Intrinsic(nir_intrinsic_instr *in)
                e.UnpackU8({Pair(r.reg, 0), 0x3}, pa);
                if (n_unp > 2)
                   e.UnpackU8({Pair(r.reg, 1), 0x3}, pa, 0xEE);
+            } else {
+               r.reg = pa;
+            }
+            for (unsigned c = 0; c < 4; c++) {
+               unsigned k = comp + (c < in->num_components ? c : 0);
+               if (k < comps) {
+                  if (bgra && (k == 0 || k == 2))
+                     k ^= 2u;
+                  r.swz[c] = static_cast<Ch>(k);
+               } else {
+                  r.swz[c] = k == 3 ? Ch::One : Ch::Zero;
+               }
+            }
+         } else if (is_hw_int) {
+            const unsigned n_unp = std::min<unsigned>(comps, 4u);
+            const bool bgra = comps >= 3 && (key->vs.attrib_bgra & (1u << loc)) != 0;
+            if (n_unp) {
+               const uint8_t fmt = is_int8 ? (is_sgn ? 1u : 0u) : (is_sgn ? 4u : 3u);
+               Operand u = Fresh(n_unp);
+               for (unsigned c = 0; c < n_unp; c++)
+                  e.UnpackInt(Reg{u.reg.bank, static_cast<uint16_t>(u.reg.n + c)}, pa,
+                              static_cast<uint8_t>(c), fmt);
+               if (is_norm) {
+                  const float inv =
+                     1.0f / static_cast<float>((1u << ((is_int8 ? 8u : 16u) - (is_sgn ? 1u : 0u))) - 1u);
+                  Operand old = u;
+                  u = Binary(VecOp::Mul, u, ConstVec(&inv, 1), n_unp);
+                  Unref(old);
+                  if (is_sgn) {
+                     const float neg1 = -1.0f;
+                     old = u;
+                     u = Binary(VecOp::Max, u, ConstVec(&neg1, 1), n_unp);
+                     Unref(old);
+                  }
+               }
+               r = u;
             } else {
                r.reg = pa;
             }

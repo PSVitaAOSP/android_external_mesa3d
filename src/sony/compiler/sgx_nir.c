@@ -2471,12 +2471,11 @@ sgx_nir_unpack_attribs(nir_shader *s, const struct sgx_key *key)
             const bool is_int8 = (key->vs.attrib_int8 & (1u << loc)) != 0;
             const bool is_half = (key->vs.attrib_half & (1u << loc)) != 0;
             const bool is_flt = (key->vs.attrib_float & (1u << loc)) != 0;
-            const bool is_unorm8 = is_int8 && !sgn && is_flt && norm;
 
-            /* Leave F16 and UNORM8 vertex attributes packed for hardware
-             * VPCK pack.f32.f16 / UnpackU8 in sgx_vec.cpp load_input. */
+            /* Leave F16, UNORM8, SNORM8, USCALED8, SSCALED8, and *16 float/norm/scaled
+             * vertex attributes packed for hardware VPCK in sgx_vec.cpp load_input. */
             if (sgx_vs_hw_unpack_ok(key) && in->def.bit_size == 32 &&
-                (is_half || is_unorm8))
+                (is_half || is_flt))
                continue;
             nir_def *v = unpack_small_attrib(&b, in, loc, is_int8 ? 8 : 16, sgn,
                                              is_flt, norm, is_half,

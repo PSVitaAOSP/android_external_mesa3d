@@ -243,10 +243,10 @@ set_sampler_views(struct pipe_context *pctx, mesa_shader_stage shader,
    }
    if (!changed)
       return;
-   ctx->num_views[s] = 0;
-   for (i = 0; i < SGX_MAX_SAMPLERS; i++)
-      if (ctx->views[s][i])
-         ctx->num_views[s] = i + 1;
+   unsigned hi = MAX2(ctx->num_views[s], MIN2(start + nr, (unsigned)SGX_MAX_SAMPLERS));
+   while (hi && !ctx->views[s][hi - 1])
+      hi--;
+   ctx->num_views[s] = hi;
    ctx->dirty |= PSP2SGX_DIRTY_TEXTURES;
    if (s < 2)
       ctx->dirty_sa[s] = true;
@@ -562,6 +562,8 @@ create_vertex_elements(struct pipe_context *pctx, unsigned num,
       return NULL;
    so->num = MIN2(num, (unsigned)SGX_MAX_ATTRIBS);
    memcpy(so->e, elements, so->num * sizeof(*elements));
+   for (unsigned i = 0; i < so->num; i++)
+      so->words[i] = (uint8_t)DIV_ROUND_UP(util_format_get_blocksize(elements[i].src_format), 4);
    return so;
 }
 

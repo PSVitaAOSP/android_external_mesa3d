@@ -219,6 +219,7 @@ struct psp2sgx_sampler_view {
 struct psp2sgx_vertex_elements {
    unsigned num;
    struct pipe_vertex_element e[SGX_MAX_ATTRIBS];
+   uint8_t words[SGX_MAX_ATTRIBS];
 };
 
 struct psp2sgx_rasterizer_state {

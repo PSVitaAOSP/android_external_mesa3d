@@ -604,19 +604,10 @@ texture_state(struct psp2sgx_context *ctx, struct psp2sgx_job *job, unsigned sta
 
 /* whether a fragment program samples a view of the texture */
 static bool
-samples_texture(const struct psp2sgx_context *ctx, const struct sgx_shader *sh,
+samples_texture(const struct psp2sgx_context *ctx,
                 const struct pipe_resource *tex)
 {
-   for (unsigned i = 0; i < sh->num_sa; i++) {
-      if (sh->sa[i].kind != SGX_SA_SAMPLER)
-         continue;
-      const int unit = (int)((sh->sa[i].value & ~SGX_SA_FETCH) >> 2);
-      if (unit >= 0 && unit < SGX_MAX_SAMPLERS && ctx->views[1][unit] &&
-          ctx->views[1][unit]->texture == tex)
-         return true;
-   }
-   for (unsigned i = 0; i < sh->num_pds_tex; i++) {
-      const unsigned unit = sh->pds_tex[i].unit;
+   u_foreach_bit(unit, ctx->fs->tex_units) {
       if (unit < SGX_MAX_SAMPLERS && ctx->views[1][unit] &&
           ctx->views[1][unit]->texture == tex)
          return true;
@@ -1488,17 +1479,17 @@ prepare_fetch(struct psp2sgx_context *ctx, struct psp2sgx_job *job,
    /* base + (index + bias) x stride in 32 bits, as the PDS adds: an
     * indexed draw's bias moves its per-vertex fetches */
    const uint32_t first = info->index_size ? (uint32_t)draw->index_bias : draw->start;
-   unsigned a;
 
    d->num_fetch = 0;
-   for (a = 0; a < SGX_MAX_ATTRIBS; a++) {
+   if (!ctx->vtx || !ctx->vtx->num)
+      return true;
+   const uint32_t mask = vs->attribs_read & ((1u << ctx->vtx->num) - 1u);
+   u_foreach_bit(a, mask) {
       const struct pipe_vertex_element *e;
       struct psp2sgx_resource *rsc;
       struct psp2sgx_fetch *f;
       uint32_t address, stride;
 
-      if (!(vs->attribs_read & (1u << a)) || !ctx->vtx || a >= ctx->vtx->num)
-         continue;
       e = &ctx->vtx->e[a];
       rsc = vertex_stream(ctx, a, first, info->start_instance, &address, &stride);
       if (!rsc)
@@ -1514,14 +1505,14 @@ prepare_fetch(struct psp2sgx_context *ctx, struct psp2sgx_job *job,
       else if (f->divisor > 1 && !divisor_magic(f, d->instances))
          return false;
       /* the vertices a non-indexed indirect draw can read (its list blocks) */
-      if (!f->divisor && stride)
+      if (d->indirect && !info->index_size && !f->divisor && stride)
          d->max_vertices = MIN2(d->max_vertices,
                                 (rsc->bo->size - (address - rsc->bo->gpu_va)) / stride + 1);
       f->pa = vs->attrib_pa[a];
       /* an 8- or 16-bit format's whole words, the program taking its channels apart (the DMA
        * reads at any byte address; the up to 3 bytes past the element are in the buffer's
        * PSP2SGX_INDEX_FETCH_SLACK); strip trailing unused 32-bit words the VS never reads */
-      uint8_t words = (uint8_t)DIV_ROUND_UP(util_format_get_blocksize(e->src_format), 4);
+      uint8_t words = ctx->vtx->words[a];
       if (vs->attrib_words_read[a] > 0 && vs->attrib_words_read[a] < words)
          words = vs->attrib_words_read[a];
       f->words = words;
@@ -2885,8 +2876,7 @@ draw_single(struct psp2sgx_context *ctx, const struct pipe_draw_info *info,
 
    /* the depth-stencil buffer the pending render wrote, sampled (a Vulkan input attachment
     * of it): it lives in the ISP until the render stores it, so that render goes first */
-   if (ctx->job && ctx->job->zs_written && samples_texture(ctx, d.fs->shader,
-                                                          ctx->job->zsbuf.texture))
+   if (ctx->job && ctx->job->zs_written && samples_texture(ctx, ctx->job->zsbuf.texture))
       psp2sgx_flush(ctx, NULL);
    /* the numbers written by the pending render (transform feedback): it goes first */
    if (indirect && ctx->job &&
