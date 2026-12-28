@@ -684,13 +684,25 @@ psp2sgx_get_variant(struct psp2sgx_context *ctx, struct psp2sgx_program *prog,
       return NULL;
    v->key = *key;
 
-   /* the disk shader cache: a variant compiled in an earlier run skips
-    * sgx_compile; its code is still uploaded into the stage's window */
+   /* the disk shader cache (and optional external VkPipelineCache): a variant
+    * compiled in an earlier run skips sgx_compile; its code is still uploaded
+    * into the stage's window */
    struct disk_cache *cache = screen->disk_cache;
    cache_key ckey = {0};
    bool cache_ok = cache && !(screen->debug & PSP2SGX_DEBUG_NOCACHE);
-   if (cache_ok) {
+   bool ext_cache = ctx->variant_cache_get && ctx->variant_cache_cookie &&
+                    !(screen->debug & PSP2SGX_DEBUG_NOCACHE);
+   if (ext_cache || cache_ok)
       variant_cache_key(ctx, prog, key, ckey);
+   if (ext_cache) {
+      size_t size;
+      void *data = ctx->variant_cache_get(ctx->variant_cache_cookie, ckey, &size);
+      if (data) {
+         v->shader = shader_deserialize(data, size);
+         free(data);
+      }
+   }
+   if (!v->shader && cache_ok) {
       size_t size;
       void *data = disk_cache_get(cache, ckey, &size);
       if (data) {
@@ -763,11 +775,14 @@ psp2sgx_get_variant(struct psp2sgx_context *ctx, struct psp2sgx_program *prog,
       mesa_loge("psp2sgx: %s program not supported: %s",
                 prog->stage == SGX_STAGE_VERTEX ? "vertex" : "fragment", error);
    } else {
-      if (cache_ok) {
+      if (ext_cache || cache_ok) {
          struct blob b;
          blob_init(&b);
          shader_serialize(&b, v->shader);
-         disk_cache_put(cache, ckey, b.data, b.size, NULL);
+         if (ext_cache && ctx->variant_cache_put)
+            ctx->variant_cache_put(ctx->variant_cache_cookie, ckey, b.data, b.size);
+         if (cache_ok)
+            disk_cache_put(cache, ckey, b.data, b.size, NULL);
          blob_finish(&b);
       }
       if (dump_variants())

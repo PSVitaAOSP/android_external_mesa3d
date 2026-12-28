@@ -12,11 +12,13 @@
 #include <unistd.h>
 
 #include "drm-uapi/psp2sgx_drm.h"
+#include "util/blob.h"
 #include "util/u_inlines.h"
 #include "util/u_math.h"
 #include "util/format/u_format.h"
 #include "vk_common_entrypoints.h"
 #include "vk_format.h"
+#include "vk_pipeline_cache.h"
 #include "util/detect_os.h"
 #include "vk_util.h"
 #if DETECT_OS_ANDROID
@@ -28,6 +30,128 @@
 #include "psp2sgx_context.h"
 #include "psp2sgx_screen.h"
 #include "sgxv_private.h"
+
+struct sgxv_cached_variant {
+   struct vk_pipeline_cache_object base;
+   uint8_t key[20];
+   uint32_t size;
+   uint8_t data[];
+};
+
+static bool
+sgxv_cached_variant_serialize(struct vk_pipeline_cache_object *object, struct blob *blob)
+{
+   struct sgxv_cached_variant *v = container_of(object, struct sgxv_cached_variant, base);
+
+   blob_write_uint32(blob, v->size);
+   blob_write_bytes(blob, v->data, v->size);
+   return !blob->out_of_memory;
+}
+
+static void
+sgxv_cached_variant_destroy(struct vk_device *device, struct vk_pipeline_cache_object *object)
+{
+   struct sgxv_cached_variant *v = container_of(object, struct sgxv_cached_variant, base);
+
+   vk_pipeline_cache_object_finish(&v->base);
+   vk_free(&device->alloc, v);
+}
+
+static struct vk_pipeline_cache_object *
+sgxv_cached_variant_deserialize(struct vk_pipeline_cache *cache, const void *key_data,
+                                size_t key_size, struct blob_reader *blob);
+
+static const struct vk_pipeline_cache_object_ops sgxv_cached_variant_ops = {
+   .serialize = sgxv_cached_variant_serialize,
+   .deserialize = sgxv_cached_variant_deserialize,
+   .destroy = sgxv_cached_variant_destroy,
+};
+
+static struct vk_pipeline_cache_object *
+sgxv_cached_variant_deserialize(struct vk_pipeline_cache *cache, const void *key_data,
+                                size_t key_size, struct blob_reader *blob)
+{
+   if (key_size != 20)
+      return NULL;
+   uint32_t size = blob_read_uint32(blob);
+   if (blob->overrun)
+      return NULL;
+   const void *bytes = blob_read_bytes(blob, size);
+   if (!bytes || blob->overrun)
+      return NULL;
+
+   struct sgxv_cached_variant *v =
+      vk_alloc(&cache->base.device->alloc, sizeof(*v) + size, 8,
+               VK_SYSTEM_ALLOCATION_SCOPE_CACHE);
+   if (!v)
+      return NULL;
+   memcpy(v->key, key_data, 20);
+   vk_pipeline_cache_object_init(cache->base.device, &v->base, &sgxv_cached_variant_ops,
+                                 v->key, sizeof(v->key));
+   v->size = size;
+   memcpy(v->data, bytes, size);
+   v->base.data_size = sizeof(size) + size;
+   return &v->base;
+}
+
+static void *
+sgxv_variant_cache_get(void *cookie, const uint8_t key[20], size_t *out_size)
+{
+   struct vk_pipeline_cache *cache = cookie;
+   bool cache_hit = false;
+   struct vk_pipeline_cache_object *obj =
+      vk_pipeline_cache_lookup_object(cache, key, 20, &sgxv_cached_variant_ops, &cache_hit);
+   if (!obj)
+      return NULL;
+   struct sgxv_cached_variant *v = container_of(obj, struct sgxv_cached_variant, base);
+   void *copy = malloc(v->size);
+   if (copy) {
+      memcpy(copy, v->data, v->size);
+      *out_size = v->size;
+   }
+   vk_pipeline_cache_object_unref(cache->base.device, obj);
+   return copy;
+}
+
+static void
+sgxv_variant_cache_put(void *cookie, const uint8_t key[20], const void *data, size_t size)
+{
+   struct vk_pipeline_cache *cache = cookie;
+   struct sgxv_cached_variant *v =
+      vk_alloc(&cache->base.device->alloc, sizeof(*v) + size, 8,
+               VK_SYSTEM_ALLOCATION_SCOPE_CACHE);
+   if (!v)
+      return;
+   memcpy(v->key, key, 20);
+   vk_pipeline_cache_object_init(cache->base.device, &v->base, &sgxv_cached_variant_ops,
+                                 v->key, sizeof(v->key));
+   v->size = (uint32_t)size;
+   memcpy(v->data, data, size);
+   v->base.data_size = sizeof(v->size) + v->size;
+   struct vk_pipeline_cache_object *added = vk_pipeline_cache_add_object(cache, &v->base);
+   vk_pipeline_cache_object_unref(cache->base.device, added);
+}
+
+VKAPI_ATTR void VKAPI_CALL
+sgxv_DestroyPipelineCache(VkDevice _device, VkPipelineCache _cache,
+                          const VkAllocationCallbacks *pAllocator)
+{
+   VK_FROM_HANDLE(sgxv_device, dev, _device);
+   VK_FROM_HANDLE(vk_pipeline_cache, cache, _cache);
+
+   if (!cache)
+      return;
+   simple_mtx_lock(&dev->lock);
+   list_for_each_entry(struct sgxv_pipeline, p, &dev->pipelines, dev_link) {
+      if (p->cache == cache)
+         p->cache = NULL;
+   }
+   struct psp2sgx_context *pctx = psp2sgx_context(dev->pctx);
+   if (pctx->variant_cache_cookie == cache)
+      pctx->variant_cache_cookie = NULL;
+   simple_mtx_unlock(&dev->lock);
+   vk_pipeline_cache_destroy(cache, pAllocator);
+}
 
 VKAPI_ATTR VkResult VKAPI_CALL
 sgxv_CreateDevice(VkPhysicalDevice physicalDevice, const VkDeviceCreateInfo *pCreateInfo,
@@ -54,6 +178,7 @@ sgxv_CreateDevice(VkPhysicalDevice physicalDevice, const VkDeviceCreateInfo *pCr
    }
    dev->vk.command_buffer_ops = &sgxv_cmd_buffer_ops;
    simple_mtx_init(&dev->lock, mtx_plain);
+   list_inithead(&dev->pipelines);
 
    fd = open(pdev->path, O_RDWR | O_CLOEXEC);
    if (fd < 0) {
@@ -72,6 +197,11 @@ sgxv_CreateDevice(VkPhysicalDevice physicalDevice, const VkDeviceCreateInfo *pCr
    if (!dev->pctx) {
       result = vk_errorf(dev, VK_ERROR_INITIALIZATION_FAILED, "psp2sgx context");
       goto fail_screen;
+   }
+   {
+      struct psp2sgx_context *pctx = psp2sgx_context(dev->pctx);
+      pctx->variant_cache_get = sgxv_variant_cache_get;
+      pctx->variant_cache_put = sgxv_variant_cache_put;
    }
 
    /* one queue family */
@@ -119,6 +249,12 @@ sgxv_DestroyDevice(VkDevice _device, const VkAllocationCallbacks *pAllocator)
       for (unsigned k = 0; k < 2; k++)
          if (dev->zs_copy[i][k])
             dev->pctx->delete_compute_state(dev->pctx, dev->zs_copy[i][k]);
+   for (unsigned i = 0; i < SGXV_CSO_CACHE_SIZE; i++) {
+      if (dev->rast_cache[i].cso)
+         dev->pctx->delete_rasterizer_state(dev->pctx, dev->rast_cache[i].cso);
+      if (dev->dsa_cache[i].cso)
+         dev->pctx->delete_depth_stencil_alpha_state(dev->pctx, dev->dsa_cache[i].cso);
+   }
    dev->pctx->destroy(dev->pctx);
    dev->pscreen->destroy(dev->pscreen);
    simple_mtx_destroy(&dev->lock);

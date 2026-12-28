@@ -328,7 +328,6 @@ bind_pipeline(struct exec *x, struct sgxv_pipeline *pipeline)
       }
    }
 #undef STATIC
-   sgxv_pipeline_make(x->dev, pipeline);
    x->pipeline = pipeline;
    x->prim = topology(s->ia->primitive_topology);
    x->dirty_pipeline = x->dirty_rast = x->dirty_dsa = x->dirty_viewport = true;
@@ -373,13 +372,32 @@ replace_rast(struct exec *x)
       .offset_clamp = x->depth_bias.clamp,
       .offset_scale = x->depth_bias.slope,
    };
-   void *old = x->rast;
+   struct sgxv_device *dev = x->dev;
+   void *cso = NULL;
 
    assert(rs->polygon_mode <= VK_POLYGON_MODE_POINT);
-   x->rast = x->pctx->create_rasterizer_state(x->pctx, &r);
-   x->pctx->bind_rasterizer_state(x->pctx, x->rast);
-   if (old)
-      x->pctx->delete_rasterizer_state(x->pctx, old);
+   for (unsigned i = 0; i < SGXV_CSO_CACHE_SIZE; i++) {
+      if (dev->rast_cache[i].cso &&
+          memcmp(&dev->rast_cache[i].state, &r, sizeof(r)) == 0) {
+         cso = dev->rast_cache[i].cso;
+         break;
+      }
+   }
+   if (!cso) {
+      unsigned slot = dev->rast_cache_next++ % SGXV_CSO_CACHE_SIZE;
+      if (dev->rast_cache[slot].cso) {
+         if (x->rast == dev->rast_cache[slot].cso)
+            x->pctx->bind_rasterizer_state(x->pctx, NULL);
+         x->pctx->delete_rasterizer_state(x->pctx, dev->rast_cache[slot].cso);
+      }
+      cso = x->pctx->create_rasterizer_state(x->pctx, &r);
+      dev->rast_cache[slot].state = r;
+      dev->rast_cache[slot].cso = cso;
+   }
+   if (x->rast != cso) {
+      x->rast = cso;
+      x->pctx->bind_rasterizer_state(x->pctx, cso);
+   }
 }
 
 static void
@@ -387,7 +405,8 @@ replace_dsa(struct exec *x)
 {
    const struct vk_depth_stencil_state *ds = x->pipeline->state.ds;
    struct pipe_depth_stencil_alpha_state d = {0};
-   void *old = x->dsa;
+   struct sgxv_device *dev = x->dev;
+   void *cso = NULL;
 
    /* a test without the attachment passes */
    if (ds && x->has_depth && ds->depth.test_enable) {
@@ -411,10 +430,28 @@ replace_dsa(struct exec *x)
          };
       }
    }
-   x->dsa = x->pctx->create_depth_stencil_alpha_state(x->pctx, &d);
-   x->pctx->bind_depth_stencil_alpha_state(x->pctx, x->dsa);
-   if (old)
-      x->pctx->delete_depth_stencil_alpha_state(x->pctx, old);
+   for (unsigned i = 0; i < SGXV_CSO_CACHE_SIZE; i++) {
+      if (dev->dsa_cache[i].cso &&
+          memcmp(&dev->dsa_cache[i].state, &d, sizeof(d)) == 0) {
+         cso = dev->dsa_cache[i].cso;
+         break;
+      }
+   }
+   if (!cso) {
+      unsigned slot = dev->dsa_cache_next++ % SGXV_CSO_CACHE_SIZE;
+      if (dev->dsa_cache[slot].cso) {
+         if (x->dsa == dev->dsa_cache[slot].cso)
+            x->pctx->bind_depth_stencil_alpha_state(x->pctx, NULL);
+         x->pctx->delete_depth_stencil_alpha_state(x->pctx, dev->dsa_cache[slot].cso);
+      }
+      cso = x->pctx->create_depth_stencil_alpha_state(x->pctx, &d);
+      dev->dsa_cache[slot].state = d;
+      dev->dsa_cache[slot].cso = cso;
+   }
+   if (x->dsa != cso) {
+      x->dsa = cso;
+      x->pctx->bind_depth_stencil_alpha_state(x->pctx, cso);
+   }
 }
 
 static const mesa_shader_stage compute_stage = MESA_SHADER_COMPUTE;
@@ -708,6 +745,7 @@ prepare_draw(struct exec *x)
    x->dirty_vb = x->dirty_blend_color = x->dirty_stencil_ref = false;
    x->dirty_sets[BIND_GRAPHICS] = 0;
    x->dirty_push = false;
+   psp2sgx_context(pctx)->variant_cache_cookie = p->cache;
    return result;
 }
 
@@ -995,6 +1033,7 @@ dispatch(struct exec *x, const uint32_t groups[3], struct sgxv_buffer *indirect,
    assert(p);
    if (!p->cs)
       return vk_errorf(NULL, VK_ERROR_UNKNOWN, "a compute program the GL driver refused");
+   psp2sgx_context(x->pctx)->variant_cache_cookie = p->cache;
    x->pctx->bind_compute_state(x->pctx, p->cs);
    if (x->dirty_sets[BIND_COMPUTE]) {
       VkResult result = bind_descriptors(x, BIND_COMPUTE);
@@ -1962,10 +2001,7 @@ unbind(struct exec *x)
    pctx->bind_vertex_elements_state(pctx, NULL);
    pctx->bind_rasterizer_state(pctx, NULL);
    pctx->bind_depth_stencil_alpha_state(pctx, NULL);
-   if (x->rast)
-      pctx->delete_rasterizer_state(pctx, x->rast);
-   if (x->dsa)
-      pctx->delete_depth_stencil_alpha_state(pctx, x->dsa);
+   psp2sgx_context(pctx)->variant_cache_cookie = NULL;
 }
 
 static VkResult
@@ -1978,7 +2014,6 @@ replay(struct exec *x, struct sgxv_cmd_buffer *cmd)
       case VK_CMD_BIND_PIPELINE:
          if (e->u.bind_pipeline.pipeline_bind_point == VK_PIPELINE_BIND_POINT_COMPUTE) {
             x->compute = sgxv_pipeline_from_handle(e->u.bind_pipeline.pipeline);
-            sgxv_pipeline_make(x->dev, x->compute);
             x->dirty_sets[BIND_COMPUTE] = 0xff;
             break;
          }
