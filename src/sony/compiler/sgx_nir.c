@@ -1558,6 +1558,132 @@ mark_dont_flatten_many_phis(nir_shader *s)
    return false;
 }
 
+static bool
+is_hoistable_sibling_alu(const nir_alu_instr *alu)
+{
+   switch (alu->op) {
+   case nir_op_fadd:
+   case nir_op_fsub:
+   case nir_op_fmul:
+   case nir_op_ffma:
+   case nir_op_fneg:
+   case nir_op_fabs:
+   case nir_op_fmin:
+   case nir_op_fmax:
+   case nir_op_fsat:
+   case nir_op_f2f16:
+   case nir_op_f2f16_rtne:
+   case nir_op_f2f16_rtz:
+   case nir_op_f2f32:
+      return true;
+   default:
+      return false;
+   }
+}
+
+static bool
+hoist_sibling_if_alu_cf_list(nir_shader *s, struct exec_list *cf_list)
+{
+   bool progress = false;
+   nir_if *first_if = NULL;
+   nir_block *anchor = NULL;
+   struct util_dynarray cands;
+
+   util_dynarray_init(&cands, NULL);
+   foreach_list_typed(nir_cf_node, node, node, cf_list) {
+      if (node->type != nir_cf_node_if)
+         continue;
+      nir_if *nif = nir_cf_node_as_if(node);
+      if (!first_if) {
+         first_if = nif;
+         anchor = nir_cf_node_as_block(nir_cf_node_prev(node));
+         if (nir_block_ends_in_jump(anchor))
+            break;
+      }
+      nir_block *tb = nir_if_first_then_block(nif);
+      nir_foreach_instr(instr, tb) {
+         if (instr->type != nir_instr_type_alu)
+            continue;
+         nir_alu_instr *alu = nir_instr_as_alu(instr);
+         if (!is_hoistable_sibling_alu(alu))
+            continue;
+         const unsigned nsrc = nir_op_infos[alu->op].num_inputs;
+         bool dom_ok = true;
+         for (unsigned i = 0; i < nsrc; i++) {
+            nir_block *sb = nir_def_block(alu->src[i].src.ssa);
+            if (!nir_block_dominates(sb, anchor)) {
+               dom_ok = false;
+               break;
+            }
+         }
+         if (dom_ok)
+            util_dynarray_append(&cands, alu);
+      }
+   }
+
+   if (first_if && !nir_block_ends_in_jump(anchor)) {
+      const unsigned n = util_dynarray_num_elements(&cands, nir_alu_instr *);
+      nir_alu_instr **arr = util_dynarray_begin(&cands);
+      for (unsigned i = 0; i < n; i++) {
+         if (!arr[i])
+            continue;
+         unsigned matches = 1;
+         for (unsigned j = i + 1; j < n; j++) {
+            if (!arr[j] || arr[j]->instr.block == arr[i]->instr.block)
+               continue;
+            if (arr[j]->fp_math_ctrl == arr[i]->fp_math_ctrl &&
+                nir_instrs_equal(&arr[i]->instr, &arr[j]->instr))
+               matches++;
+         }
+         if (matches < 2)
+            continue;
+         nir_instr *hoisted = nir_instr_clone(s, &arr[i]->instr);
+         nir_instr_insert_after_block(anchor, hoisted);
+         nir_def *hdef = &nir_instr_as_alu(hoisted)->def;
+         nir_alu_instr *ref = arr[i];
+         for (unsigned j = i + 1; j < n; j++) {
+            if (!arr[j])
+               continue;
+            if (arr[j]->fp_math_ctrl == ref->fp_math_ctrl &&
+                nir_instrs_equal(&ref->instr, &arr[j]->instr)) {
+               nir_def_replace(&arr[j]->def, hdef);
+               arr[j] = NULL;
+            }
+         }
+         nir_def_replace(&ref->def, hdef);
+         arr[i] = NULL;
+         progress = true;
+      }
+   }
+   util_dynarray_fini(&cands);
+
+   foreach_list_typed(nir_cf_node, node, node, cf_list) {
+      if (node->type == nir_cf_node_if) {
+         nir_if *nif = nir_cf_node_as_if(node);
+         progress |= hoist_sibling_if_alu_cf_list(s, &nif->then_list);
+         progress |= hoist_sibling_if_alu_cf_list(s, &nif->else_list);
+      } else if (node->type == nir_cf_node_loop) {
+         nir_loop *loop = nir_cf_node_as_loop(node);
+         progress |= hoist_sibling_if_alu_cf_list(s, &loop->body);
+      }
+   }
+   return progress;
+}
+
+static bool
+hoist_sibling_if_alu(nir_shader *s)
+{
+   bool any = false;
+
+   nir_foreach_function_impl(impl, s) {
+      nir_metadata_require(impl, nir_metadata_dominance);
+      bool p = hoist_sibling_if_alu_cf_list(s, &impl->body);
+      nir_progress(p, impl, nir_metadata_control_flow);
+      any |= p;
+   }
+   return any;
+}
+
 static void
 optimize(nir_shader *s, bool gxp_mode)
 {
@@ -1595,6 +1721,7 @@ optimize(nir_shader *s, bool gxp_mode)
          NIR_PASS(progress, s, unflatten_post_if_selects);
          mark_dont_flatten_many_phis(s);
       }
+      NIR_PASS(progress, s, hoist_sibling_if_alu);
       NIR_PASS(progress, s, nir_opt_cse);
       NIR_PASS(progress, s, nir_opt_peephole_select, &select);
       NIR_PASS(progress, s, nir_opt_algebraic);

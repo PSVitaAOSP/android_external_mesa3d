@@ -2151,6 +2151,26 @@ Tx::TryAlu16(nir_alu_instr *alu)
          return true;
       }
       if (dn == 3) {
+         /* Keep normalize() self-dots (fdot3(v, v) feeding frsq) in F32: unnormalized
+          * world-space/inv_model varyings overflow FP16 (>255.9 -> +Inf) or flush below
+          * FP16 min normal (<0.0078 -> 0 -> frsq=Inf -> NaN), turning gl_trex foliage black. */
+         const bool is_self = alu->src[0].src.ssa == alu->src[1].src.ssa &&
+                              alu->src[0].swizzle[0] == alu->src[1].swizzle[0] &&
+                              alu->src[0].swizzle[1] == alu->src[1].swizzle[1] &&
+                              alu->src[0].swizzle[2] == alu->src[1].swizzle[2];
+         if (is_self) {
+            bool feeds_frsq = false;
+            nir_foreach_use(u, d) {
+               nir_instr *ui = nir_src_use_instr(u);
+               if (ui->type == nir_instr_type_alu &&
+                   nir_instr_as_alu(ui)->op == nir_op_frsq) {
+                  feeds_frsq = true;
+                  break;
+               }
+            }
+            if (feeds_frsq)
+               return false;
+         }
          Operand a = AluSrc16(alu, 0, 3);
          Operand b = AluSrc16(alu, 1, 3);
          /* Vec4Std[15] is {X, Y, Z, One}: put Zero in lane w of src1 and One in
@@ -2204,18 +2224,15 @@ Tx::TryAlu16(nir_alu_instr *alu)
       Define(d, r);
       return true;
    }
-   case nir_op_frcp:
-   case nir_op_frsq:
-   case nir_op_fexp2:
-   case nir_op_flog2: {
+   case nir_op_frsq: {
+      /* Keep flog2/fexp2/frcp on proven F32 Comp: only VCOMP.RSQ on F16 was HW-verified on
+       * SGX543, and gl_trex pow(0, specular_exponent) in F16 propagates NaN/black pixels. */
       if (n != 1)
          return false;
       Operand s = AluSrc16(alu, 0, 1);
       if (!s.f16 || s.reg.bank == Bank::Const || s.reg.bank == Bank::Internal || IsConst(s.swz[0]))
          return false;
-      const CompOp op = alu->op == nir_op_frcp ? CompOp::Rcp :
-                        alu->op == nir_op_frsq ? CompOp::Rsq :
-                        alu->op == nir_op_fexp2 ? CompOp::Exp : CompOp::Log;
+      const CompOp op = CompOp::Rsq;
       Operand r = Fresh(2);
       r.f16 = true;
       r.swz = XXXX;
@@ -11706,13 +11723,17 @@ Tx::FindSecHoist()
    const unsigned distinct_ubo_slots =
       static_cast<unsigned>(__builtin_popcount(sec_ubo_slots));
    const unsigned min_scratch =
-      any_ubo_cand ? (sec_need_sixteen_est ? 10u : 8u) : 6u;
+      any_ubo_cand ? (sec_need_sixteen_est ? 8u : 6u) : 4u;
+   const unsigned plan_used =
+      (plan[3] + plan[1]) > std::min<unsigned>(sa_reserve, plan[3])
+         ? (plan[3] + plan[1] - std::min<unsigned>(sa_reserve, plan[3]))
+         : 0u;
    const unsigned est_used = key->gxp_mode
       ? (sh->num_sa + gxp_cwords +
          4u * static_cast<unsigned>(__builtin_popcount(samplers_used)) +
          2u * static_cast<unsigned>(__builtin_popcount(ubo_blocks)) +
          static_cast<unsigned>(lits.size()) + 12u)
-      : (std::max<unsigned>(sh->num_sa, plan[3] + plan[1]) + distinct_ubo_slots + 8u);
+      : (std::max<unsigned>(sh->num_sa, plan_used) + distinct_ubo_slots + 2u);
    const unsigned sa_limit = key->gxp_mode ? 116u : (124u - min_scratch);
    const unsigned max_words =
       key->gxp_mode
