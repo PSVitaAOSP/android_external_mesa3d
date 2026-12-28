@@ -69,6 +69,9 @@ struct psp2sgx_resource {
    /* a depth-stencil buffer: a render stored it and nothing invalidated it
     * since, so the next render loads it */
    bool zs_valid;
+   /* a colour buffer invalidated via glInvalidateFramebuffer /
+    * glDiscardFramebufferEXT: the next render skips the background load */
+   bool color_invalid;
    /* EGL_KHR_partial_update damage bounding box in surface pixels */
    bool has_damage;
    unsigned dmg_x0, dmg_y0, dmg_x1, dmg_y1;

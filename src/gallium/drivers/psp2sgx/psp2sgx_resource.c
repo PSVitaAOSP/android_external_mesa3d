@@ -506,9 +506,11 @@ resource_set_damage_region(struct pipe_screen *pscreen, struct pipe_resource *pr
       if (rects[i].width <= 0 || rects[i].height <= 0)
          continue;
       const unsigned rx0 = (unsigned)MAX2(rects[i].x, 0);
-      const unsigned ry0 = (unsigned)MAX2(rects[i].y, 0);
       const unsigned rx1 = (unsigned)MIN2(rects[i].x + rects[i].width, (int)prsc->width0);
-      const unsigned ry1 = (unsigned)MIN2(rects[i].y + rects[i].height, (int)prsc->height0);
+      const int top = (int)prsc->height0 - (rects[i].y + rects[i].height);
+      const int bot = (int)prsc->height0 - rects[i].y;
+      const unsigned ry0 = (unsigned)MAX2(top, 0);
+      const unsigned ry1 = (unsigned)MIN2(bot, (int)prsc->height0);
       if (rx0 < rx1 && ry0 < ry1) {
          if (rx0 < x0) x0 = rx0;
          if (ry0 < y0) y0 = ry0;
@@ -1010,10 +1012,14 @@ invalidate_resource(struct pipe_context *pctx, struct pipe_resource *prsc)
 {
    struct psp2sgx_context *ctx = psp2sgx_context(pctx);
 
-   if (ctx->job && ctx->job->zsbuf.texture == prsc && ctx->job->zs_used)
-      ctx->job->zs_store = false;
-   else
-      psp2sgx_resource(prsc)->zs_valid = false;
+   if (util_format_is_depth_or_stencil(prsc->format)) {
+      if (ctx->job && ctx->job->zsbuf.texture == prsc && ctx->job->zs_used)
+         ctx->job->zs_store = false;
+      else
+         psp2sgx_resource(prsc)->zs_valid = false;
+   } else {
+      psp2sgx_resource(prsc)->color_invalid = true;
+   }
 }
 
 /*
