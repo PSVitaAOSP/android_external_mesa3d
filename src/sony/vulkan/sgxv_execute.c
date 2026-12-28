@@ -2208,6 +2208,7 @@ apply_dependency_info(struct exec *x, const VkDependencyInfo *dep)
       VK_PIPELINE_STAGE_2_VERTEX_ATTRIBUTE_INPUT_BIT |
       VK_PIPELINE_STAGE_2_INDEX_INPUT_BIT;
    bool flush_writes = false;
+   bool dirty_sa = false;
    bool wait_3d_for_ta = false;
    bool wait_3d_for_ta_img = false;
 
@@ -2215,6 +2216,9 @@ apply_dependency_info(struct exec *x, const VkDependencyInfo *dep)
       const VkMemoryBarrier2 *b = &dep->pMemoryBarriers[i];
       if (b->srcAccessMask & write_mask)
          flush_writes = true;
+      if ((b->srcAccessMask & VK_ACCESS_2_HOST_WRITE_BIT) ||
+          (b->srcStageMask & VK_PIPELINE_STAGE_2_HOST_BIT))
+         dirty_sa = true;
       if ((b->srcStageMask & src_3d) && (b->dstStageMask & dst_ta) &&
           ((b->srcAccessMask & gpu_write_mask) ||
            (b->dstAccessMask & gpu_write_mask)))
@@ -2224,6 +2228,9 @@ apply_dependency_info(struct exec *x, const VkDependencyInfo *dep)
       const VkBufferMemoryBarrier2 *b = &dep->pBufferMemoryBarriers[i];
       if (b->srcAccessMask & write_mask)
          flush_writes = true;
+      if ((b->srcAccessMask & VK_ACCESS_2_HOST_WRITE_BIT) ||
+          (b->srcStageMask & VK_PIPELINE_STAGE_2_HOST_BIT))
+         dirty_sa = true;
       if ((b->srcStageMask & src_3d) && (b->dstStageMask & dst_ta) &&
           ((b->srcAccessMask & gpu_write_mask) ||
            (b->dstAccessMask & gpu_write_mask)))
@@ -2233,6 +2240,9 @@ apply_dependency_info(struct exec *x, const VkDependencyInfo *dep)
       const VkImageMemoryBarrier2 *b = &dep->pImageMemoryBarriers[i];
       if (b->srcAccessMask & write_mask)
          flush_writes = true;
+      if ((b->srcAccessMask & VK_ACCESS_2_HOST_WRITE_BIT) ||
+          (b->srcStageMask & VK_PIPELINE_STAGE_2_HOST_BIT))
+         dirty_sa = true;
       if ((b->srcStageMask & src_3d) &&
           ((b->srcAccessMask & gpu_write_mask) ||
            (b->dstAccessMask & gpu_write_mask) ||
@@ -2242,6 +2252,10 @@ apply_dependency_info(struct exec *x, const VkDependencyInfo *dep)
          else if (b->dstStageMask & dst_ta_all)
             wait_3d_for_ta_img = true;
       }
+   }
+   if (dirty_sa) {
+      struct psp2sgx_context *pctx = psp2sgx_context(x->pctx);
+      pctx->dirty_sa[0] = pctx->dirty_sa[1] = true;
    }
    if (flush_writes)
       x->pctx->memory_barrier(x->pctx, ~0u);
@@ -2302,6 +2316,8 @@ wait_events(struct exec *x, const struct vk_cmd_wait_events2 *c)
             cnd_wait(&x->dev->event_cnd, &x->dev->event_lock);
          mtx_unlock(&x->dev->event_lock);
          simple_mtx_lock(&x->dev->lock);
+         /* A host thread may have written mapped UBO memory before calling vkSetEvent(). */
+         psp2sgx_context(x->pctx)->dirty_sa[0] = psp2sgx_context(x->pctx)->dirty_sa[1] = true;
       } else {
          mtx_unlock(&x->dev->event_lock);
       }

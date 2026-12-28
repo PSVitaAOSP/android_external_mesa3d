@@ -4458,12 +4458,18 @@ void Lowering::CoalesceOutputs() {
                     ok = false; // a Reg operand (integer op, pack): leave it
                     continue;
                 }
+                if ((inst.op == Op::Mad2 || inst.op == Op::Mad16) && src == &inst.src[0]) {
+                    ok = false; // vmad2/mad16 src0 requires Temp or PrimAttr, never Output
+                    continue;
+                }
                 uint8_t mask = 0xf;
                 switch (inst.op) {
                 case Op::Vec:
                 case Op::Vec16:
                 case Op::MoveInternal:
                 case Op::CondMove:
+                case Op::Mad2:
+                case Op::Mad16:
                     mask = inst.dst.mask;
                     break;
                 case Op::Mad:
@@ -9196,13 +9202,14 @@ void Lowering::Encode(Encoder& e, LowerResult& result) {
                 const Src s1 = {Map(ia.src[1].reg), ia.src[1].swz, ia.src[1].mod};
                 Inst lo = ia;
                 lo.dst = {dreg, lo_m};
-                lo.src[0] = s0;
-                lo.src[1] = s1;
+                lo.src[0] = {s0.reg, {s0.swz[0], s0.swz[1], s0.swz[0], s0.swz[1]}, s0.mod};
+                lo.src[1] = {s1.reg, {s1.swz[0], s1.swz[1], s1.swz[0], s1.swz[1]}, s1.mod};
                 Inst hi = ia;
                 hi.dst = {Reg{dreg.bank, static_cast<uint16_t>(dreg.n + 2)}, hi_m};
                 hi.src[0] = {s0.reg, {s0.swz[2], s0.swz[3], s0.swz[2], s0.swz[3]}, s0.mod};
                 hi.src[1] = {s1.reg, {s1.swz[2], s1.swz[3], s1.swz[2], s1.swz[3]}, s1.mod};
-                if (src2_pair_ok(hi.src[1], hi_m)) {
+                if ((lo_m == 0 || src2_pair_ok(lo.src[1], lo_m)) &&
+                    src2_pair_ok(hi.src[1], hi_m)) {
                     if (lo_m == 0) {
                         split_insts.push_back(hi);
                         if (skip_auto) {
@@ -9467,9 +9474,7 @@ void Lowering::Encode(Encoder& e, LowerResult& result) {
         // immediately following 1-word instruction and no internal register stays live past n+2.
         // Also scan a small lookahead window (j in [n+2..n+6]) when insts[n+1] is already
         // insts[n]'s consumer so an independent partner can rotate into n+1 before retargeting.
-        {
-            bool retargeted_any = false;
-            auto is_retargetable_producer = [](const Inst& ia) {
+        auto is_retargetable_producer = [](const Inst& ia) {
                 return ia.op == Op::Vec || ia.op == Op::MoveInternal || ia.op == Op::Comp ||
                        ia.op == Op::Mad2 || (ia.op == Op::Vec16 && ia.u[1] == 0) ||
                        ia.op == Op::Mad16;
@@ -9654,7 +9659,12 @@ void Lowering::Encode(Encoder& e, LowerResult& result) {
                 tm_internal_out = tm_internal;
                 return true;
             };
+        auto run_retarget_pass = [&](const std::vector<uint8_t>* skip_paired) {
+            bool retargeted_any = false;
             for (std::size_t n = 1; n + 2 < insts.size(); n++) {
+                if (skip_paired && ((*skip_paired)[n] || (*skip_paired)[n + 1])) {
+                    continue;
+                }
                 if (!can_guard_prev(insts[n - 1]) || is_sched_barrier(insts[n]) ||
                     is_sched_barrier(insts[n + 1])) {
                     continue;
@@ -9669,7 +9679,8 @@ void Lowering::Encode(Encoder& e, LowerResult& result) {
                 bool done = false;
                 // Case A: adjacent [n, n+1] Temp-writing pair with sole consumer at n+2.
                 DualOp d1;
-                if (!is_sched_barrier(insts[n + 2]) && (!skip_auto || skip[n] == skip[n + 2]) &&
+                if ((!skip_paired || !(*skip_paired)[n + 2]) &&
+                    !is_sched_barrier(insts[n + 2]) && (!skip_auto || skip[n] == skip[n + 2]) &&
                     internal_live_after[n + 2] == 0 && dual_of(insts[n + 1], d1) &&
                     d0.f16 == d1.f16 && d1.dst.reg.bank == Bank::Temp &&
                     dual_apart(d0, d1) && dual_apart(d1, d0) && !e.CanDual(d0, d1)) {
@@ -9748,7 +9759,8 @@ void Lowering::Encode(Encoder& e, LowerResult& result) {
                         break;
                     }
                     DualOp dj;
-                    if ((skip_auto && skip[j] != skip[n]) || touches_internal(insts[j]) ||
+                    if ((skip_paired && (*skip_paired)[j]) ||
+                        (skip_auto && skip[j] != skip[n]) || touches_internal(insts[j]) ||
                         !dual_of(insts[j], dj) || dj.f16 != d0.f16 ||
                         dj.dst.reg.bank == Bank::Internal ||
                         !dual_apart(d0, dj) || !dual_apart(dj, d0)) {
@@ -9783,6 +9795,14 @@ void Lowering::Encode(Encoder& e, LowerResult& result) {
                                 internal_live_after.begin() + static_cast<std::ptrdiff_t>(j),
                                 internal_live_after.begin() + static_cast<std::ptrdiff_t>(j + 1));
                     internal_live_after[n + 1] = internal_live_after[n];
+                    if (skip_paired) {
+                        std::rotate(const_cast<std::vector<uint8_t>*>(skip_paired)->begin() +
+                                        static_cast<std::ptrdiff_t>(n + 1),
+                                    const_cast<std::vector<uint8_t>*>(skip_paired)->begin() +
+                                        static_cast<std::ptrdiff_t>(j),
+                                    const_cast<std::vector<uint8_t>*>(skip_paired)->begin() +
+                                        static_cast<std::ptrdiff_t>(j + 1));
+                    }
                     Inst& c = insts[n + 2];
                     const unsigned c_nsrc =
                         (c.op == Op::Mad2 || c.op == Op::Mad || c.op == Op::Mad16) ? 3u
@@ -9808,7 +9828,8 @@ void Lowering::Encode(Encoder& e, LowerResult& result) {
             if (retargeted_any) {
                 compute_internal_live(internal_live_after);
             }
-        }
+        };
+        run_retarget_pass(nullptr);
         bool packed_any = false;
         std::vector<uint8_t> paired(insts.size(), 0);
         for (std::size_t n = 0; n + 2 < insts.size();) {
@@ -9933,6 +9954,8 @@ void Lowering::Encode(Encoder& e, LowerResult& result) {
         }
         if (packed_any) {
             compute_internal_live(internal_live_after);
+            // Pass 2 rotations may expose new adjacent Temp-writing pairs; keep paired[] intact.
+            run_retarget_pass(&paired);
         }
     }
     bool at_label = false;

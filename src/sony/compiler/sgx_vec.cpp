@@ -4591,20 +4591,20 @@ Tx::Alu(nir_alu_instr *alu)
          const_to_sa(b);
          const_to_sa(c);
       }
-      if (n <= 2 && vmad2_src0_ok(a) && b.mod == Mod::None && c.mod == Mod::None) {
-         auto mad2_ok = [&](const Operand &o, Src &out) -> bool {
+      if (vmad2_src0_ok(a) && b.mod == Mod::None && c.mod == Mod::None) {
+         auto mad2_pair_ok = [&](const Operand &o, unsigned base_lane, unsigned pw, Src &out) -> bool {
             if (o.reg.bank == Bank::Const || o.reg.bank == Bank::Internal || (o.reg.n & 1u) != 0)
                return false;
-            const Ch c0 = o.swz[0];
+            const Ch c0 = o.swz[base_lane];
             if (c0 > Ch::W)
                return false;
-            if (n == 1) {
+            if (pw == 1) {
                const Reg pair = PairOf(o.reg, c0);
                const Ch ch = (static_cast<unsigned>(c0) & 1u) ? Ch::Y : Ch::X;
                out = Src{pair, {ch, ch, ch, ch}, o.mod};
                return true;
             }
-            const Ch c1 = o.swz[1];
+            const Ch c1 = o.swz[base_lane + 1];
             if (c1 > Ch::W ||
                 (static_cast<unsigned>(c0) >> 1) != (static_cast<unsigned>(c1) >> 1))
                return false;
@@ -4615,11 +4615,26 @@ Tx::Alu(nir_alu_instr *alu)
             out = Src{PairOf(o.reg, c0), {l0, l1, l0, l1}, o.mod};
             return true;
          };
-         Src sa2, sb2, sc2;
-         if (mad2_ok(a, sa2) && mad2_ok(b, sb2) && mad2_ok(c, sc2)) {
-            r = Fresh(n);
-            e.Mad2({Pair(r.reg, 0), mask}, sa2, sb2, sc2);
-            break;
+         if (n <= 2) {
+            Src sa2, sb2, sc2;
+            if (mad2_pair_ok(a, 0, n, sa2) && mad2_pair_ok(b, 0, n, sb2) &&
+                mad2_pair_ok(c, 0, n, sc2)) {
+               r = Fresh(n);
+               e.Mad2({Pair(r.reg, 0), mask}, sa2, sb2, sc2);
+               break;
+            }
+         } else {
+            const unsigned hi_w = n - 2;
+            Src sa_lo, sb_lo, sc_lo, sa_hi, sb_hi, sc_hi;
+            if (mad2_pair_ok(a, 0, 2, sa_lo) && mad2_pair_ok(b, 0, 2, sb_lo) &&
+                mad2_pair_ok(c, 0, 2, sc_lo) && mad2_pair_ok(a, 2, hi_w, sa_hi) &&
+                mad2_pair_ok(b, 2, hi_w, sb_hi) && mad2_pair_ok(c, 2, hi_w, sc_hi)) {
+               r = Fresh(n);
+               e.Mad2({Pair(r.reg, 0), 0x3}, sa_lo, sb_lo, sc_lo);
+               e.Mad2({Pair(r.reg, 1), static_cast<uint8_t>((1u << hi_w) - 1u)}, sa_hi, sb_hi,
+                      sc_hi);
+               break;
+            }
          }
       }
       const Src sb = Materialize(I0, b);
@@ -4674,6 +4689,7 @@ Tx::Alu(nir_alu_instr *alu)
          Unref(s0);
          Unref(p);
       } else {
+         /* Sequential left-to-right order ((x+y)+z)+w passes GLES3 precision.dot.*. */
          Operand px = p, py = p, pz = p, pw = p;
          px.swz = XXXX;
          py.swz = YYYY;

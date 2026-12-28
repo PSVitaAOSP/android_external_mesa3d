@@ -1089,7 +1089,8 @@ psp2sgx_copy_buffer_regions(struct psp2sgx_context *ctx,
    if (!total)
       return true;
 
-   if (total <= 65536 &&
+   const uint64_t cpu_buf_limit = src->bo->cdram ? 8192 : 65536;
+   if (total <= cpu_buf_limit &&
        !(ctx->job && (psp2sgx_job_uses_bo(ctx->job, dst->bo, false) ||
                       psp2sgx_job_uses_bo(ctx->job, src->bo, true))) &&
        psp2sgx_bo_wait(dst->bo, PSP2SGX_BO_WAIT_WRITE, 0) &&
@@ -1189,7 +1190,8 @@ resource_copy_region(struct pipe_context *pctx, struct pipe_resource *pdst, unsi
    const unsigned planes = MAX2(dst->planes, 1);
    const uint64_t copy_bytes =
       (uint64_t)box->width * box->height * box->depth * planes * dst->cpp;
-   if (copy_bytes <= 32768 &&
+   const uint64_t cpu_tex_limit = src->bo->cdram ? 4096 : 32768;
+   if (copy_bytes <= cpu_tex_limit &&
        !(ctx->job && (psp2sgx_job_uses_bo(ctx->job, dst->bo, false) ||
                       psp2sgx_job_uses_bo(ctx->job, src->bo, true))) &&
        psp2sgx_bo_wait(dst->bo, PSP2SGX_BO_WAIT_WRITE, 0) &&
@@ -1222,6 +1224,7 @@ resource_copy_region(struct pipe_context *pctx, struct pipe_resource *pdst, unsi
                }
             }
          }
+         dst->color_invalid = false;
          return;
       }
    }

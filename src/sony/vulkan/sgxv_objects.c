@@ -174,7 +174,8 @@ host_set(struct sgxv_device *dev, struct sgxv_event *event, uint32_t value)
 {
    struct pipe_fence_handle *old;
 
-   simple_mtx_lock(&dev->lock);
+   /* event_lock alone protects event->fence/set so vkSetEvent() never blocks
+    * behind a queue thread replaying a command buffer under dev->lock. */
    mtx_lock(&dev->event_lock);
    old = event->fence;
    event->fence = NULL;
@@ -184,7 +185,6 @@ host_set(struct sgxv_device *dev, struct sgxv_event *event, uint32_t value)
    mtx_unlock(&dev->event_lock);
    if (old)
       dev->pscreen->fence_reference(dev->pscreen, &old, NULL);
-   simple_mtx_unlock(&dev->lock);
 }
 
 VKAPI_ATTR VkResult VKAPI_CALL
