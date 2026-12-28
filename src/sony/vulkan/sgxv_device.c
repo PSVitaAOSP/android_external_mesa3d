@@ -711,6 +711,9 @@ sgxv_queue_submit(struct vk_queue *vk_queue, struct vk_queue_submit *submit)
             if (wait_fence) {
                dev->pctx->fence_server_sync(dev->pctx, wait_fence, 0);
                dev->pscreen->fence_reference(dev->pscreen, &wait_fence, NULL);
+            } else {
+               result = vk_errorf(dev, VK_ERROR_OUT_OF_HOST_MEMORY,
+                                  "failed to import wait sync_file");
             }
          }
       } else {

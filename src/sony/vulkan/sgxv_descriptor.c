@@ -368,7 +368,7 @@ sgxv_UpdateDescriptorSets(VkDevice _device, uint32_t descriptorWriteCount,
          struct sgxv_descriptor *dd = descriptor_at(dst, c->dstBinding, c->dstArrayElement + j);
          const struct sgxv_descriptor *sd = descriptor_at(src, c->srcBinding, c->srcArrayElement + j);
 
-         if (dd && sd)
+         if (dd && sd && dd->type == sd->type)
             *dd = *sd;
       }
    }

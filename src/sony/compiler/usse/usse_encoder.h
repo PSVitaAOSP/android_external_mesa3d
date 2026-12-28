@@ -294,7 +294,7 @@ public:
     /// One F32 vector instruction on a unified-store destination's pair (or an internal one).
     void VecPair(VecOp op, Dst dst, Src src1, Src src2, Pred pred, bool nosched);
     /// Vec's and Vec16's instruction word, as given.
-    void VecWord(VecOp op, Dst dst, Src src1, Src src2, Pred pred, bool nosched);
+    void VecWord(VecOp op, Dst dst, Src src1, Src src2, Pred pred);
     /// dst = src1 * i<gpi0> + i<gpi1>, four-wide (or three-wide) f32; dst is any bank. The
     /// predicate is the short form: none, p0 or !p0 only.
     void Mad(Dst dst, Src src1, Src gpi0, Src gpi1, bool vec4, Pred pred = Pred::None,

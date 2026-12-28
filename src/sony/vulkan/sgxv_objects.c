@@ -130,10 +130,16 @@ sgxv_DestroyEvent(VkDevice _device, VkEvent _event, const VkAllocationCallbacks 
    VK_FROM_HANDLE(sgxv_device, dev, _device);
    VK_FROM_HANDLE(sgxv_event, event, _event);
 
+   struct pipe_fence_handle *old;
+
    if (!event)
       return;
-   if (event->fence)
-      dev->pscreen->fence_reference(dev->pscreen, &event->fence, NULL);
+   mtx_lock(&dev->event_lock);
+   old = event->fence;
+   event->fence = NULL;
+   mtx_unlock(&dev->event_lock);
+   if (old)
+      dev->pscreen->fence_reference(dev->pscreen, &old, NULL);
    vk_object_free(&dev->vk, pAllocator, event);
 }
 
@@ -274,6 +280,9 @@ sgxv_GetQueryPoolResults(VkDevice _device, VkQueryPool queryPool, uint32_t first
    VK_FROM_HANDLE(sgxv_query_pool, pool, queryPool);
    VkResult result = VK_SUCCESS;
 
+   if (firstQuery > pool->vk.query_count ||
+       queryCount > pool->vk.query_count - firstQuery)
+      return vk_errorf(dev, VK_ERROR_UNKNOWN, "query range out of bounds");
    simple_mtx_lock(&dev->lock);
    for (uint32_t i = 0; i < queryCount; i++) {
       const uint32_t q = firstQuery + i;

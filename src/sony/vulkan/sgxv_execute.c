@@ -83,7 +83,7 @@ struct exec {
    /* the state objects made from both, current */
    void *rast, *dsa;
    unsigned last_rast_idx, last_dsa_idx;
-   bool dirty_pipeline, dirty_rast, dirty_dsa, dirty_viewport, dirty_vb,
+   bool dirty_pipeline, dirty_compute, dirty_rast, dirty_dsa, dirty_viewport, dirty_vb,
         dirty_blend_color, dirty_stencil_ref, dirty_push;
    uint8_t dirty_sets[BIND_POINTS];
    unsigned bound_samplers[MESA_SHADER_STAGES];
@@ -91,6 +91,7 @@ struct exec {
    unsigned bound_images[MESA_SHADER_STAGES];
    struct sgxv_buffer *bound_ubo[BIND_POINTS][SGX_MAX_UBOS];
    unsigned bound_ubo_count[BIND_POINTS];
+   unsigned max_ubo_slot;
    struct sgxv_buffer *bound_ssbo[BIND_POINTS][SGX_MAX_SSBOS];
    unsigned bound_ssbo_count[BIND_POINTS];
    struct sgxv_buffer *bound_img_buf[BIND_POINTS][SGX_MAX_IMAGES];
@@ -735,7 +736,7 @@ bind_descriptors(struct exec *x, enum bind_point bp)
    };
 
    const uint8_t dirty = x->dirty_sets[bp];
-   const bool full = (bp == BIND_COMPUTE) || x->dirty_pipeline;
+   const bool full = (bp == BIND_COMPUTE) ? x->dirty_compute : x->dirty_pipeline;
    uint8_t dirty_kinds = full ? 0xffu : 0u;
    bool any_ssbo = false, any_image = false;
 
@@ -808,6 +809,9 @@ bind_descriptors(struct exec *x, enum bind_point bp)
          }
 
          for (uint32_t i = 0; i < bl->count; i++) {
+            if (bl->first >= bs->set->layout->descriptor_count ||
+                i >= bs->set->layout->descriptor_count - bl->first)
+               return vk_errorf(x->dev, VK_ERROR_UNKNOWN, "descriptor index out of range");
             const struct sgxv_descriptor *d = &bs->set->descriptors[bl->first + i];
             const unsigned at = slot[kind] + i;
 
@@ -820,11 +824,15 @@ bind_descriptors(struct exec *x, enum bind_point bp)
                x->bound_ubo[bp][at + 1] = d->buffer.buffer;
                if (!d->buffer.buffer)
                   break;
+               uint64_t rel_off = d->buffer.offset;
+               if (dynamic && bl->dynamic_first + i < SGXV_MAX_DYNAMIC_BUFFERS)
+                  rel_off += bs->dynamic_offsets[bl->dynamic_first + i];
+               const uint64_t buf_size = d->buffer.buffer->vk.size;
+               const uint64_t clamped_off = MIN2(rel_off, buf_size);
+               const uint64_t clamped_size = MIN2(d->buffer.range, buf_size - clamped_off);
                cb.buffer = d->buffer.buffer->mem->buffer;
-               cb.buffer_offset = (uint32_t)(d->buffer.buffer->offset + d->buffer.offset);
-               if (dynamic)
-                  cb.buffer_offset += bs->dynamic_offsets[bl->dynamic_first + i];
-               cb.buffer_size = (uint32_t)d->buffer.range;
+               cb.buffer_offset = (uint32_t)(d->buffer.buffer->offset + clamped_off);
+               cb.buffer_size = (uint32_t)clamped_size;
                for (unsigned s = 0; s < num_stages; s++) {
                   if (bl->stages & sgxv_vk_stage(stages[s]))
                      x->pctx->set_constant_buffer(x->pctx, stages[s], at + 1, &cb);
@@ -839,11 +847,17 @@ bind_descriptors(struct exec *x, enum bind_point bp)
                   break;
                any_ssbo = true;
                mark_buffer_gpu_written(d->buffer.buffer);
-               ssbos[at].buffer = d->buffer.buffer->mem->buffer;
-               ssbos[at].buffer_offset = (unsigned)(d->buffer.buffer->offset + d->buffer.offset);
-               if (dynamic)
-                  ssbos[at].buffer_offset += bs->dynamic_offsets[bl->dynamic_first + i];
-               ssbos[at].buffer_size = (unsigned)d->buffer.range;
+               {
+                  uint64_t rel_off = d->buffer.offset;
+                  if (dynamic && bl->dynamic_first + i < SGXV_MAX_DYNAMIC_BUFFERS)
+                     rel_off += bs->dynamic_offsets[bl->dynamic_first + i];
+                  const uint64_t buf_size = d->buffer.buffer->vk.size;
+                  const uint64_t clamped_off = MIN2(rel_off, buf_size);
+                  const uint64_t clamped_size = MIN2(d->buffer.range, buf_size - clamped_off);
+                  ssbos[at].buffer = d->buffer.buffer->mem->buffer;
+                  ssbos[at].buffer_offset = (unsigned)(d->buffer.buffer->offset + clamped_off);
+                  ssbos[at].buffer_size = (unsigned)clamped_size;
+               }
                break;
             case SGXV_SLOT_TEXTURE:
                /* on the stages' units (bind_textures) */
@@ -871,15 +885,17 @@ bind_descriptors(struct exec *x, enum bind_point bp)
       }
    }
    {
-      const unsigned n_ubo = slot[SGXV_SLOT_UBO];
-      for (unsigned u = n_ubo + 1; u <= x->bound_ubo_count[bp]; u++)
+      const unsigned n_ubo = MIN2(slot[SGXV_SLOT_UBO], SGX_MAX_UBOS - 1u);
+      for (unsigned u = n_ubo + 1; u <= x->bound_ubo_count[bp] && u < SGX_MAX_UBOS; u++)
          x->bound_ubo[bp][u] = NULL;
       x->bound_ubo_count[bp] = n_ubo;
+      if (n_ubo > x->max_ubo_slot)
+         x->max_ubo_slot = n_ubo;
    }
    if (need_ssbo)
-      x->bound_ssbo_count[bp] = any_ssbo ? slot[SGXV_SLOT_SSBO] : 0u;
+      x->bound_ssbo_count[bp] = any_ssbo ? MIN2(slot[SGXV_SLOT_SSBO], SGX_MAX_SSBOS) : 0u;
    if (need_image)
-      x->bound_img_buf_count[bp] = any_image ? slot[SGXV_SLOT_IMAGE] : 0u;
+      x->bound_img_buf_count[bp] = any_image ? MIN2(slot[SGXV_SLOT_IMAGE], SGX_MAX_IMAGES) : 0u;
    for (unsigned s = 0; s < num_stages; s++) {
       if (need_tex && (pipeline->units[stages[s]].count || x->bound_samplers[stages[s]])) {
          VkResult result = bind_textures(x, bp, stages[s], &pipeline->units[stages[s]]);
@@ -888,7 +904,7 @@ bind_descriptors(struct exec *x, enum bind_point bp)
             return result;
       }
       if (need_ssbo && (any_ssbo || x->bound_ssbos[stages[s]])) {
-         const unsigned n_ssbo = any_ssbo ? slot[SGXV_SLOT_SSBO] : 0u;
+         const unsigned n_ssbo = any_ssbo ? MIN2(slot[SGXV_SLOT_SSBO], SGX_MAX_SSBOS) : 0u;
          const unsigned bind_n = MAX2(n_ssbo, x->bound_ssbos[stages[s]]);
          if (bind_n)
             x->pctx->set_shader_buffers(x->pctx, stages[s], 0, bind_n, ssbos,
@@ -896,7 +912,7 @@ bind_descriptors(struct exec *x, enum bind_point bp)
          x->bound_ssbos[stages[s]] = n_ssbo;
       }
       if (need_image && (any_image || x->bound_images[stages[s]])) {
-         const unsigned n_img = any_image ? slot[SGXV_SLOT_IMAGE] : 0u;
+         const unsigned n_img = any_image ? MIN2(slot[SGXV_SLOT_IMAGE], SGX_MAX_IMAGES) : 0u;
          const unsigned prev_img = x->bound_images[stages[s]];
          const unsigned unbind_n = prev_img > n_img ? prev_img - n_img : 0u;
          if (n_img || unbind_n)
@@ -1306,8 +1322,14 @@ bind_descriptor_sets(struct exec *x, const VkBindDescriptorSetsInfo *info)
          struct bound_set *bs = &x->sets[bp][info->firstSet + i];
 
          bs->set = set;
-         for (uint32_t j = 0; set && j < set->layout->vk.dynamic_descriptor_count; j++)
+         for (uint32_t j = 0; set && j < set->layout->vk.dynamic_descriptor_count; j++) {
+            if (dynamic >= info->dynamicOffsetCount) {
+               mesa_loge_once("sgxv: bind_descriptor_sets dynamicOffsetCount too small (%u/%u)",
+                              dynamic, info->dynamicOffsetCount);
+               break;
+            }
             bs->dynamic_offsets[j] = info->pDynamicOffsets[dynamic++];
+         }
          x->dirty_sets[bp] |= (uint8_t)(1u << (info->firstSet + i));
       }
    }
@@ -1398,11 +1420,12 @@ dispatch(struct exec *x, const uint32_t groups[3], struct sgxv_buffer *indirect,
       return vk_errorf(NULL, VK_ERROR_UNKNOWN, "a compute program the GL driver refused");
    psp2sgx_context(x->pctx)->variant_cache_cookie = p->cache;
    x->pctx->bind_compute_state(x->pctx, p->cs);
-   if (x->dirty_sets[BIND_COMPUTE]) {
+   if (x->dirty_compute || x->dirty_sets[BIND_COMPUTE]) {
       VkResult result = bind_descriptors(x, BIND_COMPUTE);
 
       if (result != VK_SUCCESS)
          return result;
+      x->dirty_compute = false;
       x->dirty_sets[BIND_COMPUTE] = 0;
    }
    for (unsigned i = 0; i < 3; i++) {
@@ -1782,6 +1805,7 @@ copy16(struct exec *x, struct sgxv_buffer *buf, struct sgxv_image_plane *img,
    x->pctx->set_shader_buffers(x->pctx, MESA_SHADER_COMPUTE, 0, 1, &sb, to_image ? 0 : 1);
    x->pctx->set_shader_images(x->pctx, MESA_SHADER_COMPUTE, 0, 1, 0, &iv);
    x->pctx->launch_grid(x->pctx, &info);
+   x->dirty_compute = true;
    x->dirty_sets[BIND_GRAPHICS] = x->dirty_sets[BIND_COMPUTE] = 0xff;
    return VK_SUCCESS;
 }
@@ -1993,6 +2017,7 @@ zs_copy(struct exec *x, struct sgxv_buffer *buf, struct sgxv_image_plane *img,
                                mode == ZS_STENCIL_OUT ? 1 : 0);
    x->pctx->set_shader_images(x->pctx, MESA_SHADER_COMPUTE, 0, 1, 0, &iv);
    x->pctx->launch_grid(x->pctx, &info);
+   x->dirty_compute = true;
    x->dirty_sets[BIND_GRAPHICS] = x->dirty_sets[BIND_COMPUTE] = 0xff;
    return VK_SUCCESS;
 }
@@ -2570,15 +2595,21 @@ unbind(struct exec *x)
 {
    struct pipe_context *pctx = x->pctx;
 
+   const unsigned ubo_end = MIN2(x->max_ubo_slot + 1u, (unsigned)SGX_MAX_UBOS);
+
    /* nothing of the command buffer stays bound: a pipeline may go once it has ended, and
     * memory once nothing uses it */
    for (mesa_shader_stage s = MESA_SHADER_VERTEX; s <= MESA_SHADER_COMPUTE; s++) {
-      for (unsigned i = 0; i < SGX_MAX_UBOS; i++)
+      for (unsigned i = 0; i < ubo_end; i++)
          pctx->set_constant_buffer(pctx, s, i, NULL);
-      pctx->set_sampler_views(pctx, s, 0, 0, SGX_MAX_SAMPLERS, NULL);
-      pctx->bind_sampler_states(pctx, s, 0, SGX_MAX_SAMPLERS, NULL);
-      pctx->set_shader_buffers(pctx, s, 0, SGX_MAX_SSBOS, NULL, 0);
-      pctx->set_shader_images(pctx, s, 0, 0, SGX_MAX_IMAGES, NULL);
+      if (x->bound_samplers[s]) {
+         pctx->set_sampler_views(pctx, s, 0, 0, x->bound_samplers[s], NULL);
+         pctx->bind_sampler_states(pctx, s, 0, x->bound_samplers[s], NULL);
+      }
+      if (x->bound_ssbos[s])
+         pctx->set_shader_buffers(pctx, s, 0, x->bound_ssbos[s], NULL, 0);
+      if (x->bound_images[s])
+         pctx->set_shader_images(pctx, s, 0, 0, x->bound_images[s], NULL);
    }
    pctx->set_vertex_buffers(pctx, 0, NULL);
    pctx->bind_compute_state(pctx, NULL);
@@ -2606,6 +2637,7 @@ replay(struct exec *x, struct sgxv_cmd_buffer *cmd)
       case VK_CMD_BIND_PIPELINE:
          if (e->u.bind_pipeline.pipeline_bind_point == VK_PIPELINE_BIND_POINT_COMPUTE) {
             x->compute = sgxv_pipeline_from_handle(e->u.bind_pipeline.pipeline);
+            x->dirty_compute = true;
             x->dirty_sets[BIND_COMPUTE] = 0xff;
             break;
          }
@@ -2688,6 +2720,7 @@ replay(struct exec *x, struct sgxv_cmd_buffer *cmd)
          }
          memcpy(x->push + p->offset, p->pValues, p->size);
          x->dirty_push = true;
+         x->dirty_compute = true;
          x->dirty_sets[BIND_COMPUTE] = 0xff;
          break;
       }

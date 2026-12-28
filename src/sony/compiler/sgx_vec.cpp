@@ -13678,7 +13678,12 @@ sgx_shader_init_sa_dyn(struct sgx_shader *sh)
    uint32_t slot_base = 0;
    if (all_uniform && n > 0) {
       slots = static_cast<uint32_t *>(malloc(n * sizeof(uint32_t)));
-      if (slots) {
+      if (!slots) {
+         free(dyn);
+         free(tmpl);
+         return;
+      }
+      {
          dyn_base = dyn[0];
          slot_base = sh->sa[dyn[0]].value;
          contig = true;

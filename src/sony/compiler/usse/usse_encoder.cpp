@@ -1148,10 +1148,10 @@ void Encoder::VecPair(VecOp op, Dst dst, Src src1, Src src2, Pred pred, bool nos
         }
         src2.swz = pair;
     }
-    VecWord(op, dst, src1, src2, pred, nosched);
+    VecWord(op, dst, src1, src2, pred);
 }
 
-void Encoder::VecWord(VecOp op, Dst dst, Src src1, Src src2, Pred pred, bool nosched) {
+void Encoder::VecWord(VecOp op, Dst dst, Src src1, Src src2, Pred pred) {
     dst.reg = Map(dst.reg);
     src1.reg = Map(src1.reg);
     src2.reg = Map(src2.reg);
@@ -1184,7 +1184,7 @@ void Encoder::Vec16(VecOp op, Dst dst, Src src1, Src src2, Pred pred, bool nosch
     dst.mask = lane_mask
                    ? (lane_mask & 0xfu)
                    : static_cast<uint8_t>(((dst.mask & 1) ? 0x3 : 0) | ((dst.mask & 2) ? 0xc : 0));
-    VecWord(op, dst, src1, src2, pred, nosched);
+    VecWord(op, dst, src1, src2, pred);
     // Same fields, the opcode selects the f16 unit.
     uint64_t& word = words.back();
     word = (word & ~(0x1full << 59)) | (0b00010ull << 59);

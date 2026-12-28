@@ -226,8 +226,6 @@ st_update_blend( struct st_context *st )
    unsigned num_state = 1;
    unsigned i, j;
 
-   blend->max_rt = MAX2(1, num_cb) - 1;
-
    bool need_independent_blend = num_cb > 1 &&
       (blend_per_rt(st, num_cb) || colormask_per_rt(ctx, num_cb));
 

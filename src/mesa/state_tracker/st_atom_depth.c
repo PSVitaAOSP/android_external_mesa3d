@@ -120,9 +120,8 @@ st_update_depth_stencil_alpha(struct st_context *st)
       }
       else {
          /* This should be unnecessary. Drivers must not expect this to
-          * contain valid data, except the enabled bit
+          * contain valid data, except the enabled bit (zeroed above).
           */
-         dsa->stencil[1] = dsa->stencil[0];
          dsa->stencil[1].enabled = 0;
          sr.ref_value[1] = sr.ref_value[0];
       }

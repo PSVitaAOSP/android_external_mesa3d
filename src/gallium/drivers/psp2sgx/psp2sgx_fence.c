@@ -94,6 +94,8 @@ fence_finish(struct pipe_screen *pscreen, struct pipe_context *ctx,
 static int
 fence_get_fd(struct pipe_screen *pscreen, struct pipe_fence_handle *f)
 {
+   if (!f)
+      return -1;
    if (f->fd < 0) {
       struct psp2sgx_screen *screen = psp2sgx_screen(pscreen);
 

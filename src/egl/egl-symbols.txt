@@ -28,6 +28,7 @@ eglGetProcAddress
 eglGetSyncAttrib
 eglInitialize
 eglMakeCurrent
+eglMesaGetDirectGLAPI
 eglQueryAPI
 eglQueryContext
 eglQueryString

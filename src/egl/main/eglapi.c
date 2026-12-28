@@ -2817,6 +2817,46 @@ eglGetProcAddress(const char *procname)
    RETURN_EGL_SUCCESS(NULL, ret);
 }
 
+PUBLIC int EGLAPIENTRY
+eglMesaGetDirectGLAPI(char const * const *names, void **out, size_t count);
+
+PUBLIC int EGLAPIENTRY
+eglMesaGetDirectGLAPI(char const * const *names, void **out, size_t count)
+{
+   _EGLContext *cur = _eglGetCurrentContext();
+   struct _glapi_table *tbl;
+   void *const *procs;
+   unsigned table_size;
+   int resolved = 0;
+
+   if (!cur || cur->ClientAPI != EGL_OPENGL_ES_API || cur->ClientMajorVersion < 2)
+      return 0;
+   tbl = _mesa_glapi_get_dispatch();
+   table_size = _mesa_glapi_get_dispatch_table_size();
+   if (!tbl || !table_size)
+      return 0;
+   procs = (void *const *)tbl;
+
+   for (size_t i = 0; i < count; i++) {
+      const char *name = names[i];
+      int off;
+
+      if (!name)
+         break;
+      /* Keep Android's GL_EXT_debug_marker wrapper no-ops intact. */
+      if (!strcmp(name, "glInsertEventMarkerEXT") ||
+          !strcmp(name, "glPushGroupMarkerEXT") ||
+          !strcmp(name, "glPopGroupMarkerEXT"))
+         continue;
+      off = _mesa_glapi_get_proc_offset(name);
+      if (off >= 0 && (unsigned)off < table_size && procs[off]) {
+         out[i] = procs[off];
+         resolved++;
+      }
+   }
+   return resolved;
+}
+
 static int
 _eglLockDisplayInterop(EGLDisplay dpy, EGLContext context, _EGLDisplay **disp,
                        _EGLContext **ctx)
