@@ -175,6 +175,7 @@ struct u_vbuf {
    uint8_t num_real_vertex_buffers;
    bool vertex_buffers_dirty;
    uint32_t enabled_vb_mask;
+   bool fast_path_vb_ok;
 
    uint32_t unaligned_vb_mask[2]; //16/32bit
 
@@ -422,10 +423,32 @@ u_vbuf_set_vertex_elements_internal(struct u_vbuf *mgr,
    return ve;
 }
 
+static inline void
+u_vbuf_update_fast_path(struct u_vbuf *mgr)
+{
+   if (!mgr->ve) {
+      mgr->fast_path_vb_ok = false;
+      return;
+   }
+   const uint32_t used_vb_mask = mgr->ve->used_vb_mask;
+   uint32_t misaligned = 0;
+
+   if (!mgr->caps.attrib_element_unaligned) {
+      for (unsigned i = 0; i < ARRAY_SIZE(mgr->unaligned_vb_mask); i++)
+         misaligned |= mgr->ve->vb_align_mask[i] & mgr->unaligned_vb_mask[i];
+   }
+   const uint32_t incompatible_vb_mask =
+      (mgr->incompatible_vb_mask | mgr->ve->incompatible_vb_mask | misaligned) & used_vb_mask;
+   mgr->fast_path_vb_ok = !incompatible_vb_mask &&
+                          !mgr->ve->incompatible_elem_mask &&
+                          !(mgr->user_vb_mask & used_vb_mask);
+}
+
 void u_vbuf_set_vertex_elements(struct u_vbuf *mgr,
                                 const struct cso_velems_state *velems)
 {
    mgr->ve = u_vbuf_set_vertex_elements_internal(mgr, velems);
+   u_vbuf_update_fast_path(mgr);
 }
 
 void u_vbuf_set_flatshade_first(struct u_vbuf *mgr, bool flatshade_first)
@@ -436,6 +459,7 @@ void u_vbuf_set_flatshade_first(struct u_vbuf *mgr, bool flatshade_first)
 void u_vbuf_unset_vertex_elements(struct u_vbuf *mgr)
 {
    mgr->ve = NULL;
+   mgr->fast_path_vb_ok = false;
 }
 
 void u_vbuf_destroy(struct u_vbuf *mgr)
@@ -1005,6 +1029,7 @@ void u_vbuf_set_vertex_buffers(struct u_vbuf *mgr,
       mgr->unaligned_vb_mask[0] = 0;
       mgr->unaligned_vb_mask[1] = 0;
       mgr->vertex_buffers_dirty = false;
+      u_vbuf_update_fast_path(mgr);
 
       pipe->set_vertex_buffers(pipe, 0, NULL);
       return;
@@ -1088,6 +1113,7 @@ void u_vbuf_set_vertex_buffers(struct u_vbuf *mgr,
    mgr->unaligned_vb_mask[0] = unaligned_vb_mask[0];
    mgr->unaligned_vb_mask[1] = unaligned_vb_mask[1];
    mgr->vertex_buffers_dirty = true;
+   u_vbuf_update_fast_path(mgr);
 }
 
 static ALWAYS_INLINE bool
@@ -1434,6 +1460,25 @@ void u_vbuf_draw_vbo(struct pipe_context *pipe, const struct pipe_draw_info *inf
                      unsigned num_draws)
 {
    struct u_vbuf *mgr = pipe->vbuf;
+
+   /* Normal draw. No fallback and no user buffers. */
+   if (likely(mgr->fast_path_vb_ok &&
+              (info->index_size != 1 || !mgr->caps.rewrite_ubyte_ibs) &&
+              (!info->primitive_restart ||
+               (info->restart_index == util_prim_restart_index_from_size(info->index_size) ||
+                !mgr->caps.rewrite_restart_index) &&
+               (mgr->caps.supported_restart_modes & BITFIELD_BIT(info->mode))) &&
+              (mgr->caps.supported_prim_modes & BITFIELD_BIT(info->mode)))) {
+
+      /* Set vertex buffers if needed. */
+      if (unlikely(mgr->vertex_buffers_dirty)) {
+         u_vbuf_set_driver_vertex_buffers(mgr);
+      }
+
+      pipe->draw_vbo(pipe, info, drawid_offset, indirect, draws, num_draws);
+      return;
+   }
+
    int start_vertex;
    unsigned min_index;
    unsigned num_vertices;
@@ -1453,26 +1498,6 @@ void u_vbuf_draw_vbo(struct pipe_context *pipe, const struct pipe_draw_info *inf
    }
    const uint32_t incompatible_vb_mask =
       (mgr->incompatible_vb_mask | mgr->ve->incompatible_vb_mask | misaligned) & used_vb_mask;
-
-   /* Normal draw. No fallback and no user buffers. */
-   if (!incompatible_vb_mask &&
-       !mgr->ve->incompatible_elem_mask &&
-       !user_vb_mask &&
-       (info->index_size != 1 || !mgr->caps.rewrite_ubyte_ibs) &&
-       (!info->primitive_restart ||
-        info->restart_index == fixed_restart_index ||
-        !mgr->caps.rewrite_restart_index) &&
-       (!info->primitive_restart || mgr->caps.supported_restart_modes & BITFIELD_BIT(info->mode)) &&
-       mgr->caps.supported_prim_modes & BITFIELD_BIT(info->mode)) {
-
-      /* Set vertex buffers if needed. */
-      if (mgr->vertex_buffers_dirty) {
-         u_vbuf_set_driver_vertex_buffers(mgr);
-      }
-
-      pipe->draw_vbo(pipe, info, drawid_offset, indirect, draws, num_draws);
-      return;
-   }
 
    for (unsigned d = 0; d < num_draws; d++) {
       struct pipe_draw_info new_info = *info;
@@ -1785,6 +1810,7 @@ void u_vbuf_restore_vertex_elements(struct u_vbuf *mgr)
       struct pipe_context *pipe = mgr->pipe;
 
       mgr->ve = mgr->ve_saved;
+      u_vbuf_update_fast_path(mgr);
       pipe->bind_vertex_elements_state(pipe,
                                        mgr->ve ? mgr->ve->driver_cso : NULL);
    }

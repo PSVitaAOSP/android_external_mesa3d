@@ -115,7 +115,9 @@ st_upload_constants(struct st_context *st, struct gl_program *prog, mesa_shader_
       struct pipe_constant_buffer cb;
       const uint paramBytes = params->NumParameterValues * sizeof(GLfloat);
 
-      _mesa_shader_write_subroutine_indices(st->ctx, stage);
+      struct gl_program *cur = st->ctx->_Shader->CurrentProgram[stage];
+      if (unlikely(cur && cur->sh.NumSubroutineUniformRemapTable))
+         _mesa_shader_write_subroutine_indices(st->ctx, stage);
 
       cb.buffer = NULL;
       cb.user_buffer = NULL;

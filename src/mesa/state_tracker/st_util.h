@@ -138,6 +138,23 @@ st_validate_state(struct st_context *st, const st_state_bitset pipeline_state_ma
    }
 }
 
+static inline void
+st_validate_render_state(struct st_context *st)
+{
+   struct gl_context *ctx = st->ctx;
+   st_state_bitset dirty;
+
+   BITSET_AND(dirty, st->active_render_states, ctx->NewDriverState);
+
+   if (!BITSET_IS_EMPTY(dirty)) {
+      BITSET_ANDNOT(ctx->NewDriverState, ctx->NewDriverState, dirty);
+
+      unsigned i;
+      BITSET_FOREACH_SET(i, dirty, ST_NUM_ATOMS)
+         st->update_functions[i](st);
+   }
+}
+
 #ifdef __cplusplus
 }
 #endif

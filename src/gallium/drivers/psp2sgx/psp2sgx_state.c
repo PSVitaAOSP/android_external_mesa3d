@@ -578,7 +578,7 @@ bind_vertex_elements(struct pipe_context *pctx, void *hwcso)
    struct psp2sgx_context *ctx = psp2sgx_context(pctx);
 
    ctx->vtx = hwcso;
-   ctx->dirty |= PSP2SGX_DIRTY_VERTEX | PSP2SGX_DIRTY_PROGRAM;
+   ctx->dirty |= PSP2SGX_DIRTY_VERTEX;
 }
 
 static void
@@ -590,7 +590,6 @@ set_vertex_buffers(struct pipe_context *pctx, unsigned count,
    /* takes over the caller's references */
    util_set_vertex_buffers_count(ctx->vertex_buffers,
                                  &ctx->num_vertex_buffers, vb, count);
-   ctx->dirty |= PSP2SGX_DIRTY_VERTEX;
 }
 
 /* ---- the rest of the bound state ---- */
@@ -656,6 +655,7 @@ set_framebuffer_state(struct pipe_context *pctx,
    ctx->zs_has_stencil = fb->zsbuf.texture &&
                          util_format_has_stencil(util_format_description(fb->zsbuf.format));
    ctx->zs_target_ok = !fb->zsbuf.texture || psp2sgx_zs_target_ok(&ctx->framebuffer.zsbuf);
+   psp2sgx_update_draw_slow_flags(ctx);
    ctx->dirty |= PSP2SGX_DIRTY_FRAMEBUFFER | PSP2SGX_DIRTY_PROGRAM;
    ctx->raster_dirty = true;
    ctx->clip_dirty = true;

@@ -483,6 +483,49 @@ _mesa_set_framebuffer_srgb(struct gl_context *ctx, GLboolean state)
 void
 _mesa_set_enable(struct gl_context *ctx, GLenum cap, GLboolean state)
 {
+   /* Fast-path the hottest GLES draw-state toggles ahead of the large switch. */
+   if (cap == GL_BLEND) {
+      GLbitfield newEnabled =
+         state * ((1 << ctx->Const.MaxDrawBuffers) - 1);
+      if (newEnabled != ctx->Color.BlendEnabled) {
+         _mesa_flush_vertices_for_blend_adv(ctx, newEnabled,
+                                            ctx->Color._AdvancedBlendMode);
+         ctx->PopAttribState |= GL_ENABLE_BIT;
+         ctx->Color.BlendEnabled = newEnabled;
+         _mesa_update_allow_draw_out_of_order(ctx);
+         _mesa_update_valid_to_render_state(ctx);
+      }
+      return;
+   }
+   if (cap == GL_DEPTH_TEST) {
+      if (ctx->Depth.Test == state)
+         return;
+      FLUSH_VERTICES(ctx, 0, GL_DEPTH_BUFFER_BIT | GL_ENABLE_BIT);
+      ST_SET_STATE(ctx->NewDriverState, ST_NEW_DSA);
+      ctx->Depth.Test = state;
+      _mesa_update_allow_draw_out_of_order(ctx);
+      return;
+   }
+   if (cap == GL_CULL_FACE) {
+      if (ctx->Polygon.CullFlag == state)
+         return;
+      FLUSH_VERTICES(ctx, 0, GL_POLYGON_BIT | GL_ENABLE_BIT);
+      ST_SET_STATE(ctx->NewDriverState, ST_NEW_RASTERIZER);
+      ctx->Polygon.CullFlag = state;
+      _mesa_update_edgeflag_state_vao(ctx);
+      return;
+   }
+   if (cap == GL_SCISSOR_TEST) {
+      GLbitfield newEnabled =
+         state * ((1 << ctx->Const.MaxViewports) - 1);
+      if (newEnabled != ctx->Scissor.EnableFlags) {
+         FLUSH_VERTICES(ctx, 0, GL_SCISSOR_BIT | GL_ENABLE_BIT);
+         ST_SET_STATE2(ctx->NewDriverState, ST_NEW_SCISSOR, ST_NEW_RASTERIZER);
+         ctx->Scissor.EnableFlags = newEnabled;
+      }
+      return;
+   }
+
    switch (cap) {
       case GL_ALPHA_TEST:
          if (!_mesa_is_desktop_gl_compat(ctx) && !_mesa_is_gles1(ctx))

@@ -221,6 +221,8 @@ struct st_context
 
    /** This masks out unused shader resources. Only valid in draw calls. */
    st_state_bitset active_states;
+   /** Pre-masked active_states & ST_PIPELINE_RENDER_STATE_MASK. */
+   st_state_bitset active_render_states;
 
    /**
     * The number of currently active queries (excluding timer queries).

@@ -13631,6 +13631,7 @@ sgx_compile(struct nir_shader *s, const struct sgx_key *key,
       free(sh->mem_literals);
       free(sh->mem_tex);
       free(sh->sa_dyn_idx);
+      free(sh->sa_dyn_slot);
       free(sh->sa_template);
       free(sh->sa);
       free(sh);
@@ -13663,8 +13664,23 @@ sgx_shader_init_sa_dyn(struct sgx_shader *sh)
          dyn[n++] = static_cast<uint8_t>(i);
       }
    }
+   uint32_t *slots = NULL;
+   uint32_t max_slot = 0;
+   if (all_uniform && n > 0) {
+      slots = static_cast<uint32_t *>(malloc(n * sizeof(uint32_t)));
+      if (slots) {
+         for (uint16_t iter = 0; iter < n; iter++) {
+            const uint32_t slot = sh->sa[dyn[iter]].value;
+            slots[iter] = slot;
+            if (slot > max_slot)
+               max_slot = slot;
+         }
+      }
+   }
    sh->sa_dyn_idx = dyn;
+   sh->sa_dyn_slot = slots;
    sh->sa_template = tmpl;
+   sh->max_sa_dyn_slot = max_slot;
    sh->num_sa_dyn = n;
    sh->sa_dyn_all_uniform = all_uniform;
 }
@@ -13706,6 +13722,7 @@ sgx_shader_free(struct sgx_shader *sh)
    free(sh->mem_tex);
    free(sh->disasm);
    free(sh->sa_dyn_idx);
+   free(sh->sa_dyn_slot);
    free(sh->sa_template);
    free(sh->sa);
    free(sh);

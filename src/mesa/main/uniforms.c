@@ -45,6 +45,7 @@
 #include "compiler/glsl_types.h"
 #include "program/program.h"
 #include "util/bitscan.h"
+#include "util/u_range_remap.h"
 #include "api_exec_decl.h"
 
 #include "state_tracker/st_context.h"
@@ -180,10 +181,82 @@ _mesa_uniform_detach_all_driver_storage(struct gl_uniform_storage *uni)
    uni->num_driver_storage = 0;
 }
 
+static ALWAYS_INLINE bool
+uniform_float_fast(struct gl_context *ctx, GLint location,
+                   unsigned comps, const GLfloat *values)
+{
+   struct gl_shader_program *shProg = ctx->_Shader->ActiveProgram;
+
+   if (!_mesa_is_no_error_enabled(ctx) ||
+       ctx->Const.PackedDriverUniformStorage ||
+       unlikely(!shProg))
+      return false;
+   if (location == -1)
+      return true;
+
+   struct range_entry *e = util_range_remap(location, shProg->UniformRemapTable);
+   struct gl_uniform_storage *uni = e ? (struct gl_uniform_storage *)e->ptr : NULL;
+
+   if (!uni || uni == INACTIVE_UNIFORM_EXPLICIT_LOCATION)
+      return true;
+   if (uni->array_elements ||
+       uni->type->base_type != GLSL_TYPE_FLOAT ||
+       uni->type->matrix_columns != 1 ||
+       uni->type->vector_elements != comps ||
+       uni->unknown_src_ctx ||
+       uni->num_driver_storage != 1 ||
+       uni->driver_storage[0].format != uniform_native ||
+       ((uintptr_t)uni->driver_storage[0].data & 3))
+      return false;
+
+   const uint32_t *wsrc = (const uint32_t *)values;
+   uint32_t *wdst = (uint32_t *)uni->storage;
+   bool same = true;
+
+   for (unsigned i = 0; i < comps; i++) {
+      if (wdst[i] != wsrc[i]) {
+         same = false;
+         break;
+      }
+   }
+   if (same)
+      return true;
+
+   unsigned mask = uni->active_shader_mask;
+   if (mask) {
+      FLUSH_VERTICES(ctx, 0, 0);
+      do {
+         unsigned index = u_bit_scan(&mask);
+
+         assert(index < MESA_SHADER_MESH_STAGES);
+         ST_SET_STATES(ctx->NewDriverState, ctx->DriverFlags.NewShaderConstants[index]);
+      } while (mask);
+   } else {
+      FLUSH_VERTICES(ctx, _NEW_PROGRAM_CONSTANTS, 0);
+   }
+   if (uni->first_set_by) {
+      if (uni->first_set_by != ctx)
+         uni->unknown_src_ctx = true;
+   } else {
+      uni->first_set_by = ctx;
+   }
+
+   uint32_t *ddst = (uint32_t *)uni->driver_storage[0].data;
+   for (unsigned i = 0; i < comps; i++) {
+      const uint32_t v = wsrc[i];
+
+      wdst[i] = v;
+      ddst[i] = v;
+   }
+   return true;
+}
+
 void GLAPIENTRY
 _mesa_Uniform1f(GLint location, GLfloat v0)
 {
    GET_CURRENT_CONTEXT(ctx);
+   if (likely(uniform_float_fast(ctx, location, 1, &v0)))
+      return;
    _mesa_uniform(location, 1, &v0, ctx, ctx->_Shader->ActiveProgram, GLSL_TYPE_FLOAT, 1);
 }
 
@@ -194,6 +267,8 @@ _mesa_Uniform2f(GLint location, GLfloat v0, GLfloat v1)
    GLfloat v[2];
    v[0] = v0;
    v[1] = v1;
+   if (likely(uniform_float_fast(ctx, location, 2, v)))
+      return;
    _mesa_uniform(location, 1, v, ctx, ctx->_Shader->ActiveProgram, GLSL_TYPE_FLOAT, 2);
 }
 
@@ -205,6 +280,8 @@ _mesa_Uniform3f(GLint location, GLfloat v0, GLfloat v1, GLfloat v2)
    v[0] = v0;
    v[1] = v1;
    v[2] = v2;
+   if (likely(uniform_float_fast(ctx, location, 3, v)))
+      return;
    _mesa_uniform(location, 1, v, ctx, ctx->_Shader->ActiveProgram, GLSL_TYPE_FLOAT, 3);
 }
 
@@ -218,6 +295,8 @@ _mesa_Uniform4f(GLint location, GLfloat v0, GLfloat v1, GLfloat v2,
    v[1] = v1;
    v[2] = v2;
    v[3] = v3;
+   if (likely(uniform_float_fast(ctx, location, 4, v)))
+      return;
    _mesa_uniform(location, 1, v, ctx, ctx->_Shader->ActiveProgram, GLSL_TYPE_FLOAT, 4);
 }
 

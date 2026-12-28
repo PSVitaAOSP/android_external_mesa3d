@@ -228,6 +228,7 @@ psp2sgx_context_create(struct pipe_screen *pscreen, void *priv, unsigned flags)
       ctx->syncobjs[s] = c.handle;
    }
    ctx->robust = flags & PIPE_CONTEXT_ROBUST_BUFFER_ACCESS;
+   psp2sgx_update_draw_slow_flags(ctx);
    ctx->base.get_device_reset_status = get_device_reset_status;
    ctx->sample_mask = ~0u;
    ctx->dirty = PSP2SGX_DIRTY_ALL;

@@ -391,6 +391,13 @@ struct psp2sgx_context {
    unsigned fb_layers, fb_layer;
    uint8_t gs_layer;
    bool layer_held;
+#define PSP2SGX_SLOW_LAYERED   (1u << 0)
+#define PSP2SGX_SLOW_TES       (1u << 1)
+#define PSP2SGX_SLOW_ROBUST    (1u << 2)
+#define PSP2SGX_SLOW_GS        (1u << 3)
+#define PSP2SGX_SLOW_XFB       (1u << 4)
+#define PSP2SGX_SLOW_FLAT      (1u << 5)
+   uint8_t draw_slow_flags;
    /* a clear's rectangle while its quads are drawn (clear's scissor) */
    const struct pipe_scissor_state *clear_rect;
    /* a fence the next job waits for, from fence_server_sync */
@@ -501,6 +508,28 @@ void psp2sgx_flush(struct psp2sgx_context *ctx,
 /* The layer of a layered framebuffer the next render covers: the current one submitted
  * first when it changes */
 void psp2sgx_set_fb_layer(struct psp2sgx_context *ctx, unsigned layer);
+
+static inline void
+psp2sgx_update_draw_slow_flags(struct psp2sgx_context *ctx)
+{
+   uint8_t f = 0;
+
+   if (ctx->num_so_targets && ctx->vs && ctx->vs->xfb_buffers)
+      f |= PSP2SGX_SLOW_XFB;
+   if (!ctx->dispatching) {
+      if (ctx->fb_layers > 1 && !ctx->layer_held)
+         f |= PSP2SGX_SLOW_LAYERED;
+      if (ctx->tes && !ctx->tess_pass)
+         f |= PSP2SGX_SLOW_TES;
+      if (ctx->robust)
+         f |= PSP2SGX_SLOW_ROBUST;
+      if (ctx->gs)
+         f |= PSP2SGX_SLOW_GS;
+      if (ctx->fs && ctx->fs->flat_mask)
+         f |= PSP2SGX_SLOW_FLAT;
+   }
+   ctx->draw_slow_flags = f;
+}
 /* Submits the current job if it uses the resource (for writing, or at all
  * when write is true) */
 void psp2sgx_flush_for_resource(struct psp2sgx_context *ctx,

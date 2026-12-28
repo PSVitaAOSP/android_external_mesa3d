@@ -523,6 +523,7 @@ launch_grid(struct pipe_context *pctx, const struct pipe_grid_info *info)
    ctx->constbuf[0][0].offset = 0;
    ctx->constbuf[0][0].size = words * 4;
    ctx->dispatching = true;
+   psp2sgx_update_draw_slow_flags(ctx);
 
    /* each phase a job of its own: the next starts when its stores are in memory. Without
     * memory a phase runs over every group; with it each draw runs every phase, the next
@@ -574,6 +575,7 @@ launch_grid(struct pipe_context *pctx, const struct pipe_grid_info *info)
    ctx->constbuf[0][0] = cb0;
    swap_stages(ctx);
    ctx->num_so_targets = saved_so;
+   psp2sgx_update_draw_slow_flags(ctx);
    pctx->bind_vertex_elements_state(pctx, saved_vtx);
    pctx->bind_depth_stencil_alpha_state(pctx, saved_zsa);
    pctx->bind_blend_state(pctx, saved_blend);
@@ -768,8 +770,10 @@ internal_dispatch(struct psp2sgx_context *ctx, struct psp2sgx_compute **cs,
    ctx->dispatch_bo[1] = dst;
    ctx->dispatch_bo[2] = dst2;
    ctx->tess_pass = 0;
+   psp2sgx_update_draw_slow_flags(ctx);
    launch_grid(pctx, &grid);
    ctx->tess_pass = tess_pass;
+   psp2sgx_update_draw_slow_flags(ctx);
    ctx->dispatch_bo[0] = ctx->dispatch_bo[1] = ctx->dispatch_bo[2] = NULL;
    ctx->constbuf[PSP2SGX_STAGE_COMPUTE][0] = saved_cb;
    ctx->cs = saved_cs;

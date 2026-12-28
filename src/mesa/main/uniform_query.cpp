@@ -1506,7 +1506,6 @@ _mesa_uniform(GLint location, GLsizei count, const GLvoid *values,
               enum glsl_base_type basicType, unsigned src_components)
 {
    unsigned offset;
-   int size_mul = glsl_base_type_is_64bit(basicType) ? 2 : 1;
 
    struct gl_uniform_storage *uni;
    if (_mesa_is_no_error_enabled(ctx)) {
@@ -1556,16 +1555,18 @@ _mesa_uniform(GLint location, GLsizei count, const GLvoid *values,
          if (same)
             return;
 
-         st_state_bitset new_driver_state = {0};
          unsigned mask = uni->active_shader_mask;
-         while (mask) {
-            unsigned index = u_bit_scan(&mask);
+         if (mask) {
+            FLUSH_VERTICES(ctx, 0, 0);
+            do {
+               unsigned index = u_bit_scan(&mask);
 
-            assert(index < MESA_SHADER_MESH_STAGES);
-            ST_SET_STATES(new_driver_state, ctx->DriverFlags.NewShaderConstants[index]);
+               assert(index < MESA_SHADER_MESH_STAGES);
+               ST_SET_STATES(ctx->NewDriverState, ctx->DriverFlags.NewShaderConstants[index]);
+            } while (mask);
+         } else {
+            FLUSH_VERTICES(ctx, _NEW_PROGRAM_CONSTANTS, 0);
          }
-         FLUSH_VERTICES(ctx, BITSET_IS_EMPTY(new_driver_state) ? _NEW_PROGRAM_CONSTANTS : 0, 0);
-         ST_SET_STATES(ctx->NewDriverState, new_driver_state);
          if (uni->first_set_by) {
             if (uni->first_set_by != ctx)
                uni->unknown_src_ctx = true;
@@ -1589,6 +1590,7 @@ _mesa_uniform(GLint location, GLsizei count, const GLvoid *values,
          return;
    }
 
+   const int size_mul = glsl_base_type_is_64bit(basicType) ? 2 : 1;
    const unsigned components = uni->type->vector_elements;
 
    /* Page 82 (page 96 of the PDF) of the OpenGL 2.1 spec says:

@@ -78,6 +78,9 @@ void
 st_prepare_draw(struct gl_context *ctx, const st_state_bitset state_mask);
 
 void
+st_prepare_draw_render(struct gl_context *ctx);
+
+void
 st_draw_gallium(struct gl_context *ctx,
                 const struct pipe_draw_info *info,
                 unsigned drawid_offset,

@@ -474,6 +474,7 @@ bind_vs_state(struct pipe_context *pctx, void *hwcso)
    struct psp2sgx_context *ctx = psp2sgx_context(pctx);
 
    ctx->vs = hwcso;
+   psp2sgx_update_draw_slow_flags(ctx);
    ctx->dirty |= PSP2SGX_DIRTY_PROGRAM;
 }
 
@@ -483,6 +484,7 @@ bind_gs_state(struct pipe_context *pctx, void *hwcso)
    struct psp2sgx_context *ctx = psp2sgx_context(pctx);
 
    ctx->gs = hwcso;
+   psp2sgx_update_draw_slow_flags(ctx);
    ctx->dirty |= PSP2SGX_DIRTY_PROGRAM;
 }
 
@@ -501,6 +503,7 @@ bind_tes_state(struct pipe_context *pctx, void *hwcso)
    struct psp2sgx_context *ctx = psp2sgx_context(pctx);
 
    ctx->tes = hwcso;
+   psp2sgx_update_draw_slow_flags(ctx);
    ctx->dirty |= PSP2SGX_DIRTY_PROGRAM;
 }
 
@@ -510,6 +513,7 @@ bind_fs_state(struct pipe_context *pctx, void *hwcso)
    struct psp2sgx_context *ctx = psp2sgx_context(pctx);
 
    ctx->fs = hwcso;
+   psp2sgx_update_draw_slow_flags(ctx);
    ctx->dirty |= PSP2SGX_DIRTY_PROGRAM;
 }
 
@@ -811,29 +815,20 @@ variant_cache_key(struct psp2sgx_context *ctx, struct psp2sgx_program *prog,
    blob_finish(&b);
 }
 
-struct psp2sgx_variant *
-psp2sgx_get_variant(struct psp2sgx_context *ctx, struct psp2sgx_program *prog,
-                    const struct sgx_key *key)
+static __attribute__((noinline)) struct psp2sgx_variant *
+psp2sgx_compile_variant(struct psp2sgx_context *ctx, struct psp2sgx_program *prog,
+                        const struct sgx_key *key)
 {
    struct psp2sgx_screen *screen = ctx->screen;
    struct sgx_compile_options opts = {
       .print_ir = (screen->debug & PSP2SGX_DEBUG_SHADERS) != 0 ||
                   dump_variants(),
    };
-   struct psp2sgx_variant *v = prog->last;
-   struct hash_entry *entry;
+   struct psp2sgx_variant *v;
    struct blob_reader reader;
    struct nir_shader *nir;
    const char *error = NULL;
    unsigned i, seq = 0;
-
-   if (v && key_equal(&v->key, key))
-      return v;
-   entry = _mesa_hash_table_search(prog->variants, key);
-   if (entry) {
-      prog->last = entry->data;
-      return entry->data;
-   }
 
    v = CALLOC_STRUCT(psp2sgx_variant);
    if (!v)
@@ -1035,6 +1030,23 @@ upload:
    _mesa_hash_table_insert(prog->variants, &v->key, v);
    prog->last = v;
    return v;
+}
+
+struct psp2sgx_variant *
+psp2sgx_get_variant(struct psp2sgx_context *ctx, struct psp2sgx_program *prog,
+                    const struct sgx_key *key)
+{
+   struct psp2sgx_variant *v = prog->last;
+   struct hash_entry *entry;
+
+   if (v && key_equal(&v->key, key))
+      return v;
+   entry = _mesa_hash_table_search(prog->variants, key);
+   if (entry) {
+      prog->last = entry->data;
+      return entry->data;
+   }
+   return psp2sgx_compile_variant(ctx, prog, key);
 }
 
 static bool

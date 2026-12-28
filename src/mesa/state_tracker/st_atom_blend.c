@@ -232,8 +232,6 @@ st_update_blend( struct st_context *st )
    unsigned num_state = 1;
    unsigned i, j;
 
-   memset(blend, 0, sizeof(*blend));
-
    blend->max_rt = MAX2(1, num_cb) - 1;
 
    bool need_independent_blend = num_cb > 1 &&
@@ -241,6 +239,11 @@ st_update_blend( struct st_context *st )
 
    bool promote_rgb_colormasks =
       allow_rgb_colormask_promotion(st, num_cb, &need_independent_blend);
+
+   /* Matches CSO_BLEND_KEY_SIZE_RT0 in cso_context.c when independent blend is off. */
+   memset(blend, 0, need_independent_blend ? sizeof(*blend)
+                                           : offsetof(struct pipe_blend_state, rt[1]));
+   blend->max_rt = MAX2(1, num_cb) - 1;
 
    if (need_independent_blend) {
       num_state = num_cb;

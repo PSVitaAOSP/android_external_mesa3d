@@ -78,6 +78,7 @@ set_so_targets(struct pipe_context *pctx, unsigned num_targets,
       }
    }
    ctx->num_so_targets = num_targets;
+   psp2sgx_update_draw_slow_flags(ctx);
 }
 
 void

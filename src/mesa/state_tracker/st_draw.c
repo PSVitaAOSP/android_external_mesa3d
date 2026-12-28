@@ -90,6 +90,24 @@ st_prepare_draw(struct gl_context *ctx, const st_state_bitset state_mask)
 }
 
 void
+st_prepare_draw_render(struct gl_context *ctx)
+{
+   struct st_context *st = ctx->st;
+
+   /* Mesa core state should have been validated already */
+   assert(ctx->NewState == 0x0);
+
+   if (unlikely(!st->bitmap.cache.empty))
+      st_flush_bitmap_cache(st);
+
+   st_invalidate_readpix_cache(st);
+
+   /* Validate render state against pre-masked active_render_states. */
+   st_validate_render_state(st);
+   st_context_add_work(st);
+}
+
+void
 st_draw_gallium(struct gl_context *ctx,
                 const struct pipe_draw_info *info,
                 unsigned drawid_offset,
@@ -160,8 +178,7 @@ st_indirect_draw_vbo(struct gl_context *ctx,
       return;
 
    assert(stride);
-   ST_PIPELINE_RENDER_STATE_MASK(mask);
-   st_prepare_draw(ctx, mask);
+   st_prepare_draw_render(ctx);
 
    memset(&indirect, 0, sizeof(indirect));
    util_draw_init_info(&info);

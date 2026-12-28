@@ -196,6 +196,9 @@ _mesa_set_active_states(struct gl_context *ctx)
       ST_SET_STATES(ctx->st->active_states, tp->affected_states);
    if (mp)
       ST_SET_STATES(ctx->st->active_states, mp->affected_states);
+
+   ST_PIPELINE_RENDER_STATE_MASK(render_mask);
+   BITSET_AND(ctx->st->active_render_states, ctx->st->active_states, render_mask);
 }
 
 /**
@@ -455,8 +458,11 @@ update_program(struct gl_context *ctx)
       _mesa_set_active_states(ctx);
 
       /* Some drivers need to clean up previous states too */
-      if (st->screen->caps.validate_all_dirty_states)
+      if (st->screen->caps.validate_all_dirty_states) {
          ST_SET_STATES(st->active_states, dirty);
+         ST_PIPELINE_RENDER_STATE_MASK(render_mask);
+         BITSET_AND(st->active_render_states, st->active_states, render_mask);
+      }
 
       return _NEW_PROGRAM;
    }

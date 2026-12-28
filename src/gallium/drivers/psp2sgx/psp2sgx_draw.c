@@ -830,32 +830,60 @@ build_sa(struct psp2sgx_context *ctx, struct psp2sgx_job *job,
          return 0;
    }
    if (fast_dyn && sh->sa_dyn_all_uniform) {
+      const bool direct_consts = sh->sa_dyn_slot && sh->num_sa_dyn > 0 &&
+                                 sh->max_sa_dyn_slot < num_consts && consts &&
+                                 !((uintptr_t)consts & 3);
       if (reuse_lit) {
          uint32_t *prev = job->last_sa_img[stage];
 
-         for (unsigned iter = 0; iter < sh->num_sa_dyn; iter++) {
-            i = sh->sa_dyn_idx[iter];
-            const unsigned slot = sh->sa[i].value;
-            uint32_t val = 0;
+         if (direct_consts) {
+            const uint32_t *uconsts = (const uint32_t *)consts;
+            const uint32_t *slots = sh->sa_dyn_slot;
 
-            if (slot < num_consts)
-               memcpy(&val, &consts[slot], 4);
-            if (val != prev[i]) {
-               same = false;
-               in_place = true;
-               prev[i] = val;
-               for (iter++; iter < sh->num_sa_dyn; iter++) {
-                  const unsigned j = sh->sa_dyn_idx[iter];
-                  const unsigned s = sh->sa[j].value;
-                  uint32_t v2 = 0;
+            for (unsigned iter = 0; iter < sh->num_sa_dyn; iter++) {
+               const unsigned idx = sh->sa_dyn_idx[iter];
+               const uint32_t val = uconsts[slots[iter]];
 
-                  if (s < num_consts)
-                     memcpy(&v2, &consts[s], 4);
-                  prev[j] = v2;
+               if (val != prev[idx]) {
+                  same = false;
+                  in_place = true;
+                  prev[idx] = val;
+                  for (iter++; iter < sh->num_sa_dyn; iter++)
+                     prev[sh->sa_dyn_idx[iter]] = uconsts[slots[iter]];
+                  break;
                }
-               break;
+            }
+         } else {
+            for (unsigned iter = 0; iter < sh->num_sa_dyn; iter++) {
+               i = sh->sa_dyn_idx[iter];
+               const unsigned slot = sh->sa[i].value;
+               uint32_t val = 0;
+
+               if (slot < num_consts)
+                  memcpy(&val, &consts[slot], 4);
+               if (val != prev[i]) {
+                  same = false;
+                  in_place = true;
+                  prev[i] = val;
+                  for (iter++; iter < sh->num_sa_dyn; iter++) {
+                     const unsigned j = sh->sa_dyn_idx[iter];
+                     const unsigned s = sh->sa[j].value;
+                     uint32_t v2 = 0;
+
+                     if (s < num_consts)
+                        memcpy(&v2, &consts[s], 4);
+                     prev[j] = v2;
+                  }
+                  break;
+               }
             }
          }
+      } else if (direct_consts) {
+         const uint32_t *uconsts = (const uint32_t *)consts;
+         const uint32_t *slots = sh->sa_dyn_slot;
+
+         for (unsigned iter = 0; iter < sh->num_sa_dyn; iter++)
+            img_buf[sh->sa_dyn_idx[iter]] = uconsts[slots[iter]];
       } else {
          for (unsigned iter = 0; iter < sh->num_sa_dyn; iter++) {
             i = sh->sa_dyn_idx[iter];
@@ -2219,58 +2247,67 @@ draw_vbo(struct pipe_context *pctx, const struct pipe_draw_info *info,
       util_draw_multi(pctx, info, drawid_offset, indirect, draws, num_draws);
       return;
    }
-   /* A layered framebuffer: a render a layer. A geometry program writing gl_Layer draws
-    * into each, its primitives of the other layers culled (sgx_nir_gs.c); any other draw
-    * goes to layer 0 (ES 3.2 9.8) */
-   if (ctx->fb_layers > 1 && !ctx->layer_held && !ctx->dispatching) {
-      if (ctx->gs && ctx->gs->writes_layer) {
-         ctx->layer_held = true;
-         for (unsigned l = 0; l < ctx->fb_layers; l++) {
-            psp2sgx_set_fb_layer(ctx, l);
-            ctx->gs_layer = (uint8_t)(l + 1);
-            draw_vbo(pctx, info, drawid_offset, indirect, draws, num_draws);
-         }
-         ctx->gs_layer = 0;
-         ctx->layer_held = false;
-         return;
-      }
-      psp2sgx_set_fb_layer(ctx, 0);
-   }
-   /* patches: the tessellation passes (tess_draw) */
-   if (ctx->tes && !ctx->dispatching && !ctx->tess_pass) {
-      tess_draw(ctx, info, indirect, draw);
-      return;
-   }
-   if (ctx->robust && !indirect && !ctx->dispatching &&
-       robust_draw(ctx, info, drawid_offset, draw))
-      return;
    /* no restart in the VDM: the draw split where the restart index is
     * (Mesa's helper); unsplit, an 8-bit 0xff became vertex 255 and the
     * fetch read past the vertices (dEQP's primitive_restart cases hung) */
-   if (info->index_size && info->primitive_restart) {
+   if (unlikely(info->index_size && info->primitive_restart)) {
       util_draw_vbo_without_prim_restart(pctx, info, drawid_offset, indirect, draw);
       return;
    }
-   /* a geometry program reads its input primitives as the draw makes them */
-   if (ctx->gs && !ctx->dispatching) {
-      gs_draw(ctx, info, indirect, draw);
-      return;
+   const uint8_t slow = ctx->draw_slow_flags;
+   if (unlikely(slow)) {
+      /* A layered framebuffer: a render a layer. A geometry program writing gl_Layer draws
+       * into each, its primitives of the other layers culled (sgx_nir_gs.c); any other draw
+       * goes to layer 0 (ES 3.2 9.8) */
+      if (slow & PSP2SGX_SLOW_LAYERED) {
+         if (ctx->gs && ctx->gs->writes_layer) {
+            ctx->layer_held = true;
+            psp2sgx_update_draw_slow_flags(ctx);
+            for (unsigned l = 0; l < ctx->fb_layers; l++) {
+               psp2sgx_set_fb_layer(ctx, l);
+               ctx->gs_layer = (uint8_t)(l + 1);
+               draw_vbo(pctx, info, drawid_offset, indirect, draws, num_draws);
+            }
+            ctx->gs_layer = 0;
+            ctx->layer_held = false;
+            psp2sgx_update_draw_slow_flags(ctx);
+            return;
+         }
+         psp2sgx_set_fb_layer(ctx, 0);
+      }
+      /* patches: the tessellation passes (tess_draw) */
+      if (slow & PSP2SGX_SLOW_TES) {
+         tess_draw(ctx, info, indirect, draw);
+         return;
+      }
+      if ((slow & PSP2SGX_SLOW_ROBUST) && !indirect &&
+          robust_draw(ctx, info, drawid_offset, draw))
+         return;
+      /* a geometry program reads its input primitives as the draw makes them */
+      if (slow & PSP2SGX_SLOW_GS) {
+         gs_draw(ctx, info, indirect, draw);
+         return;
+      }
+      /* vertex feedback or flat shading of a strip or fan (ES 3.2): converted to a list so
+       * provoking-vertex flat outputs (flat_prim) and transform feedback see whole primitives */
+      const bool xfb_list = (slow & PSP2SGX_SLOW_XFB) &&
+                            info->mode != MESA_PRIM_POINTS && info->mode != MESA_PRIM_LINES &&
+                            info->mode != MESA_PRIM_TRIANGLES;
+      const bool flat_list = (slow & PSP2SGX_SLOW_FLAT) && !indirect &&
+                             (info->mode == MESA_PRIM_TRIANGLE_STRIP ||
+                              info->mode == MESA_PRIM_TRIANGLE_FAN);
+      if (xfb_list || flat_list) {
+         util_primconvert_save_rasterizer_state(ctx->primconvert_lists, &ctx->rasterizer->base);
+         util_primconvert_draw_vbo(ctx->primconvert_lists, info, drawid_offset, indirect, draws, num_draws);
+         return;
+      }
    }
-   /* vertex feedback or flat shading of a strip or fan (ES 3.2): converted to a list so
-    * provoking-vertex flat outputs (flat_prim) and transform feedback see whole primitives */
-   const bool xfb_list = ctx->num_so_targets && ctx->vs && ctx->vs->xfb_buffers &&
-                         info->mode != MESA_PRIM_POINTS && info->mode != MESA_PRIM_LINES &&
-                         info->mode != MESA_PRIM_TRIANGLES;
-   const bool flat_list = ctx->fs && ctx->fs->flat_mask && !ctx->dispatching && !indirect &&
-                          (info->mode == MESA_PRIM_TRIANGLE_STRIP ||
-                           info->mode == MESA_PRIM_TRIANGLE_FAN);
-   const bool big_fan = !info->index_size && !ctx->dispatching && !indirect &&
-                        info->mode == MESA_PRIM_TRIANGLE_FAN &&
-                        draw->count > PSP2SGX_SEQ_INDICES;
-
-   if (!prim_supported(info->mode) || xfb_list || flat_list || big_fan) {
-      struct primconvert_context *pc = (xfb_list || flat_list || big_fan) ? ctx->primconvert_lists
-                                                                          : ctx->primconvert;
+   const bool big_fan = unlikely(!info->index_size && info->mode == MESA_PRIM_TRIANGLE_FAN &&
+                                 !ctx->dispatching && !indirect &&
+                                 draw->count > PSP2SGX_SEQ_INDICES);
+   if (unlikely(!prim_supported(info->mode) || big_fan)) {
+      struct primconvert_context *pc = big_fan ? ctx->primconvert_lists
+                                               : ctx->primconvert;
 
       util_primconvert_save_rasterizer_state(pc, &ctx->rasterizer->base);
       util_primconvert_draw_vbo(pc, info, drawid_offset, indirect, draws, num_draws);
@@ -2458,9 +2495,11 @@ gs_draw(struct psp2sgx_context *ctx, const struct pipe_draw_info *info,
       }
       ctx->num_so_targets = 0;
       ctx->xfb_stores = true;
+      psp2sgx_update_draw_slow_flags(ctx);
       draw_single(ctx, info, indirect, draw);
       ctx->xfb_stores = false;
       ctx->num_so_targets = saved_so;
+      psp2sgx_update_draw_slow_flags(ctx);
       /* the input primitives' outputs the buffers took */
       const uint64_t written = MIN2(total, (uint64_t)cap) * per;
 
@@ -2526,6 +2565,7 @@ tess_control_pass(struct psp2sgx_context *ctx, const struct pipe_draw_info *info
       .buffer = mem, .buffer_offset = 0, .buffer_size = mem->width0 };
    ctx->dispatching = true;
    ctx->tess_pass = 1;
+   psp2sgx_update_draw_slow_flags(ctx);
    a.mode = MESA_PRIM_POINTS;
    a.instance_count = patches;
    a.primitive_restart = false;
@@ -2538,6 +2578,7 @@ tess_control_pass(struct psp2sgx_context *ctx, const struct pipe_draw_info *info
    ctx->tess_pass = 0;
    ctx->dispatching = was_dispatching;
    ctx->num_so_targets = saved_so;
+   psp2sgx_update_draw_slow_flags(ctx);
    stage0_restore(ctx, &saved);
    pctx->bind_depth_stencil_alpha_state(pctx, saved_zsa);
    pctx->bind_blend_state(pctx, saved_blend);
@@ -2595,6 +2636,7 @@ tess_eval_draw(struct psp2sgx_context *ctx, const struct pipe_draw_info *info,
    ctx->num_so_targets = 0;
    ctx->xfb_stores = xfb;
    ctx->tess_pass = 2;
+   psp2sgx_update_draw_slow_flags(ctx);
    b.mode = prim;
    b.index_size = 0;
    b.primitive_restart = false;
@@ -2603,6 +2645,7 @@ tess_eval_draw(struct psp2sgx_context *ctx, const struct pipe_draw_info *info,
    ctx->tess_pass = 0;
    ctx->xfb_stores = false;
    ctx->num_so_targets = saved_so;
+   psp2sgx_update_draw_slow_flags(ctx);
    pctx->bind_vertex_elements_state(pctx, saved_vtx);
    pctx->bind_vs_state(pctx, saved_vs);
    stage0_restore(ctx, &saved);
