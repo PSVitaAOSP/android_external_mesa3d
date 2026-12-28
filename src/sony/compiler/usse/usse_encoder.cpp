@@ -2118,6 +2118,11 @@ bool Encoder::EncodeDual(const DualOp& first, const DualOp& second, uint64_t& wo
     if (ops[0].f16 != ops[1].f16) {
         return false;
     }
+    // Reject DUAL MOV+MOV (both DUAL4 cfg=1/2 in r5g5b5a1->r16g16_sfloat and DUAL3 cfg=1
+    // in gl_trex 1686-59/77/79-fs.sgx) where pri_us=0 swaps uf/gf on SGX543 silicon.
+    if (ops[0].kind == K::Mov && ops[1].kind == K::Mov) {
+        return false;
+    }
     const bool is_f16 = ops[0].f16;
     // The orders an operation's sources may take: a product's two swapped.
     const auto orders = [](const DualOp& op) {

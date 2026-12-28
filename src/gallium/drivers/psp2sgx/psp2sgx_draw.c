@@ -168,12 +168,12 @@ tex_key(struct psp2sgx_context *ctx, const struct psp2sgx_program *prog, unsigne
 
             if (!has_mips)
                npot &= ~(SGX_NPOT_MIP_NEAREST | SGX_NPOT_MIP_LINEAR);
-            /* For single-level textures with 0 < max_lod <= 0.5 (lod_hi rounded to 0),
-             * keep read_lambda() unclamped so mag/min selection stays live (Vulkan §15.6.3). */
-            const unsigned hi =
-               (!has_mips && !so->max_lod_le_zero && so->lod_hi == 0) ? 15u : so->lod_hi;
+            /* When 0 < max_lod <= 0.5, lod_hi rounded to 0 (clamping mip level to 0),
+             * so keep mag/min selection testing unclamped lambda <= 0.0 (Vulkan §15.6.3). */
+            if (!so->max_lod_le_zero && so->lod_hi == 0)
+               npot |= SGX_NPOT_MAX_LOD_POS;
             key->tex.npot_wrap[unit] = npot;
-            key->tex.tex3d_lod[unit] = (uint8_t)(so->lod_lo | (15 - hi) << 4);
+            key->tex.tex3d_lod[unit] = (uint8_t)(so->lod_lo | (15 - so->lod_hi) << 4);
          }
       }
    }

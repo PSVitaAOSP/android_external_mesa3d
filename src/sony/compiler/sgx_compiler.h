@@ -329,6 +329,9 @@ enum sgx_rt {
  * others are */
 #define SGX_NPOT_S_MIRROR_ONCE 0x800
 #define SGX_NPOT_T_MIRROR_ONCE 0x1000
+/* 0 < max_lod <= 0.5 rounded lod_hi to 0: clamp mip level to 0, but test unclamped
+ * lambda <= 0.0 for mag/min selection (Vulkan §15.6.3). */
+#define SGX_NPOT_MAX_LOD_POS   0x2000
 
 struct sgx_key {
    enum sgx_stage stage;

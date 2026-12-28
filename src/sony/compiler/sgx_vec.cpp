@@ -2153,11 +2153,25 @@ Tx::TryAlu16(nir_alu_instr *alu)
                  o.reg.bank == Bank::Virtual) &&
                 is_mad16_swz(o.swz, true);
       };
+      auto is_one_const = [n](const Operand &o) {
+         if (!o.f16 || o.mod != Mod::None || o.reg.bank != Bank::Const)
+            return false;
+         for (unsigned k = 0; k < n; k++) {
+            if (o.swz[k] != Ch::One)
+               return false;
+         }
+         return true;
+      };
       auto can_src12 = [&](const Operand &o) {
+         if (is_one_const(o))
+            return true;
          return o.f16 && o.mod == Mod::None &&
                 o.reg.bank != Bank::Internal &&
                 (o.reg.bank != Bank::Const || o.reg.n == 0) &&
                 is_mad16_swz(o.swz, false);
+      };
+      auto mad16_src12 = [&](const Operand &o) -> Src {
+         return is_one_const(o) ? Src{Reg::C(34), XXXX, Mod::None} : Direct16(o);
       };
       if (!can_src0(a) && can_src0(b))
          std::swap(a, b);
@@ -2166,7 +2180,7 @@ Tx::TryAlu16(nir_alu_instr *alu)
          const uint8_t m16 = n > 2 ? 3 : 1;
          r.f16 = true;
          r.swz = XYZW;
-         e.Mad16({Pair(r.reg, 0), m16}, Direct16(a), Direct16(b), Direct16(c));
+         e.Mad16({Pair(r.reg, 0), m16}, Direct16(a), mad16_src12(b), mad16_src12(c));
          Define(d, r);
          return true;
       }
@@ -7065,10 +7079,13 @@ Tx::SliceRead(nir_tex_instr *tex)
    StoreOperand(pair.reg, 0x3, coord);
    grad = Fresh(4);
    StoreOperand(grad.reg, 0xf, ConstVec(zero, 4));
-   r = Fresh(4);
-   /* 32-bit integer channels raw, as a 2D read takes them */
+   /* 32-bit integer channels raw; narrow formats (incl. SE5M9M9M9) exact as F16 (tsp.md). */
    const uint8_t fconv =
-      kind == SGX_TEX_RAW || kind == SGX_TEX_RAW_1010102 || kind == SGX_TEX_RAW_PLANES ? 0 : 3;
+      kind == SGX_TEX_RAW || kind == SGX_TEX_RAW_1010102 || kind == SGX_TEX_RAW_PLANES ? 0 :
+      kind == SGX_TEX_NARROW ? 2 : 3;
+   r = Fresh(fconv == 2 ? 2 : 4);
+   if (fconv == 2)
+      r.f16 = true;
    e.Sample2DGradState(r.reg, pair.reg, st.reg, grad.reg, 0, fconv);
    if (planes) {
       /* the same words with the second plane's address */

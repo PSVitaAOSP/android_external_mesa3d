@@ -1750,6 +1750,91 @@ dom_cond_rewrite_cf_list(struct exec_list *cf_list, nir_op rw_op,
 }
 
 static bool
+dom_is_non_neg_src(const nir_alu_src *s, unsigned depth)
+{
+   if (depth > 4)
+      return false;
+   nir_const_value *cv = nir_src_as_const_value(s->src);
+   if (cv) {
+      const unsigned bs = s->src.ssa->bit_size;
+      if (bs != 16 && bs != 32)
+         return false;
+      const float v = (float)nir_const_value_as_float(cv[s->swizzle[0]], bs);
+      return isfinite(v) && v >= 0.0f;
+   }
+   nir_instr *si = nir_def_instr(s->src.ssa);
+   if (si->type != nir_instr_type_alu)
+      return false;
+   nir_alu_instr *a = nir_instr_as_alu(si);
+   switch (a->op) {
+   case nir_op_f2f16:
+   case nir_op_f2f32:
+   case nir_op_f2f16_rtne:
+   case nir_op_f2f16_rtz: {
+      nir_alu_src sub = a->src[0];
+      sub.swizzle[0] = a->src[0].swizzle[s->swizzle[0]];
+      return dom_is_non_neg_src(&sub, depth + 1);
+   }
+   case nir_op_fabs:
+   case nir_op_ffract:
+      return true;
+   case nir_op_fmul:
+      return a->src[0].src.ssa == a->src[1].src.ssa &&
+             a->src[0].swizzle[s->swizzle[0]] == a->src[1].swizzle[s->swizzle[0]];
+   case nir_op_fdot2:
+   case nir_op_fdot3:
+   case nir_op_fdot4: {
+      const unsigned dn = a->op == nir_op_fdot2 ? 2u : a->op == nir_op_fdot3 ? 3u : 4u;
+      if (a->src[0].src.ssa != a->src[1].src.ssa)
+         return false;
+      for (unsigned k = 0; k < dn; k++) {
+         if (a->src[0].swizzle[k] != a->src[1].swizzle[k])
+            return false;
+      }
+      return true;
+   }
+   default:
+      return false;
+   }
+}
+
+static bool
+dom_is_non_pos_src(const nir_alu_src *s, unsigned depth)
+{
+   if (depth > 4)
+      return false;
+   nir_const_value *cv = nir_src_as_const_value(s->src);
+   if (cv) {
+      const unsigned bs = s->src.ssa->bit_size;
+      if (bs != 16 && bs != 32)
+         return false;
+      const float v = (float)nir_const_value_as_float(cv[s->swizzle[0]], bs);
+      return isfinite(v) && v <= 0.0f;
+   }
+   nir_instr *si = nir_def_instr(s->src.ssa);
+   if (si->type != nir_instr_type_alu)
+      return false;
+   nir_alu_instr *a = nir_instr_as_alu(si);
+   switch (a->op) {
+   case nir_op_f2f16:
+   case nir_op_f2f32:
+   case nir_op_f2f16_rtne:
+   case nir_op_f2f16_rtz: {
+      nir_alu_src sub = a->src[0];
+      sub.swizzle[0] = a->src[0].swizzle[s->swizzle[0]];
+      return dom_is_non_pos_src(&sub, depth + 1);
+   }
+   case nir_op_fneg: {
+      nir_alu_src sub = a->src[0];
+      sub.swizzle[0] = a->src[0].swizzle[s->swizzle[0]];
+      return dom_is_non_neg_src(&sub, depth + 1);
+   }
+   default:
+      return false;
+   }
+}
+
+static bool
 opt_dom_minmax_cf_list(struct exec_list *cf_list)
 {
    bool progress = false;
@@ -1784,6 +1869,29 @@ opt_dom_minmax_cf_list(struct exec_list *cf_list)
                      const nir_op rw = is_lower_bound ? nir_op_fmax : nir_op_fmin;
                      progress |= dom_cond_rewrite_cf_list(
                         &nif->then_list, rw, xs->src.ssa, xs->swizzle[0], c, bs);
+                     /* Inside then_list x is provably non-NaN; if x = ffma(non_pos, non_neg, c2)
+                      * with finite non-zero c2, x <= c2 always so fmin(x, c2) == x. */
+                     nir_instr *xi = nir_def_instr(xs->src.ssa);
+                     if (xi->type == nir_instr_type_alu) {
+                        nir_alu_instr *xalu = nir_instr_as_alu(xi);
+                        if (xalu->op == nir_op_ffma && xalu->def.num_components == 1 &&
+                            xalu->def.bit_size == bs) {
+                           nir_const_value *c2v = nir_src_as_const_value(xalu->src[2].src);
+                           if (c2v) {
+                              const float c2 = (float)nir_const_value_as_float(
+                                 c2v[xalu->src[2].swizzle[0]], bs);
+                              if (isfinite(c2) && c2 != 0.0f &&
+                                  ((dom_is_non_pos_src(&xalu->src[0], 0) &&
+                                    dom_is_non_neg_src(&xalu->src[1], 0)) ||
+                                   (dom_is_non_neg_src(&xalu->src[0], 0) &&
+                                    dom_is_non_pos_src(&xalu->src[1], 0)))) {
+                                 progress |= dom_cond_rewrite_cf_list(
+                                    &nif->then_list, nir_op_fmin, xs->src.ssa, xs->swizzle[0],
+                                    c2, bs);
+                              }
+                           }
+                        }
+                     }
                   }
                }
             }
@@ -4911,10 +5019,13 @@ lower_npot_wrap_instr(nir_builder *b, nir_tex_instr *tex, void *data)
       return true;
    }
    q = nir_fadd_imm(b, tex_query(b, tex, nir_texop_query_levels, 1), -1.0f);
-   lambda = read_lambda(b, tex, coord, size, 2, key->tex.tex3d_lod[tex->texture_index]);
+   const uint8_t lod_lim = key->tex.tex3d_lod[tex->texture_index];
+   nir_def *lambda_raw = read_lambda(
+      b, tex, coord, size, 2, (k & SGX_NPOT_MAX_LOD_POS) ? (uint8_t)(lod_lim & 0xf) : lod_lim);
+   lambda = (k & SGX_NPOT_MAX_LOD_POS) ? nir_fmin(b, lambda_raw, nir_imm_float(b, 0.0f)) : lambda_raw;
    border = k & (SGX_NPOT_S_BORDER | SGX_NPOT_T_BORDER) ? border_texel(b, key, tex, cmp) : NULL;
    /* magnified at lambda <= 0, as the hardware's reads (ES 2.0's c of 0.5 is not ES 3.0's) */
-   mag = nir_fle_imm(b, lambda, 0.0f);
+   mag = nir_fle_imm(b, lambda_raw, 0.0f);
    /* NULL with neither filter linear: the nearest texel alone (npot_level_read) */
    if (!all_linear && (k & (SGX_NPOT_MAG_LINEAR | SGX_NPOT_MIN_LINEAR)))
       linear = nir_b2f32(b, (k & SGX_NPOT_MAG_LINEAR) ? mag : nir_inot(b, mag));
