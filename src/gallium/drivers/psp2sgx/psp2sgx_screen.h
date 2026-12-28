@@ -17,6 +17,7 @@
 #include "util/slab.h"
 
 struct psp2sgx_bo;
+struct disk_cache;
 
 /* A bump allocator over BOs of one heap, for data that lives as long as the
  * screen (shader code) */
@@ -73,10 +74,15 @@ struct psp2sgx_screen {
 
    /* the USSE programs every render uses (psp2sgx_render.c) */
    struct psp2sgx_render_statics *render;
+
+   /* the disk shader cache: st/mesa's linked NIR and the compiled variants
+    * (psp2sgx_program.c), stored through EGL_ANDROID_blob_cache */
+   struct disk_cache *disk_cache;
 };
 
 #define PSP2SGX_DEBUG_SHADERS   (1 << 0)        /* print IR and words */
 #define PSP2SGX_DEBUG_JOBS      (1 << 1)        /* dump submitted jobs */
+#define PSP2SGX_DEBUG_NOCACHE   (1 << 2)        /* skip the disk shader cache */
 #define PSP2SGX_DEBUG_BO        (1 << 3)        /* log BO creations */
 #define PSP2SGX_DEBUG_PTLA      (1 << 4)        /* log every 2D copy */
 #define PSP2SGX_DEBUG_SPILL     (1 << 8)        /* log the programs that spill to scratch */

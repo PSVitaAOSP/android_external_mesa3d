@@ -7,6 +7,9 @@
  * each variant
  * (the state a program depends on: vertex formats, blending, the colour
  * mask) is compiled and uploaded into its stage's code window on first use.
+ * Compiled variants are kept in the disk shader cache (the screen's
+ * disk_cache, through EGL_ANDROID_blob_cache), so a later run uploads them
+ * without compiling.
  */
 #include <stdio.h>
 #include <string.h>
@@ -16,6 +19,7 @@
 #include "compiler/nir/nir_serialize.h"
 #include "compiler/nir/nir_xfb_info.h"
 #include "util/blob.h"
+#include "util/disk_cache.h"
 #include "nir/tgsi_to_nir.h"
 #include "tgsi/tgsi_dump.h"
 #include "util/log.h"
@@ -396,6 +400,169 @@ dump_variant(const struct psp2sgx_program *prog, const struct nir_shader *nir,
    fclose(f);
 }
 
+/* ---- the disk shader cache ---- */
+
+/* A compiled variant's flat form: everything the draws and the upload read,
+ * without the debug listing. Bump the version when the layout changes. */
+#define SHADER_CACHE_VERSION 1
+
+static void
+shader_serialize(struct blob *b, const struct sgx_shader *sh)
+{
+   blob_write_uint32(b, SHADER_CACHE_VERSION);
+   blob_write_uint32(b, sh->stage);
+   blob_write_uint32(b, sh->num_instrs);
+   blob_write_bytes(b, sh->code, sh->num_instrs * sizeof(uint64_t));
+   blob_write_uint32(b, sh->num_temps);
+   blob_write_uint32(b, sh->pixel_temps);
+   blob_write_uint32(b, sh->num_pa);
+   blob_write_uint32(b, sh->num_sa);
+   for (unsigned i = 0; i < sh->num_sa; i++) {
+      blob_write_uint8(b, sh->sa[i].kind);
+      blob_write_uint32(b, sh->sa[i].value);
+   }
+   blob_write_uint32(b, sh->uniform_mem_slots);
+   blob_write_uint32(b, sh->num_mem_literals);
+   if (sh->num_mem_literals)
+      blob_write_bytes(b, sh->mem_literals, sh->num_mem_literals * sizeof(uint32_t));
+   blob_write_uint32(b, sh->num_mem_tex);
+   for (unsigned i = 0; i < sh->num_mem_tex; i++) {
+      blob_write_uint8(b, sh->mem_tex[i].kind);
+      blob_write_uint32(b, sh->mem_tex[i].value);
+   }
+   blob_write_bytes(b, sh->ubo_reach, sizeof(sh->ubo_reach));
+   blob_write_uint32(b, sh->ssbo_mask);
+   blob_write_uint8(b, sh->reads_target);
+   blob_write_uint32(b, sh->image_slot);
+   blob_write_uint32(b, sh->num_images);
+   blob_write_uint8(b, sh->stores_memory);
+   blob_write_uint32(b, sh->scratch_bytes);
+   blob_write_uint8(b, sh->atomics);
+   blob_write_uint32(b, sh->attribs_read);
+   blob_write_uint8(b, sh->reads_vertex_id);
+   blob_write_uint8(b, sh->reads_instance_id);
+   blob_write_uint8(b, sh->sysval_pa);
+   blob_write_uint8(b, sh->loads_indices);
+   blob_write_bytes(b, sh->varyings, sizeof(sh->varyings));
+   blob_write_uint32(b, sh->num_varyings);
+   blob_write_uint32(b, sh->num_varying_words);
+   blob_write_uint8(b, sh->writes_psiz);
+   blob_write_uint32(b, (uint32_t)sh->pds_tex_unit);
+   blob_write_uint8(b, sh->pds_tex_coord_read);
+   blob_write_uint8(b, sh->pds_tex_f16);
+   blob_write_uint32(b, sh->num_pa_issued);
+   blob_write_uint8(b, sh->uses_kill);
+   blob_write_uint8(b, sh->writes_depth);
+   blob_write_uint8(b, sh->per_instance);
+}
+
+static struct sgx_shader *
+shader_deserialize(const void *data, size_t size)
+{
+   struct blob_reader reader;
+   struct sgx_shader *sh;
+
+   blob_reader_init(&reader, data, size);
+   if (blob_read_uint32(&reader) != SHADER_CACHE_VERSION)
+      return NULL;
+   sh = CALLOC_STRUCT(sgx_shader);
+   if (!sh)
+      return NULL;
+   sh->stage = blob_read_uint32(&reader);
+   sh->num_instrs = blob_read_uint32(&reader);
+   if (!sh->num_instrs || sh->num_instrs > (1 << 20))
+      goto fail;
+   sh->code = malloc(sh->num_instrs * sizeof(uint64_t));
+   if (!sh->code)
+      goto fail;
+   blob_copy_bytes(&reader, sh->code, sh->num_instrs * sizeof(uint64_t));
+   sh->num_temps = blob_read_uint32(&reader);
+   sh->pixel_temps = blob_read_uint32(&reader);
+   sh->num_pa = blob_read_uint32(&reader);
+   sh->num_sa = blob_read_uint32(&reader);
+   if (sh->num_sa > SGX_MAX_SA)
+      goto fail;
+   sh->sa = calloc(sh->num_sa, sizeof(struct sgx_sa_word));
+   if (sh->num_sa && !sh->sa)
+      goto fail;
+   for (unsigned i = 0; i < sh->num_sa; i++) {
+      sh->sa[i].kind = blob_read_uint8(&reader);
+      sh->sa[i].value = blob_read_uint32(&reader);
+   }
+   sh->uniform_mem_slots = blob_read_uint32(&reader);
+   sh->num_mem_literals = blob_read_uint32(&reader);
+   if (sh->num_mem_literals > (1 << 20))
+      goto fail;
+   sh->mem_literals = malloc(sh->num_mem_literals * sizeof(uint32_t));
+   if (sh->num_mem_literals && !sh->mem_literals)
+      goto fail;
+   if (sh->num_mem_literals)
+      blob_copy_bytes(&reader, sh->mem_literals, sh->num_mem_literals * sizeof(uint32_t));
+   sh->num_mem_tex = blob_read_uint32(&reader);
+   if (sh->num_mem_tex > (1 << 16))
+      goto fail;
+   sh->mem_tex = calloc(sh->num_mem_tex, sizeof(struct sgx_sa_word));
+   if (sh->num_mem_tex && !sh->mem_tex)
+      goto fail;
+   for (unsigned i = 0; i < sh->num_mem_tex; i++) {
+      sh->mem_tex[i].kind = blob_read_uint8(&reader);
+      sh->mem_tex[i].value = blob_read_uint32(&reader);
+   }
+   blob_copy_bytes(&reader, sh->ubo_reach, sizeof(sh->ubo_reach));
+   sh->ssbo_mask = blob_read_uint32(&reader);
+   sh->reads_target = blob_read_uint8(&reader);
+   sh->image_slot = blob_read_uint32(&reader);
+   sh->num_images = blob_read_uint32(&reader);
+   sh->stores_memory = blob_read_uint8(&reader);
+   sh->scratch_bytes = blob_read_uint32(&reader);
+   sh->atomics = blob_read_uint8(&reader);
+   sh->attribs_read = blob_read_uint32(&reader);
+   sh->reads_vertex_id = blob_read_uint8(&reader);
+   sh->reads_instance_id = blob_read_uint8(&reader);
+   sh->sysval_pa = blob_read_uint8(&reader);
+   sh->loads_indices = blob_read_uint8(&reader);
+   blob_copy_bytes(&reader, sh->varyings, sizeof(sh->varyings));
+   sh->num_varyings = blob_read_uint32(&reader);
+   sh->num_varying_words = blob_read_uint32(&reader);
+   sh->writes_psiz = blob_read_uint8(&reader);
+   sh->pds_tex_unit = (int)blob_read_uint32(&reader);
+   sh->pds_tex_coord_read = blob_read_uint8(&reader);
+   sh->pds_tex_f16 = blob_read_uint8(&reader);
+   sh->num_pa_issued = blob_read_uint32(&reader);
+   sh->uses_kill = blob_read_uint8(&reader);
+   sh->writes_depth = blob_read_uint8(&reader);
+   sh->per_instance = blob_read_uint8(&reader);
+   if (reader.overrun || sh->num_varyings > SGX_MAX_VARYINGS)
+      goto fail;
+   return sh;
+
+fail:
+   sgx_shader_free(sh);
+   return NULL;
+}
+
+/* The cache key: the program's prepared NIR, the merged geometry/control
+ * programs' NIR, the variant key (memset-constructed, psp2sgx_draw.c) and
+ * whether this is an evaluation program. The driver build id is in the
+ * cache's own key blob (disk_cache_compute_key). */
+static void
+variant_cache_key(struct psp2sgx_context *ctx, struct psp2sgx_program *prog,
+                  const struct sgx_key *key, cache_key ckey)
+{
+   struct blob b;
+
+   blob_init(&b);
+   blob_write_bytes(&b, prog->nir_blob, prog->nir_size);
+   if (key->stage == SGX_STAGE_VERTEX && key->vs.gs_id && ctx->gs)
+      blob_write_bytes(&b, ctx->gs->nir_blob, ctx->gs->nir_size);
+   if (key->stage == SGX_STAGE_VERTEX && key->vs.tcs_id && ctx->tcs)
+      blob_write_bytes(&b, ctx->tcs->nir_blob, ctx->tcs->nir_size);
+   blob_write_bytes(&b, key, sizeof(*key));
+   blob_write_uint8(&b, prog->tes ? 1 : 0);
+   disk_cache_compute_key(ctx->screen->disk_cache, b.data, b.size, ckey);
+   blob_finish(&b);
+}
+
 struct psp2sgx_variant *
 psp2sgx_get_variant(struct psp2sgx_context *ctx, struct psp2sgx_program *prog,
                     const struct sgx_key *key)
@@ -424,6 +591,24 @@ psp2sgx_get_variant(struct psp2sgx_context *ctx, struct psp2sgx_program *prog,
    if (!v)
       return NULL;
    v->key = *key;
+
+   /* the disk shader cache: a variant compiled in an earlier run skips
+    * sgx_compile; its code is still uploaded into the stage's window */
+   struct disk_cache *cache = screen->disk_cache;
+   cache_key ckey = {0};
+   bool cache_ok = cache && !(screen->debug & PSP2SGX_DEBUG_NOCACHE);
+   if (cache_ok) {
+      variant_cache_key(ctx, prog, key, ckey);
+      size_t size;
+      void *data = disk_cache_get(cache, ckey, &size);
+      if (data) {
+         v->shader = shader_deserialize(data, size);
+         free(data);
+      }
+   }
+   if (v->shader)
+      goto upload;
+
    if (dump_variants()) {
       seq = __sync_add_and_fetch(&dump_seq, 1);
       dump_input(prog, key, seq);
@@ -484,6 +669,13 @@ psp2sgx_get_variant(struct psp2sgx_context *ctx, struct psp2sgx_program *prog,
       mesa_loge("psp2sgx: %s program not supported: %s",
                 prog->stage == SGX_STAGE_VERTEX ? "vertex" : "fragment", error);
    } else {
+      if (cache_ok) {
+         struct blob b;
+         blob_init(&b);
+         shader_serialize(&b, v->shader);
+         disk_cache_put(cache, ckey, b.data, b.size, NULL);
+         blob_finish(&b);
+      }
       if (dump_variants())
          dump_variant(prog, nir, v, seq);
       if (screen->debug & PSP2SGX_DEBUG_SHADERS) {
@@ -495,6 +687,11 @@ psp2sgx_get_variant(struct psp2sgx_context *ctx, struct psp2sgx_program *prog,
             fprintf(screen->debug_out, "  %016llx\n",
                     (unsigned long long)v->shader->code[i]);
       }
+   }
+   ralloc_free(nir);
+
+upload:
+   if (v->shader) {
       v->code_va = psp2sgx_upload_code(screen, prog->stage,
                                        v->shader->code,
                                        v->shader->num_instrs * 8,
@@ -504,7 +701,6 @@ psp2sgx_get_variant(struct psp2sgx_context *ctx, struct psp2sgx_program *prog,
          v->shader = NULL;
       }
    }
-   ralloc_free(nir);
    /* a failed compile is cached too, so it is reported once */
    _mesa_hash_table_insert(prog->variants, &v->key, v);
    prog->last = v;
