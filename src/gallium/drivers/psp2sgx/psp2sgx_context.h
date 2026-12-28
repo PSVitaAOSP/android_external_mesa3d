@@ -196,9 +196,9 @@ struct psp2sgx_sampler_state {
    /* the levels min_lod and max_lod leave sampled: the lowest and highest,
     * from the base level (psp2sgx_texture_words clamps them to the view) */
    uint8_t lod_lo, lod_hi;
-   /* a 3D read's filters and r addressing, which the program does
+   /* a 3D read's filters and r/s/t border addressing, which the program does
     * (SGX_TEX3D_* in the variant key) */
-   uint8_t tex3d;
+   uint16_t tex3d;
    /* SGX_NPOT_* of its wraps and filters, for non-power-of-two textures and borders */
    uint16_t npot;
    uint8_t compare;             /* PIPE_FUNC_* + 1 with a comparison, else 0 */

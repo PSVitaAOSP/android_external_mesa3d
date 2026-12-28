@@ -3957,21 +3957,112 @@ level_size(nir_builder *b, nir_def *n, nir_def *level)
                                 nir_imm_int(b, 1)));
 }
 
+static nir_def *
+border_texel(nir_builder *b, const struct sgx_key *key, nir_tex_instr *tex, nir_def *cmp);
+
+/*
+ * One 3D slice read with S/T CLAMP_TO_BORDER support: nearest checks [0, 1)
+ * around a single hardware 2D slice_read; linear uses 4 point slice_reads so
+ * out-of-range taps blend with the sampler's border color.
+ */
+static nir_def *
+slice_st_read_linear(nir_builder *b, nir_tex_instr *tex, uint16_t k, nir_def *st,
+                     nir_def *slice, nir_def *level, nir_def *size0, nir_def *border)
+{
+   nir_def *w = level_size(b, nir_channel(b, size0, 0), level);
+   nir_def *h = level_size(b, nir_channel(b, size0, 1), level);
+   nir_def *wlast = nir_fadd_imm(b, w, -1.0f);
+   nir_def *hlast = nir_fadd_imm(b, h, -1.0f);
+   nir_def *u = nir_fadd_imm(b, nir_fmul(b, nir_channel(b, st, 0), w), -0.5f);
+   nir_def *v = nir_fadd_imm(b, nir_fmul(b, nir_channel(b, st, 1), h), -0.5f);
+   nir_def *i0 = nir_ffloor(b, u);
+   nir_def *j0 = nir_ffloor(b, v);
+   nir_def *i1 = nir_fadd_imm(b, i0, 1.0f);
+   nir_def *j1 = nir_fadd_imm(b, j0, 1.0f);
+   nir_def *fu = nir_fsub(b, u, i0);
+   nir_def *fv = nir_fsub(b, v, j0);
+   nir_def *i0c = (k & SGX_TEX3D_S_BORDER)
+                     ? nir_fmin(b, nir_fmax(b, i0, nir_imm_float(b, 0.0f)), wlast)
+                     : i0;
+   nir_def *i1c = (k & SGX_TEX3D_S_BORDER)
+                     ? nir_fmin(b, nir_fmax(b, i1, nir_imm_float(b, 0.0f)), wlast)
+                     : i1;
+   nir_def *j0c = (k & SGX_TEX3D_T_BORDER)
+                     ? nir_fmin(b, nir_fmax(b, j0, nir_imm_float(b, 0.0f)), hlast)
+                     : j0;
+   nir_def *j1c = (k & SGX_TEX3D_T_BORDER)
+                     ? nir_fmin(b, nir_fmax(b, j1, nir_imm_float(b, 0.0f)), hlast)
+                     : j1;
+   nir_def *s0 = nir_fdiv(b, nir_fadd_imm(b, i0c, 0.5f), w);
+   nir_def *s1 = nir_fdiv(b, nir_fadd_imm(b, i1c, 0.5f), w);
+   nir_def *t0c = nir_fdiv(b, nir_fadd_imm(b, j0c, 0.5f), h);
+   nir_def *t1c = nir_fdiv(b, nir_fadd_imm(b, j1c, 0.5f), h);
+   nir_def *o_i0 = (k & SGX_TEX3D_S_BORDER)
+                      ? nir_ior(b, nir_flt_imm(b, i0, 0.0f), nir_fge(b, i0, w))
+                      : nir_imm_false(b);
+   nir_def *o_i1 = (k & SGX_TEX3D_S_BORDER)
+                      ? nir_ior(b, nir_flt_imm(b, i1, 0.0f), nir_fge(b, i1, w))
+                      : nir_imm_false(b);
+   nir_def *o_j0 = (k & SGX_TEX3D_T_BORDER)
+                      ? nir_ior(b, nir_flt_imm(b, j0, 0.0f), nir_fge(b, j0, h))
+                      : nir_imm_false(b);
+   nir_def *o_j1 = (k & SGX_TEX3D_T_BORDER)
+                      ? nir_ior(b, nir_flt_imm(b, j1, 0.0f), nir_fge(b, j1, h))
+                      : nir_imm_false(b);
+   nir_def *p00 = nir_bcsel(b, nir_ior(b, o_i0, o_j0), border,
+                            slice_read(b, tex, nir_vec2(b, s0, t0c), slice, level, NULL, false));
+   nir_def *p10 = nir_bcsel(b, nir_ior(b, o_i1, o_j0), border,
+                            slice_read(b, tex, nir_vec2(b, s1, t0c), slice, level, NULL, false));
+   nir_def *p01 = nir_bcsel(b, nir_ior(b, o_i0, o_j1), border,
+                            slice_read(b, tex, nir_vec2(b, s0, t1c), slice, level, NULL, false));
+   nir_def *p11 = nir_bcsel(b, nir_ior(b, o_i1, o_j1), border,
+                            slice_read(b, tex, nir_vec2(b, s1, t1c), slice, level, NULL, false));
+   return lerp(b, lerp(b, p00, p10, fu), lerp(b, p01, p11, fu), fv);
+}
+
+static nir_def *
+slice_st_read(nir_builder *b, nir_tex_instr *tex, uint16_t k, nir_def *st, nir_def *slice,
+              nir_def *level, nir_def *size0, nir_def *linear, bool always_linear,
+              nir_def *border)
+{
+   if (!(k & (SGX_TEX3D_S_BORDER | SGX_TEX3D_T_BORDER)))
+      return slice_read(b, tex, st, slice, level, linear, always_linear);
+
+   nir_def *out = nir_imm_false(b);
+   if (k & SGX_TEX3D_S_BORDER) {
+      nir_def *s = nir_channel(b, st, 0);
+      out = nir_ior(b, out, nir_ior(b, nir_flt_imm(b, s, 0.0f), nir_fge_imm(b, s, 1.0f)));
+   }
+   if (k & SGX_TEX3D_T_BORDER) {
+      nir_def *t = nir_channel(b, st, 1);
+      out = nir_ior(b, out, nir_ior(b, nir_flt_imm(b, t, 0.0f), nir_fge_imm(b, t, 1.0f)));
+   }
+   if (always_linear)
+      return slice_st_read_linear(b, tex, k, st, slice, level, size0, border);
+   nir_def *near = nir_bcsel(b, out, border, slice_read(b, tex, st, slice, level, NULL, false));
+   if (!linear)
+      return near;
+   nir_def *lin = slice_st_read_linear(b, tex, k, st, slice, level, size0, border);
+   return nir_bcsel(b, nir_fneu(b, linear, nir_imm_float(b, 0.0f)), lin, near);
+}
+
 /*
  * One level of a 3D texture at (s, t, r): r wrapped as the sampler says,
  * the nearest slice, or the two around r and their mix. The texels within
  * a slice are the hardware's 2D filter (point or linear, as `linear` or
- * the key say).
+ * the key say), or 4-tap software border mix when S/T use CLAMP_TO_BORDER.
  */
 static nir_def *
-level_read(nir_builder *b, nir_tex_instr *tex, uint8_t k, nir_def *st, nir_def *r,
-           nir_def *level, nir_def *depth0, nir_def *linear)
+level_read(nir_builder *b, nir_tex_instr *tex, uint16_t k, nir_def *st, nir_def *r,
+           nir_def *level, nir_def *size0, nir_def *linear, nir_def *border)
 {
    const bool any_linear = k & (SGX_TEX3D_MAG_LINEAR | SGX_TEX3D_MIN_LINEAR);
    const bool all_linear = (k & SGX_TEX3D_MAG_LINEAR) && (k & SGX_TEX3D_MIN_LINEAR);
+   const bool r_border = (k & SGX_TEX3D_WRAP_BORDER) != 0;
+   nir_def *depth0 = nir_channel(b, size0, 2);
    nir_def *d = level_size(b, depth0, level);
    nir_def *last = nir_fadd_imm(b, d, -1.0f);
-   nir_def *rr, *sn, *z, *s0, *s1, *f, *t0, *t1;
+   nir_def *rr, *sn, *z, *s0, *s1, *f, *t0, *t1, *r_out = NULL;
 
    if (k & SGX_TEX3D_WRAP_REPEAT) {
       rr = nir_ffract(b, r);
@@ -3984,18 +4075,27 @@ level_read(nir_builder *b, nir_tex_instr *tex, uint8_t k, nir_def *st, nir_def *
    } else {
       rr = r;
    }
+   if (r_border)
+      r_out = nir_ior(b, nir_flt_imm(b, r, 0.0f), nir_fge_imm(b, r, 1.0f));
    sn = nir_fmin(b, nir_fmax(b, nir_ffloor(b, nir_fmul(b, rr, d)), nir_imm_float(b, 0.0f)),
                  last);
-   if (!any_linear)
-      return slice_read(b, tex, st, sn, level, NULL, false);
+   if (!any_linear) {
+      nir_def *v = slice_st_read(b, tex, k, st, sn, level, size0, NULL, false, border);
+      return r_border ? nir_bcsel(b, r_out, border, v) : v;
+   }
    z = nir_fadd_imm(b, nir_fmul(b, rr, d), -0.5f);
    s0 = nir_ffloor(b, z);
    f = nir_fsub(b, z, s0);
    s1 = nir_fadd_imm(b, s0, 1.0f);
+   nir_def *s0_out = NULL, *s1_out = NULL;
    if (k & SGX_TEX3D_WRAP_REPEAT) {
       s0 = nir_bcsel(b, nir_flt(b, s0, nir_imm_float(b, 0.0f)), nir_fadd(b, s0, d), s0);
       s1 = nir_bcsel(b, nir_fge(b, s1, d), nir_fsub(b, s1, d), s1);
    } else {
+      if (r_border) {
+         s0_out = nir_ior(b, nir_flt_imm(b, s0, 0.0f), nir_fge(b, s0, d));
+         s1_out = nir_ior(b, nir_flt_imm(b, s1, 0.0f), nir_fge(b, s1, d));
+      }
       /* the edge slice twice: clamped, or mirrored one slice out; both
        * ends for each, as a clamped r is not wrapped into [0, 1] */
       s0 = nir_fmin(b, nir_fmax(b, s0, nir_imm_float(b, 0.0f)), last);
@@ -4008,9 +4108,19 @@ level_read(nir_builder *b, nir_tex_instr *tex, uint8_t k, nir_def *st, nir_def *
       s0 = nir_bcsel(b, on, s0, sn);
       s1 = nir_bcsel(b, on, s1, sn);
       f = nir_bcsel(b, on, f, nir_imm_float(b, 0.0f));
+      if (r_border) {
+         s0_out = nir_bcsel(b, on, s0_out, r_out);
+         s1_out = nir_bcsel(b, on, s1_out, r_out);
+      }
    }
-   t0 = slice_read(b, tex, st, s0, level, all_linear ? NULL : linear, all_linear);
-   t1 = slice_read(b, tex, st, s1, level, all_linear ? NULL : linear, all_linear);
+   t0 = slice_st_read(b, tex, k, st, s0, level, size0, all_linear ? NULL : linear, all_linear,
+                      border);
+   t1 = slice_st_read(b, tex, k, st, s1, level, size0, all_linear ? NULL : linear, all_linear,
+                      border);
+   if (r_border) {
+      t0 = nir_bcsel(b, s0_out, border, t0);
+      t1 = nir_bcsel(b, s1_out, border, t1);
+   }
    return lerp(b, t0, t1, f);
 }
 
@@ -4019,8 +4129,8 @@ lower_tex3d_instr(nir_builder *b, nir_tex_instr *tex, void *data)
 {
    const struct sgx_key *key = data;
    const int ci = nir_tex_instr_src_index(tex, nir_tex_src_coord);
-   uint8_t k;
-   nir_def *coord, *size, *lambda, *q, *mag, *linear = NULL, *res, *l0;
+   uint16_t k;
+   nir_def *coord, *size, *lambda, *q, *mag, *linear = NULL, *res, *l0, *border = NULL;
 
    if (tex->sampler_dim != GLSL_SAMPLER_DIM_3D || (tex->backend_flags & SGX_TEX_SLICE) ||
        tex->texture_index >= SGX_MAX_SAMPLERS ||
@@ -4037,6 +4147,8 @@ lower_tex3d_instr(nir_builder *b, nir_tex_instr *tex, void *data)
    size = tex_query(b, tex, nir_texop_txs, 3);
    q = nir_fadd_imm(b, tex_query(b, tex, nir_texop_query_levels, 1), -1.0f);
    lambda = read_lambda(b, tex, coord, size, 3, key->tex.tex3d_lod[tex->texture_index]);
+   if (k & (SGX_TEX3D_WRAP_BORDER | SGX_TEX3D_S_BORDER | SGX_TEX3D_T_BORDER))
+      border = border_texel(b, key, tex, NULL);
    /* magnified at lambda <= 0, as the hardware's reads (ES 2.0's c of 0.5 is not ES 3.0's) */
    mag = nir_fle_imm(b, lambda, 0.0f);
    if (!(k & SGX_TEX3D_MAG_LINEAR) != !(k & SGX_TEX3D_MIN_LINEAR))
@@ -4048,10 +4160,10 @@ lower_tex3d_instr(nir_builder *b, nir_tex_instr *tex, void *data)
       l0 = nir_bcsel(b, mag, nir_imm_float(b, 0.0f), nir_ffloor(b, lc));
       l1 = nir_fmin(b, nir_fadd_imm(b, l0, 1.0f), q);
       fl = nir_bcsel(b, mag, nir_imm_float(b, 0.0f), nir_fsub(b, lc, l0));
-      res = lerp(b, level_read(b, tex, k, coord, nir_channel(b, coord, 2), l0,
-                               nir_channel(b, size, 2), linear),
-                 level_read(b, tex, k, coord, nir_channel(b, coord, 2), l1,
-                            nir_channel(b, size, 2), linear),
+      res = lerp(b, level_read(b, tex, k, coord, nir_channel(b, coord, 2), l0, size, linear,
+                               border),
+                 level_read(b, tex, k, coord, nir_channel(b, coord, 2), l1, size, linear,
+                            border),
                  fl);
    } else {
       if (k & SGX_TEX3D_MIP_NEAREST) {
@@ -4064,8 +4176,7 @@ lower_tex3d_instr(nir_builder *b, nir_tex_instr *tex, void *data)
       } else {
          l0 = nir_imm_float(b, 0.0f);
       }
-      res = level_read(b, tex, k, coord, nir_channel(b, coord, 2), l0,
-                       nir_channel(b, size, 2), linear);
+      res = level_read(b, tex, k, coord, nir_channel(b, coord, 2), l0, size, linear, border);
    }
    nir_def_replace(&tex->def, nir_trim_vector(b, res, tex->def.num_components));
    return true;

@@ -300,6 +300,9 @@ enum sgx_rt {
 #define SGX_TEX3D_WRAP_REPEAT  0x10    /* else clamped to the edge */
 #define SGX_TEX3D_WRAP_MIRROR  0x20
 #define SGX_TEX3D_WRAP_MIRROR_ONCE 0x40    /* MIRROR_CLAMP_TO_EDGE */
+#define SGX_TEX3D_WRAP_BORDER  0x100   /* CLAMP_TO_BORDER on r */
+#define SGX_TEX3D_S_BORDER     0x200   /* CLAMP_TO_BORDER on s */
+#define SGX_TEX3D_T_BORDER     0x400   /* CLAMP_TO_BORDER on t */
 
 /* A filtered read of a 2D texture or array with a side that is no power of
  * two, repeated or mirrored: the hardware wraps a point read at the size
@@ -347,7 +350,7 @@ struct sgx_key {
    struct {
       /* per sampler unit a 3D texture is read from: its sampler's
        * SGX_TEX3D_* (sgx_nir.c lower_tex3d), 0 for the others */
-      uint8_t tex3d[SGX_MAX_SAMPLERS];
+      uint16_t tex3d[SGX_MAX_SAMPLERS];
       /* per sampler unit a buffer is bound to: its view's format (enum pipe_format), the
        * texels a program loads from memory (sgx_nir.c lower_buffer_tex); 0 for the others */
       uint16_t buffer_fmt[SGX_MAX_SAMPLERS];

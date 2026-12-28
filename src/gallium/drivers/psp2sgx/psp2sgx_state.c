@@ -140,7 +140,10 @@ create_sampler_state(struct pipe_context *pctx,
                 cso->min_mip_filter == PIPE_TEX_MIPFILTER_LINEAR ? SGX_TEX3D_MIP_LINEAR : 0) |
                (cso->wrap_r == PIPE_TEX_WRAP_REPEAT ? SGX_TEX3D_WRAP_REPEAT :
                 cso->wrap_r == PIPE_TEX_WRAP_MIRROR_REPEAT ? SGX_TEX3D_WRAP_MIRROR :
-                cso->wrap_r == PIPE_TEX_WRAP_MIRROR_CLAMP_TO_EDGE ? SGX_TEX3D_WRAP_MIRROR_ONCE : 0);
+                cso->wrap_r == PIPE_TEX_WRAP_MIRROR_CLAMP_TO_EDGE ? SGX_TEX3D_WRAP_MIRROR_ONCE :
+                cso->wrap_r == PIPE_TEX_WRAP_CLAMP_TO_BORDER ? SGX_TEX3D_WRAP_BORDER : 0) |
+               (cso->wrap_s == PIPE_TEX_WRAP_CLAMP_TO_BORDER ? SGX_TEX3D_S_BORDER : 0) |
+               (cso->wrap_t == PIPE_TEX_WRAP_CLAMP_TO_BORDER ? SGX_TEX3D_T_BORDER : 0);
    so->npot = (cso->wrap_s == PIPE_TEX_WRAP_REPEAT ? SGX_NPOT_S_REPEAT :
                cso->wrap_s == PIPE_TEX_WRAP_MIRROR_REPEAT ? SGX_NPOT_S_MIRROR : 0) |
               (cso->wrap_t == PIPE_TEX_WRAP_REPEAT ? SGX_NPOT_T_REPEAT :
