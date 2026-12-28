@@ -79,6 +79,7 @@ struct exec {
 
    /* the state objects made from both, current */
    void *rast, *dsa;
+   unsigned last_rast_idx, last_dsa_idx;
    bool dirty_pipeline, dirty_rast, dirty_dsa, dirty_viewport, dirty_vb,
         dirty_blend_color, dirty_stencil_ref, dirty_push;
    uint8_t dirty_sets[BIND_POINTS];
@@ -386,11 +387,17 @@ replace_rast(struct exec *x)
    void *cso = NULL;
 
    assert(rs->polygon_mode <= VK_POLYGON_MODE_POINT);
-   for (unsigned i = 0; i < SGXV_CSO_CACHE_SIZE; i++) {
-      if (dev->rast_cache[i].cso &&
-          memcmp(&dev->rast_cache[i].state, &r, sizeof(r)) == 0) {
-         cso = dev->rast_cache[i].cso;
-         break;
+   if (dev->rast_cache[x->last_rast_idx].cso &&
+       memcmp(&dev->rast_cache[x->last_rast_idx].state, &r, sizeof(r)) == 0) {
+      cso = dev->rast_cache[x->last_rast_idx].cso;
+   } else {
+      for (unsigned i = 0; i < SGXV_CSO_CACHE_SIZE; i++) {
+         if (dev->rast_cache[i].cso &&
+             memcmp(&dev->rast_cache[i].state, &r, sizeof(r)) == 0) {
+            cso = dev->rast_cache[i].cso;
+            x->last_rast_idx = i;
+            break;
+         }
       }
    }
    if (!cso) {
@@ -403,6 +410,7 @@ replace_rast(struct exec *x)
       cso = x->pctx->create_rasterizer_state(x->pctx, &r);
       dev->rast_cache[slot].state = r;
       dev->rast_cache[slot].cso = cso;
+      x->last_rast_idx = slot;
    }
    if (x->rast != cso) {
       x->rast = cso;
@@ -440,11 +448,17 @@ replace_dsa(struct exec *x)
          };
       }
    }
-   for (unsigned i = 0; i < SGXV_CSO_CACHE_SIZE; i++) {
-      if (dev->dsa_cache[i].cso &&
-          memcmp(&dev->dsa_cache[i].state, &d, sizeof(d)) == 0) {
-         cso = dev->dsa_cache[i].cso;
-         break;
+   if (dev->dsa_cache[x->last_dsa_idx].cso &&
+       memcmp(&dev->dsa_cache[x->last_dsa_idx].state, &d, sizeof(d)) == 0) {
+      cso = dev->dsa_cache[x->last_dsa_idx].cso;
+   } else {
+      for (unsigned i = 0; i < SGXV_CSO_CACHE_SIZE; i++) {
+         if (dev->dsa_cache[i].cso &&
+             memcmp(&dev->dsa_cache[i].state, &d, sizeof(d)) == 0) {
+            cso = dev->dsa_cache[i].cso;
+            x->last_dsa_idx = i;
+            break;
+         }
       }
    }
    if (!cso) {
@@ -457,6 +471,7 @@ replace_dsa(struct exec *x)
       cso = x->pctx->create_depth_stencil_alpha_state(x->pctx, &d);
       dev->dsa_cache[slot].state = d;
       dev->dsa_cache[slot].cso = cso;
+      x->last_dsa_idx = slot;
    }
    if (x->dsa != cso) {
       x->dsa = cso;

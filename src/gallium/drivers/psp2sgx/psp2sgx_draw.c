@@ -682,9 +682,14 @@ ubo_address(struct psp2sgx_context *ctx, struct psp2sgx_job *job,
    copy = psp2sgx_job_alloc(job, false, size + 16, 16, &va);
    if (!copy)
       return 0;
-   memset(copy, 0, size + 16);
-   if (from)
-      memcpy(copy, from, cb->size);
+   if (from) {
+      const unsigned copy_bytes = MIN2(cb->size, size + 16);
+      memcpy(copy, from, copy_bytes);
+      if (copy_bytes < size + 16)
+         memset((uint8_t *)copy + copy_bytes, 0, size + 16 - copy_bytes);
+   } else {
+      memset(copy, 0, size + 16);
+   }
    return va;
 }
 
@@ -732,12 +737,20 @@ build_sa_images(struct psp2sgx_context *ctx, struct psp2sgx_job *job,
    const unsigned words = (sh->image_slot + 2 * sh->num_images) * 4;
    uint32_t *u, va;
 
+   uint32_t stack_u[64];
+   bool heap_u = false;
    if (!sh->num_images)
       return build_sa(ctx, job, sh, stage, d, index_address);
    assert(sh->num_images <= (stage ? SGX_MAX_IMAGES : SGX_MAX_VS_IMAGES));
-   u = calloc(words, sizeof(*u));
-   if (!u)
-      return 0;
+   if (words <= ARRAY_SIZE(stack_u)) {
+      u = stack_u;
+      memset(u, 0, words * sizeof(*u));
+   } else {
+      u = calloc(words, sizeof(*u));
+      if (!u)
+         return 0;
+      heap_u = true;
+   }
    if (cb.user) {
       memcpy(u, (const char *)cb.user + cb.offset, MIN2(cb.size, sh->image_slot * 16));
    } else if (cb.buffer) {
@@ -760,7 +773,8 @@ build_sa_images(struct psp2sgx_context *ctx, struct psp2sgx_job *job,
    ctx->constbuf[stage][0] = (struct psp2sgx_constbuf){ .user = u, .size = words * 4 };
    va = build_sa(ctx, job, sh, stage, d, index_address);
    ctx->constbuf[stage][0] = cb;
-   free(u);
+   if (heap_u)
+      free(u);
    return va;
 }
 
@@ -1021,7 +1035,7 @@ build_sa(struct psp2sgx_context *ctx, struct psp2sgx_job *job,
           * buffers have 16 bytes past their ends, psp2sgx_resource.c) */
          const unsigned size = ctx->constbuf[stage][w->value].size & ~3u;
 
-         v.f = size >= 4 ? (float)(size - 4) : 0.0f;
+         v.u = size >= 4 ? (size - 4) : 0;
          break;
       }
       case SGX_SA_XFB: {
@@ -1085,22 +1099,31 @@ build_sa(struct psp2sgx_context *ctx, struct psp2sgx_job *job,
 
             if (!copy)
                return 0;
-            memset(copy, 0, words * 4);
-            if (consts)
-               memcpy(copy, consts, MIN2(num_consts, words) * 4);
+            const unsigned copy_bytes = consts ? MIN2(num_consts, words) * 4 : 0;
+            if (copy_bytes)
+               memcpy(copy, consts, copy_bytes);
+            if (copy_bytes < words * 4)
+               memset((uint8_t *)copy + copy_bytes, 0, words * 4 - copy_bytes);
          }
          v.u = uniforms_va - 4;
          break;
       case SGX_SA_LITERAL_BASE:
          /* the literals the secondary attributes did not hold, four
-          * words each */
+          * words each; cached per job per stage */
          if (!literals_va) {
-            void *table = psp2sgx_job_alloc(job, false, sh->num_mem_literals * 16, 16,
-                                            &literals_va);
+            const unsigned sidx = stage ? 1u : 0u;
+            if (job->lit_sh[sidx] == sh && job->lit_va[sidx]) {
+               literals_va = job->lit_va[sidx];
+            } else {
+               void *table = psp2sgx_job_alloc(job, false, sh->num_mem_literals * 16, 16,
+                                               &literals_va);
 
-            if (!table)
-               return 0;
-            memcpy(table, sh->mem_literals, sh->num_mem_literals * 16);
+               if (!table)
+                  return 0;
+               memcpy(table, sh->mem_literals, sh->num_mem_literals * 16);
+               job->lit_sh[sidx] = sh;
+               job->lit_va[sidx] = literals_va;
+            }
          }
          v.u = literals_va - 4;
          break;

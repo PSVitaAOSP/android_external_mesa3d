@@ -126,7 +126,7 @@ enum sgx_sa_kind {
     * loads (sgx_vec.cpp, UniformLoad) */
    SGX_SA_UNIFORM_BASE,
    /* uniform block (index)'s address less one word, and the byte offset
-    * of the last word a load may start at, as a float */
+    * of the last word a load may start at, as a uint32 */
    SGX_SA_UBO_BASE,
    SGX_SA_UBO_LIMIT,
    /* gl_VertexID's base, an integer: the first vertex of a non-indexed

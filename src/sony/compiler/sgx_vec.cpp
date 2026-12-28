@@ -478,6 +478,7 @@ private:
    unsigned sa_reserve;
    void SpillScratch();
    bool wait_pending = false;
+   bool wait_has_other = false;
    unsigned pending_loads = 0;
    std::vector<int> pending_load_quads;
    bool uses_kill = false;
@@ -1440,6 +1441,7 @@ Tx::FlushWait()
       else
          e.Wdf(0);
       wait_pending = false;
+      wait_has_other = false;
       pending_loads = 0;
       pending_load_quads.clear();
    }
@@ -4252,9 +4254,39 @@ Tx::Alu(nir_alu_instr *alu)
    Operand a, b, c, r;
    Cmp p;
 
-   FlushWait();
+   bool defer_wait = false;
+   if (wait_pending && !wait_has_other && pending_loads > 0 && pending_loads < 4 &&
+       pending_load_quads.size() == pending_loads) {
+      switch (alu->op) {
+      case nir_op_iadd:
+      case nir_op_isub:
+      case nir_op_ishl:
+      case nir_op_ishr:
+      case nir_op_ushr:
+      case nir_op_iand:
+      case nir_op_ior:
+      case nir_op_imul:
+      case nir_op_imax:
+      case nir_op_imin:
+      case nir_op_mov:
+         defer_wait = (alu->def.bit_size == 32);
+         for (unsigned i = 0; defer_wait && i < nir_op_infos[alu->op].num_inputs; i++) {
+            const int sq = V(alu->src[i].src.ssa).op.quad;
+            if (sq >= 0 && std::find(pending_load_quads.begin(),
+                                     pending_load_quads.end(), sq) != pending_load_quads.end())
+               defer_wait = false;
+         }
+         break;
+      default:
+         break;
+      }
+   }
+   if (!defer_wait)
+      FlushWait();
    if (IntAlu(alu))
       return;
+   if (defer_wait)
+      FlushWait();
    if (TryAlu16(alu))
       return;
    switch (alu->op) {
@@ -4759,7 +4791,7 @@ Tx::Alu(nir_alu_instr *alu)
                                      plan[3] + plan[1] > sa_reserve
                                         ? plan[3] + plan[1] - sa_reserve
                                         : 0u);
-               if (est_sa >= 54u && est_sa <= 72u)
+               if (est_sa >= 63u && est_sa <= 70u)
                   return false;
             }
             is_const = true;
@@ -5346,6 +5378,7 @@ Tx::MemLoad(int base_sa, unsigned offset, unsigned comps)
    if (offset / 4 <= 127) {
       e.Lda32(r.reg, from, nullptr, static_cast<uint8_t>(offset / 4), 4, 0);
       wait_pending = true;
+      wait_has_other = true;
       const unsigned pad = comps == 3 ? 2u : 0u;
       for (unsigned c = 0; c < 4; c++)
          r.swz[c] = static_cast<Ch>(c < comps ? c : pad);
@@ -5366,6 +5399,7 @@ Tx::MemLoad(int base_sa, unsigned offset, unsigned comps)
    e.Lda32(r.reg, at.reg, nullptr, static_cast<uint8_t>((offset & 15) / 4), 4, 0);
    Unref(at);
    wait_pending = true;
+   wait_has_other = true;
    const unsigned pad = comps == 3 ? 2u : 0u;
    for (unsigned c = 0; c < 4; c++)
       r.swz[c] = static_cast<Ch>(c < comps ? c : pad);
@@ -5416,6 +5450,7 @@ Tx::UniformLoad(nir_intrinsic_instr *in)
       e.Lda32(r.reg, idx.reg, nullptr, word_off, 4, 0);
       Unref(idx);
       wait_pending = true;
+      wait_has_other = true;
       const unsigned pad = in->num_components == 3 ? 2u : 0u;
       for (unsigned c = 0; c < 4; c++)
          r.swz[c] = static_cast<Ch>(c < in->num_components ? c : pad);
@@ -5437,16 +5472,15 @@ Tx::UniformLoad(nir_intrinsic_instr *in)
    e.Lda32(r.reg, idx.reg, nullptr, 0, 4, 0);
    Unref(idx);
    wait_pending = true;
+   wait_has_other = true;
    for (unsigned c = 0; c < 4; c++)
       r.swz[c] = static_cast<Ch>(c < in->num_components ? c : 0);
    return r;
 }
 
 /*
- * Four words of a uniform block from its byte offset (an integer, converted
- * to a float for the clamp), clamped to the bound buffer (the last word a
- * load may start at is a secondary attribute the draw fills): the same pack,
- * mad.i32 and lda32 as a default uniform's, by 1 onto the block's base word.
+ * Four words of a uniform block from its byte offset (an integer), clamped
+ * with exact 32-bit comparisons to [0, limit] (SGX_SA_UBO_LIMIT, uint32).
  */
 bool
 Tx::FindPromotedUbo(const nir_intrinsic_instr *in, int &sa_base, unsigned &lane_off,
@@ -5499,8 +5533,7 @@ Tx::UboLoad(nir_intrinsic_instr *in)
       return r;
    }
    nir_const_value *bi = nir_src_as_const_value(in->src[0]);
-   const float lo = 0.0f;
-   Operand r, off, limit, t0, t1, idx;
+   Operand r, idx;
    unsigned slot;
 
    if (!bi)
@@ -5532,30 +5565,42 @@ Tx::UboLoad(nir_intrinsic_instr *in)
       e.Lda32(r.reg, idx.reg, nullptr, 0, 4, 0);
       Unref(idx);
       wait_pending = true;
+      wait_has_other = true;
       for (unsigned c = 0; c < 4; c++)
          r.swz[c] = static_cast<Ch>(c < in->num_components ? c : 0);
       return r;
    }
-   off = IntToFloat(Value(in->src[1].ssa), 1, false);
-   /* even: a float operand, which a vector operation addresses as a pair
-    * (an odd word failed "cannot address a pair", dEQP ubo.random) */
+   /* Exact overflow-free 32-bit integer clamp to [0, limit] (uint32 < 0x80000000).
+    * off_r - 0 never overflows; setting idx = 0 on p0 guarantees 0 <= idx <= 0x7fffffff
+    * before the unconditional idx - lim_r comparison. */
+   std::vector<Operand> tmps;
+   const Reg off_r = IntWork(IntReg(Value(in->src[1].ssa), 0), tmps);
+   Reg lim_r;
    if (key->gxp_mode && key->gxp_ubo_size[slot] > 0) {
-      const float lim_f = static_cast<float>(key->gxp_ubo_size[slot] > 4 ? key->gxp_ubo_size[slot] - 4 : 0);
-      limit = ConstVec(&lim_f, 1);
+      const uint32_t lim_u = key->gxp_ubo_size[slot] > 4 ? key->gxp_ubo_size[slot] - 4 : 0;
+      lim_r = IntLit(lim_u);
    } else {
-      limit.reg = Reg::Sa(static_cast<uint8_t>(SaUbo(SGX_SA_UBO_LIMIT, slot, 2)));
+      lim_r = Reg::Sa(static_cast<uint8_t>(SaUbo(SGX_SA_UBO_LIMIT, slot, 1)));
    }
-   t0 = Binary(VecOp::Max, off, ConstVec(&lo, 1), 1);
-   Unref(off);
-   t1 = Binary(VecOp::Min, t0, limit, 1);
-   Unref(t0);
    idx = Fresh(1);
-   PackLow16(idx.reg, t1.reg);
-   Unref(t1);
-   e.MadI32(idx.reg, idx.reg, 1, Reg::Sa(static_cast<uint8_t>(SaUbo(SGX_SA_UBO_BASE, slot))));
+   e.Bitwise(BwOp::Or, idx.reg, IOp::R(off_r), IOp::Imm(0));
+   int64_t lo_i = -1, hi_i = 0;
+   const bool non_neg31 = IntRange(in->src[1].ssa, lo_i, hi_i) &&
+                          lo_i >= 0 && hi_i <= 0x7fffffffLL;
+   if (!non_neg31) {
+      e.Test(Cond::Lt, 0, {off_r}, 0, {IntLit(0)}, false, Pred::None, TestAlu::ISub32);
+      e.Bitwise(BwOp::Or, idx.reg, IOp::R(IntLit(0)), IOp::Imm(0), Pred::P0);
+   }
+   e.Test(Cond::Gt, 0, {idx.reg}, 0, {lim_r}, false, Pred::None, TestAlu::ISub32);
+   e.Bitwise(BwOp::Or, idx.reg, IOp::R(lim_r), IOp::Imm(0), Pred::P0);
+   e.Ima32(idx.reg, idx.reg, IOp::Imm(1),
+           IOp::R(Reg::Sa(static_cast<uint8_t>(SaUbo(SGX_SA_UBO_BASE, slot)))), 0, false, false);
+   for (Operand &o : tmps)
+      Unref(o);
    e.Lda32(r.reg, idx.reg, nullptr, 0, 4, 0);
    Unref(idx);
    wait_pending = true;
+   wait_has_other = true;
    for (unsigned c = 0; c < 4; c++)
       r.swz[c] = static_cast<Ch>(c < in->num_components ? c : 0);
    return r;
@@ -5702,6 +5747,7 @@ Tx::GlobalLoad(nir_intrinsic_instr *in)
    e.Lda32(r.reg, at.reg, nullptr, 0, 4, 0, true);
    Unref(at);
    wait_pending = true;
+   wait_has_other = true;
    for (unsigned c = 0; c < 4; c++)
       r.swz[c] = static_cast<Ch>(c < in->num_components ? c : 0);
    return r;
@@ -6126,6 +6172,7 @@ Tx::Intrinsic(nir_intrinsic_instr *in)
       if (is_hw_half) {
          const unsigned n_unp = std::min<unsigned>(comps, 4u);
          wait_pending = true;
+         wait_has_other = true;
          if (n_unp) {
             FlushWait();
             e.UnpackF16x4({I0, 0xf}, Pair(r.reg, 0));
@@ -6138,6 +6185,7 @@ Tx::Intrinsic(nir_intrinsic_instr *in)
          const unsigned n_unp = std::min<unsigned>(comps, 4u);
          const bool bgra = comps >= 3 && (key->vs.attrib_bgra & (1u << loc)) != 0;
          wait_pending = true;
+         wait_has_other = true;
          if (n_unp) {
             FlushWait();
             Operand u = Fresh(n_unp > 2 ? 4 : 2);
@@ -6159,6 +6207,7 @@ Tx::Intrinsic(nir_intrinsic_instr *in)
          }
       } else {
          wait_pending = true;
+         wait_has_other = true;
          for (unsigned c = 0; c < 4; c++)
             r.swz[c] = c < comps ? static_cast<Ch>(c) :
                        c == 3 ? Ch::One : Ch::Zero;
@@ -6711,6 +6760,7 @@ Tx::SliceRead(nir_tex_instr *tex)
    e.Lda32(tbl.reg, lidx.reg, nullptr, 0, 4, 0);
    Unref(lidx);
    wait_pending = true;
+   wait_has_other = true;
    slice.swz[0] = coord.swz[2];
    t = Binary(VecOp::Max, slice, ConstVec(zero, 1), 1);
    sidx = Fresh(1);
@@ -6781,6 +6831,7 @@ Tx::SliceRead(nir_tex_instr *tex)
       Unref(hi);
    }
    wait_pending = true;
+   wait_has_other = true;
    Unref(grad);
    Unref(st);
    Unref(pair);
@@ -6908,6 +6959,7 @@ Tx::Tex(nir_tex_instr *tex)
                       tex->op == nir_texop_txb ? &level.reg : nullptr, fconv, nolod_cube);
       }
       wait_pending = true;
+      wait_has_other = true;
       if (tex->op == nir_texop_txb || replace)
          Unref(level);
       /* the coordinate's own reference stays its value's (Value takes none) */
@@ -7163,6 +7215,7 @@ Tx::Tex(nir_tex_instr *tex)
    if (raw_single_word)
       e.SetLastSampleMask(0x3);
    wait_pending = true;
+   wait_has_other = true;
    Unref(coord);
    DefineTexel(tex, r);
 }
@@ -11648,6 +11701,9 @@ Tx::EmitSecondary()
    std::vector<Operand> saved_read_temps = std::move(read_temps);
    std::vector<nir_def *> saved_block_alts = std::move(block_alts);
    const bool saved_wait = wait_pending;
+   const bool saved_wait_other = wait_has_other;
+   const unsigned saved_pending_loads = pending_loads;
+   std::vector<int> saved_pending_load_quads = std::move(pending_load_quads);
    const bool saved_flow = flow;
    const bool saved_div = divergent;
    const unsigned saved_defs = defs;
@@ -11662,6 +11718,9 @@ Tx::EmitSecondary()
    read_temps.clear();
    block_alts.clear();
    wait_pending = false;
+   wait_has_other = false;
+   pending_loads = 0;
+   pending_load_quads.clear();
    flow = false;
    divergent = false;
    defs = 0;
@@ -11826,6 +11885,9 @@ Tx::EmitSecondary()
    read_temps = std::move(saved_read_temps);
    block_alts = std::move(saved_block_alts);
    wait_pending = saved_wait;
+   wait_has_other = saved_wait_other;
+   pending_loads = saved_pending_loads;
+   pending_load_quads = std::move(saved_pending_load_quads);
    flow = saved_flow;
    divergent = saved_div;
    defs = saved_defs;

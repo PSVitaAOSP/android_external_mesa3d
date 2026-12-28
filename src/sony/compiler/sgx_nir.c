@@ -106,7 +106,7 @@ sgx_nir_options(void)
  * 13th power (error below 3e-5 over the range).
  */
 static nir_def *
-build_sin(nir_builder *b, nir_def *x)
+build_sin(nir_builder *b, nir_def *x, float phase_offset)
 {
    static const float c[] = {
       6.28318530718f,           /* (2pi)^1 / 1! */
@@ -122,7 +122,7 @@ build_sin(nir_builder *b, nir_def *x)
 
    s = nir_fadd(b, nir_ffract(b, nir_fadd(b, nir_fmul(b, x,
                                    nir_imm_float(b, 0.159154943092f)),
-                                   nir_imm_float(b, 0.5f))),
+                                   nir_imm_float(b, phase_offset))),
                 nir_imm_float(b, -0.5f));
    u = nir_fmul(b, s, s);
    p = nir_imm_float(b, c[6]);
@@ -135,14 +135,14 @@ static bool
 lower_trig_instr(nir_builder *b, nir_alu_instr *alu, void *data)
 {
    nir_def *x;
+   float phase;
 
    if (alu->op != nir_op_fsin && alu->op != nir_op_fcos)
       return false;
    b->cursor = nir_before_instr(&alu->instr);
    x = nir_mov_alu(b, alu->src[0], alu->def.num_components);
-   if (alu->op == nir_op_fcos)
-      x = nir_fadd(b, x, nir_imm_float(b, 1.57079632679f));
-   nir_def_replace(&alu->def, build_sin(b, x));
+   phase = (alu->op == nir_op_fcos) ? 0.75f : 0.5f;
+   nir_def_replace(&alu->def, build_sin(b, x, phase));
    return true;
 }
 
@@ -1084,6 +1084,107 @@ fold_iadd_ineg_instr(nir_builder *b, nir_alu_instr *alu, void *data)
       return true;
    }
    return false;
+}
+
+/* Reuse dominating 32-bit load_ubo vectors whose byte range covers a later load_ubo
+ * at the same block and base SSA + constant offset (e.g. %254 vec4 at +80 covers
+ * %356 scalar at +92 as %254.w). */
+struct ubo_load_rec {
+   nir_intrinsic_instr *in;
+   uint32_t block_idx;
+   nir_def *base;
+   uint32_t off;
+};
+
+static void
+decompose_ubo_offset(nir_src src, nir_def **base_out, uint32_t *off_out)
+{
+   if (nir_src_is_const(src)) {
+      *base_out = NULL;
+      *off_out = nir_src_as_uint(src);
+      return;
+   }
+   nir_def *d = src.ssa;
+   if (d->num_components == 1 && d->bit_size == 32 &&
+       nir_def_instr(d)->type == nir_instr_type_alu) {
+      nir_alu_instr *alu = nir_instr_as_alu(nir_def_instr(d));
+      if (alu->op == nir_op_iadd) {
+         if (nir_src_is_const(alu->src[1].src) && alu->src[0].swizzle[0] == 0) {
+            *base_out = alu->src[0].src.ssa;
+            *off_out = nir_src_as_uint(alu->src[1].src);
+            return;
+         }
+         if (nir_src_is_const(alu->src[0].src) && alu->src[1].swizzle[0] == 0) {
+            *base_out = alu->src[1].src.ssa;
+            *off_out = nir_src_as_uint(alu->src[0].src);
+            return;
+         }
+      }
+   }
+   *base_out = d;
+   *off_out = 0;
+}
+
+static bool
+sgx_nir_reuse_ubo_loads(nir_shader *s)
+{
+   bool progress = false;
+
+   nir_foreach_function_impl(impl, s) {
+      nir_metadata_require(impl, nir_metadata_dominance);
+      struct util_dynarray recs;
+      util_dynarray_init(&recs, NULL);
+      nir_builder b = nir_builder_create(impl);
+      bool impl_progress = false;
+
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr_safe(instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_instr *in = nir_instr_as_intrinsic(instr);
+            if (in->intrinsic != nir_intrinsic_load_ubo || in->def.bit_size != 32 ||
+                !nir_src_is_const(in->src[0]))
+               continue;
+            uint32_t bidx = nir_src_as_uint(in->src[0]);
+            nir_def *base = NULL;
+            uint32_t off = 0;
+            decompose_ubo_offset(in->src[1], &base, &off);
+            const unsigned comps = in->def.num_components;
+            bool replaced = false;
+
+            util_dynarray_foreach(&recs, struct ubo_load_rec, rec) {
+               if (rec->block_idx != bidx || rec->base != base)
+                  continue;
+               const unsigned rcomps = rec->in->def.num_components;
+               if (comps > rcomps || off < rec->off)
+                  continue;
+               const uint32_t diff = off - rec->off;
+               if ((diff & 3u) != 0 || diff > (uint32_t)(rcomps - comps) * 4u)
+                  continue;
+               if (!nir_block_dominates(rec->in->instr.block, block))
+                  continue;
+               const unsigned first_comp = diff / 4u;
+               const unsigned mask = ((1u << comps) - 1u) << first_comp;
+               b.cursor = nir_before_instr(instr);
+               nir_def *repl = nir_channels(&b, &rec->in->def, mask);
+               nir_def_replace(&in->def, repl);
+               replaced = true;
+               impl_progress = true;
+               break;
+            }
+            if (!replaced) {
+               struct ubo_load_rec nr = { in, bidx, base, off };
+               util_dynarray_append(&recs, nr);
+            }
+         }
+      }
+      util_dynarray_fini(&recs);
+      if (impl_progress) {
+         nir_progress(true, impl, nir_metadata_control_flow);
+         progress = true;
+      }
+   }
+   return progress;
 }
 
 static bool
@@ -3516,6 +3617,7 @@ prepare(nir_shader *s, bool outputs_at_end, bool gxp_mode)
    }
    NIR_PASS(_, s, vectorize_vec2_minmax);
    NIR_PASS(_, s, fold_iadd_ineg);
+   NIR_PASS(_, s, sgx_nir_reuse_ubo_loads);
    NIR_PASS(_, s, nir_opt_copy_prop);
    NIR_PASS(_, s, nir_opt_dce);
    NIR_PASS(_, s, batch_independent_tex);

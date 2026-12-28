@@ -142,6 +142,9 @@ struct psp2sgx_job {
     * programs' chunks when they differ (psp2sgx_job_draw) */
    struct psp2sgx_bo *code_bo[2];
    struct psp2sgx_bo *sec_code_bo[2];
+   /* Per-job cache of the last uploaded SGX_SA_LITERAL_BASE per stage */
+   const struct sgx_shader *lit_sh[2];
+   uint32_t lit_va[2];
    uint32_t width, height;
    /* a framebuffer without attachments: its samples (0 or 1: one) */
    uint8_t samples;

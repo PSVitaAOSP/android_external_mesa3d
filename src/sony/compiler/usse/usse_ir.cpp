@@ -10515,11 +10515,11 @@ void Lowering::Encode(Encoder& e, LowerResult& result) {
         };
         bool pass2b_any = false;
         for (std::size_t n = 1; n + 2 < insts.size();) {
-            if (paired[n] || is_sched_barrier(insts[n]) || touches_internal(insts[n]) ||
-                internal_live_after[n] != 0) {
+            if (paired[n] || is_sched_barrier(insts[n]) || internal_live_after[n] != 0) {
                 n++;
                 continue;
             }
+            const bool n_touches_i = touches_internal(insts[n]);
             DualOp dn;
             if (!dual_of(insts[n], dn) || dn.dst.reg.bank == Bank::Internal) {
                 n++;
@@ -10539,17 +10539,26 @@ void Lowering::Encode(Encoder& e, LowerResult& result) {
             bool did_pair = false;
             bool n_indep_forward = true;
             for (std::size_t j = n + 1; j < limit; j++) {
-                if (is_sched_barrier(insts[j]) || internal_live_after[j] != 0) {
+                if (is_sched_barrier(insts[j])) {
                     break;
                 }
                 DualOp dj;
-                if (!paired[j] && (!skip_auto || skip[j] == skip[n]) &&
-                    !touches_internal(insts[j]) && dual_of(insts[j], dj) &&
-                    dj.dst.reg.bank != Bank::Internal && dj.f16 == dn.f16 &&
-                    u_n + count_u_reads(dj) <= 1) {
+                if (!paired[j] && internal_live_after[j] == 0 &&
+                    (!skip_auto || skip[j] == skip[n]) &&
+                    dual_of(insts[j], dj) && dj.dst.reg.bank != Bank::Internal &&
+                    dj.f16 == dn.f16 && u_n + count_u_reads(dj) <= 1) {
+                    const bool j_touches_i = touches_internal(insts[j]);
                     uint8_t free_i = 0xff, tm_int = 0;
-                    // Way 1: move n right before j (to j-1), retarget j -> free_i (consumer j+1).
-                    if (n_indep_forward && !regs_conflict(rn, collect_regs(insts[j])) &&
+                    // Way 1: move n (!touches_internal) right before j (to j-1), retarget j -> free_i.
+                    // If j reads Bank::Internal, j >= n+2 (so its producer P sits at j-1) and when
+                    // j == n+2, P shifts left to n so n-1 must stay un-paired and able to guard P.
+                    const bool way1_i_ok =
+                        !n_touches_i &&
+                        (!j_touches_i ||
+                         (j >= n + 2 &&
+                          (j > n + 2 || (!paired[n - 1] && can_guard_prev(insts[n - 1])))));
+                    if (way1_i_ok && n_indep_forward &&
+                        !regs_conflict(rn, collect_regs(insts[j])) &&
                         !paired[j - 1] && can_guard_prev(insts[j - 1]) &&
                         find_retarget_slot(j, dj, dn, false, free_i, tm_int)) {
                         if (j > n + 1) {
@@ -10572,14 +10581,15 @@ void Lowering::Encode(Encoder& e, LowerResult& result) {
                         did_pair = true;
                         break;
                     }
-                    // Way 2: pull j back to n+1, retarget n -> free_i (old n+1 moves to n+2).
-                    if (j >= n + 2 && !regs_conflict(rn, collect_regs(insts[j])) &&
+                    // Way 2: pull j (!touches_internal) back to n+1, retarget n -> free_i (old n+1 moves to n+2).
+                    // Reject crossing any m with internal_live_after[m] != 0 so j never splits an internal pair.
+                    if (!j_touches_i && j >= n + 2 && !regs_conflict(rn, collect_regs(insts[j])) &&
                         !paired[n - 1] && can_guard_prev(insts[n - 1]) &&
                         find_retarget_slot(n, dn, dj, true, free_i, tm_int)) {
                         const RegSet rj = collect_regs(insts[j]);
                         bool rj_indep = rj.ok;
                         for (std::size_t m = n + 1; m < j && rj_indep; m++) {
-                            if (is_sched_barrier(insts[m]) ||
+                            if (is_sched_barrier(insts[m]) || internal_live_after[m] != 0 ||
                                 regs_conflict(rj, collect_regs(insts[m]))) {
                                 rj_indep = false;
                             }
