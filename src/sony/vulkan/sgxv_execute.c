@@ -1804,6 +1804,8 @@ copy16(struct exec *x, struct sgxv_buffer *buf, struct sgxv_image_plane *img,
    x->pctx->set_constant_buffer(x->pctx, MESA_SHADER_COMPUTE, 0, &cb);
    x->pctx->set_shader_buffers(x->pctx, MESA_SHADER_COMPUTE, 0, 1, &sb, to_image ? 0 : 1);
    x->pctx->set_shader_images(x->pctx, MESA_SHADER_COMPUTE, 0, 1, 0, &iv);
+   x->bound_ssbos[MESA_SHADER_COMPUTE] = MAX2(x->bound_ssbos[MESA_SHADER_COMPUTE], 1u);
+   x->bound_images[MESA_SHADER_COMPUTE] = MAX2(x->bound_images[MESA_SHADER_COMPUTE], 1u);
    x->pctx->launch_grid(x->pctx, &info);
    x->dirty_compute = true;
    x->dirty_sets[BIND_GRAPHICS] = x->dirty_sets[BIND_COMPUTE] = 0xff;
@@ -2016,6 +2018,8 @@ zs_copy(struct exec *x, struct sgxv_buffer *buf, struct sgxv_image_plane *img,
    x->pctx->set_shader_buffers(x->pctx, MESA_SHADER_COMPUTE, 0, 1, &sb,
                                mode == ZS_STENCIL_OUT ? 1 : 0);
    x->pctx->set_shader_images(x->pctx, MESA_SHADER_COMPUTE, 0, 1, 0, &iv);
+   x->bound_ssbos[MESA_SHADER_COMPUTE] = MAX2(x->bound_ssbos[MESA_SHADER_COMPUTE], 1u);
+   x->bound_images[MESA_SHADER_COMPUTE] = MAX2(x->bound_images[MESA_SHADER_COMPUTE], 1u);
    x->pctx->launch_grid(x->pctx, &info);
    x->dirty_compute = true;
    x->dirty_sets[BIND_GRAPHICS] = x->dirty_sets[BIND_COMPUTE] = 0xff;
