@@ -747,8 +747,7 @@ void sgx_shader_init_sa_dyn(struct sgx_shader *sh);
 static inline bool
 sgx_vs_hw_unpack_ok(const struct sgx_key *key)
 {
-   return !key->gxp_mode && !key->vs.flat_prim && !key->vs.gs_id &&
-          !key->vs.tcs_id && !key->vs.tes && !(key->vs.xfb && key->vs.flat_index);
+   return !key->gxp_mode && !key->vs.gs_id && !key->vs.tcs_id && !key->vs.tes;
 }
 void sgx_nir_inf_compares(struct nir_shader *s);
 bool sgx_nir_widen_bool_phis(struct nir_shader *s);

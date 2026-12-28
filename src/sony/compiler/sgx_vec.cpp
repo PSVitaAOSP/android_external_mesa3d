@@ -4724,36 +4724,67 @@ Tx::Alu(nir_alu_instr *alu)
       }
       /* SGX543 F32 VDP3/VDP4 truncates intermediate mantissas when aligning
        * term exponents, violating GLES3 precision.dot on near-cancellation and
-       * extreme-exponent inputs. Lower to Mul + Add in F32 (also dual-issue friendly). */
-      Operand p = Binary(VecOp::Mul, a, b, w);
+       * extreme-exponent inputs. Lower to Mul + Add / sequential left-to-right
+       * Mad2 in F32 (exact ((x+y)+z)+w order passes GLES3 precision.dot.*). */
+      auto dot_src_ok = [](const Operand &o) {
+         return (o.mod == Mod::None || o.mod == Mod::Abs) &&
+                (o.reg.bank == Bank::Virtual || o.reg.bank == Bank::Temp ||
+                 o.reg.bank == Bank::PrimAttr);
+      };
+      auto dot_lane_src = [](const Operand &o, unsigned lane, Src &out) -> bool {
+         if (o.reg.bank == Bank::Const || o.reg.bank == Bank::Internal || (o.reg.n & 1u) != 0)
+            return false;
+         const Ch c0 = o.swz[lane];
+         if (c0 > Ch::W)
+            return false;
+         const Reg pair = PairOf(o.reg, c0);
+         const Ch ch = (static_cast<unsigned>(c0) & 1u) ? Ch::Y : Ch::X;
+         out = Src{pair, {ch, ch, ch, ch}, o.mod};
+         return true;
+      };
+      auto dot_mad2_step = [&](unsigned lane, const Operand &acc, Operand &out) -> bool {
+         Operand x = a, y = b;
+         if (!dot_src_ok(x) && dot_src_ok(y))
+            std::swap(x, y);
+         Src sx, sy, sc;
+         if (!dot_src_ok(x) || y.mod != Mod::None || acc.mod != Mod::None ||
+             !dot_lane_src(x, lane, sx) || !dot_lane_src(y, lane, sy) ||
+             !dot_lane_src(acc, 0, sc))
+            return false;
+         out = Fresh(1);
+         e.Mad2({Pair(out.reg, 0), 0x1}, sx, sy, sc);
+         return true;
+      };
+      auto dot_lane_mul_add = [&](unsigned lane, const Operand &acc) -> Operand {
+         Operand m;
+         if (dot_mad2_step(lane, acc, m))
+            return m;
+         Operand x = a, y = b;
+         const Ch ch = static_cast<Ch>(lane);
+         x.swz = {a.swz[lane], a.swz[lane], a.swz[lane], a.swz[lane]};
+         y.swz = {b.swz[lane], b.swz[lane], b.swz[lane], b.swz[lane]};
+         (void)ch;
+         Operand p_l = Binary(VecOp::Mul, x, y, 1);
+         Operand res = Binary(VecOp::Add, acc, p_l, 1);
+         Unref(p_l);
+         return res;
+      };
+      Operand p = Binary(VecOp::Mul, a, b, 2);
+      Operand px = p, py = p;
+      px.swz = XXXX;
+      py.swz = YYYY;
+      Operand s0 = Binary(VecOp::Add, px, py, 1);
+      Unref(p);
       if (w == 2) {
-         Operand px = p, py = p;
-         px.swz = XXXX;
-         py.swz = YYYY;
-         r = Binary(VecOp::Add, px, py, 1);
-         Unref(p);
+         r = s0;
       } else if (w == 3) {
-         Operand px = p, py = p, pz = p;
-         px.swz = XXXX;
-         py.swz = YYYY;
-         pz.swz = ZZZZ;
-         Operand s0 = Binary(VecOp::Add, px, py, 1);
-         r = Binary(VecOp::Add, s0, pz, 1);
+         r = dot_lane_mul_add(2, s0);
          Unref(s0);
-         Unref(p);
       } else {
-         /* Sequential left-to-right order ((x+y)+z)+w passes GLES3 precision.dot.*. */
-         Operand px = p, py = p, pz = p, pw = p;
-         px.swz = XXXX;
-         py.swz = YYYY;
-         pz.swz = ZZZZ;
-         pw.swz = WWWW;
-         Operand s0 = Binary(VecOp::Add, px, py, 1);
-         Operand s1 = Binary(VecOp::Add, s0, pz, 1);
-         r = Binary(VecOp::Add, s1, pw, 1);
-         Unref(s1);
+         Operand s1 = dot_lane_mul_add(2, s0);
          Unref(s0);
-         Unref(p);
+         r = dot_lane_mul_add(3, s1);
+         Unref(s1);
       }
       break;
    }
@@ -5895,10 +5926,53 @@ Tx::Intrinsic(nir_intrinsic_instr *in)
       r = Fresh(4);
       e.Lda32(r.reg, at.reg, nullptr, 0, 4, 0);
       Unref(at);
-      wait_pending = true;
-      for (unsigned c = 0; c < 4; c++)
-         r.swz[c] = c < key->vs.attrib_components[loc] ? static_cast<Ch>(c) :
-                    c == 3 ? Ch::One : Ch::Zero;
+      const bool hw_ok = sgx_vs_hw_unpack_ok(key) && in->def.bit_size == 32;
+      const bool is_hw_half = hw_ok && (key->vs.attrib_half & (1u << loc));
+      const bool is_hw_unorm8 = hw_ok && (key->vs.attrib_int8 & (1u << loc)) &&
+                                !(key->vs.attrib_signed & (1u << loc)) &&
+                                (key->vs.attrib_float & (1u << loc)) &&
+                                (key->vs.attrib_norm & (1u << loc));
+      const unsigned comps = key->vs.attrib_components[loc];
+      if (is_hw_half) {
+         const unsigned n_unp = std::min<unsigned>(comps, 4u);
+         wait_pending = true;
+         if (n_unp) {
+            FlushWait();
+            e.UnpackF16x4({I0, 0xf}, Pair(r.reg, 0));
+            Store(r.reg, static_cast<uint8_t>((1u << n_unp) - 1u), I0);
+         }
+         for (unsigned c = 0; c < 4; c++)
+            r.swz[c] = c < comps ? static_cast<Ch>(c) :
+                       c == 3 ? Ch::One : Ch::Zero;
+      } else if (is_hw_unorm8) {
+         const unsigned n_unp = std::min<unsigned>(comps, 4u);
+         const bool bgra = comps >= 3 && (key->vs.attrib_bgra & (1u << loc)) != 0;
+         wait_pending = true;
+         if (n_unp) {
+            FlushWait();
+            Operand u = Fresh(n_unp > 2 ? 4 : 2);
+            e.UnpackU8({Pair(u.reg, 0), 0x3}, r.reg);
+            if (n_unp > 2)
+               e.UnpackU8({Pair(u.reg, 1), 0x3}, r.reg, 0xEE);
+            Unref(r);
+            r = u;
+         }
+         for (unsigned c = 0; c < 4; c++) {
+            unsigned k = c;
+            if (k < comps) {
+               if (bgra && (k == 0 || k == 2))
+                  k ^= 2u;
+               r.swz[c] = static_cast<Ch>(k);
+            } else {
+               r.swz[c] = k == 3 ? Ch::One : Ch::Zero;
+            }
+         }
+      } else {
+         wait_pending = true;
+         for (unsigned c = 0; c < 4; c++)
+            r.swz[c] = c < comps ? static_cast<Ch>(c) :
+                       c == 3 ? Ch::One : Ch::Zero;
+      }
       Define(&in->def, r);
       return;
    }
@@ -11625,6 +11699,36 @@ Tx::Run()
       sixteen = Fresh(1);
       e.Bitwise(BwOp::Or, sixteen.reg, IOp::Imm(0), IOp::Imm(16));
    }
+   /* Pre-allocate primary multi-word literals before emitting blocks so scalar
+    * literals appearing earlier in the shader (e.g. split vec4 load_const) can
+    * deduplicate directly against lanes inside multi-word literal vectors. */
+   if (!key->gxp_mode) {
+      nir_foreach_block(blk, impl) {
+         nir_foreach_instr(instr, blk) {
+            if (instr->type != nir_instr_type_load_const)
+               continue;
+            nir_load_const_instr *lc = nir_instr_as_load_const(instr);
+            if (lc->def.num_components < 2 || lc->def.bit_size != 32)
+               continue;
+            if (!sec_state.empty() && lc->def.index < sec_state.size() &&
+                sec_state[lc->def.index] != SecState::None)
+               continue;
+            float lv[4];
+            uint32_t lbits[4];
+            LoadConstValue(lc, lv);
+            const unsigned lwords = LiteralWords(lv, lc->def.num_components, lbits);
+            if (lwords < 2)
+               continue;
+            const Lit *l = FindLit(lbits, lwords);
+            bool alu_only = false;
+            if (!l || l->built || l->mem >= 0 ||
+                !ValueReads(&lc->def, &alu_only, nullptr, &pack_u8_skip))
+               continue;
+            if (sh->num_sa + lwords + sa_reserve <= SGX_MAX_SA)
+               SaLiteral(lbits, lwords);
+         }
+      }
+   }
    if (flow)
       PreAllocPhis(impl);
    CfList(&impl->body);
@@ -12374,6 +12478,71 @@ sgx_compile(struct nir_shader *s, const struct sgx_key *key,
                                      nir_move_load_input | nir_move_load_global));
       }
       sgx_nir_inf_compares(s);
+      /* Split 32-bit multi-component load_const vectors whose uses only ever read
+       * a single distinct lane per ALU source so swizzle constants (0, 1, -1, 2, 0.5)
+       * move to Bank::Const and other lanes deduplicate individually via SaScalarLiteral. */
+      if (!key->gxp_mode) {
+         nir_function_impl *cimpl = nir_shader_get_entrypoint(s);
+         bool split_any = false;
+         nir_foreach_block(cblk, cimpl) {
+            nir_foreach_instr_safe(cinstr, cblk) {
+               if (cinstr->type != nir_instr_type_load_const)
+                  continue;
+               nir_load_const_instr *lc = nir_instr_as_load_const(cinstr);
+               const unsigned n = lc->def.num_components;
+               if (n < 2 || lc->def.bit_size != 32 || list_is_empty(&lc->def.uses))
+                  continue;
+               bool all_scalar = true;
+               nir_foreach_use(u, &lc->def) {
+                  if (nir_src_is_if(u)) {
+                     all_scalar = false;
+                     break;
+                  }
+                  nir_instr *ui = nir_src_use_instr(u);
+                  if (ui->type != nir_instr_type_alu) {
+                     all_scalar = false;
+                     break;
+                  }
+                  nir_alu_instr *ua = nir_instr_as_alu(ui);
+                  nir_alu_src *asrc = container_of(u, nir_alu_src, src);
+                  const unsigned si = static_cast<unsigned>(asrc - ua->src);
+                  const unsigned nread = nir_op_infos[ua->op].input_sizes[si]
+                                            ? nir_op_infos[ua->op].input_sizes[si]
+                                            : ua->def.num_components;
+                  unsigned lane0 = asrc->swizzle[0];
+                  for (unsigned c = 1; c < nread; c++) {
+                     if (asrc->swizzle[c] != lane0) {
+                        all_scalar = false;
+                        break;
+                     }
+                  }
+                  if (!all_scalar || lane0 >= n) {
+                     all_scalar = false;
+                     break;
+                  }
+               }
+               if (!all_scalar)
+                  continue;
+               nir_load_const_instr *sc[4] = {};
+               nir_foreach_use_safe(u, &lc->def) {
+                  nir_alu_src *asrc = container_of(u, nir_alu_src, src);
+                  const unsigned lane = asrc->swizzle[0];
+                  if (!sc[lane]) {
+                     sc[lane] = nir_load_const_instr_create(s, 1, 32);
+                     sc[lane]->value[0] = lc->value[lane];
+                     nir_instr_insert(nir_before_instr(&lc->instr), &sc[lane]->instr);
+                  }
+                  nir_src_rewrite(&asrc->src, &sc[lane]->def);
+                  for (unsigned c = 0; c < NIR_MAX_VEC_COMPONENTS; c++)
+                     asrc->swizzle[c] = 0;
+               }
+               nir_instr_remove(&lc->instr);
+               split_any = true;
+            }
+         }
+         if (split_any)
+            nir_index_ssa_defs(cimpl);
+      }
       const unsigned saved_num_images = sh->num_images;
       const unsigned saved_image_slot = sh->image_slot;
       const unsigned sa_reserve = opts && opts->sa_reserve ? opts->sa_reserve : 8u;

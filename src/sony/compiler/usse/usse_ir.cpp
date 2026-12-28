@@ -9838,6 +9838,360 @@ void Lowering::Encode(Encoder& e, LowerResult& result) {
                 compute_internal_live(internal_live_after);
             }
         };
+        // Pre-pass (internal_chain_pass): promote short-lived single-use Temp/PrimAttr
+        // producers (within 1..4 instructions inside a basic block) to a free internal
+        // register (i0..i2) when doing so drops a dual-eligible consumer's unified-store
+        // read count to 0 (unlocking pairing with any <= 1-U-read neighbor in Pass 2).
+        {
+            auto is_u_bank = [](Bank b) {
+                return b == Bank::Temp || b == Bank::PrimAttr || b == Bank::SecAttr ||
+                       b == Bank::Output;
+            };
+            auto op_nsrc = [](Op op) -> unsigned {
+                return (op == Op::Mad2 || op == Op::Mad || op == Op::Mad16) ? 3u
+                       : (op == Op::Vec || op == Op::Vec16 || op == Op::Dot) ? 2u
+                                                                             : 1u;
+            };
+            auto is_dead_after = [&](Bank tb, uint16_t tn, uint8_t tm, bool is_f16,
+                                     const Inst& c, std::size_t after_c) -> bool {
+                uint8_t alive = tm;
+                if (Map(c.dst.reg).bank == tb && !(c.op == Op::Vec16 && c.u[1] != 0)) {
+                    const uint16_t cd = Map(c.dst.reg).n;
+                    const uint8_t cwm = WriteLanes(c, Reg{tb, 0});
+                    for (unsigned l = 0; l < 4; l++) {
+                        if ((alive >> l & 1) && tn + l >= cd && tn + l < cd + 4 &&
+                            (cwm >> (tn + l - cd) & 1)) {
+                            alive = static_cast<uint8_t>(alive & ~(1u << l));
+                        }
+                    }
+                }
+                bool hit_end = true;
+                for (std::size_t m = after_c; m < insts.size() && alive != 0; m++) {
+                    const Inst& f = insts[m];
+                    if (f.op == Op::EndVertex || f.op == Op::EndSecondary) {
+                        alive = 0;
+                        break;
+                    }
+                    if (f.op == Op::Br || f.op == Op::Label || f.op == Op::PhaseStart ||
+                        f.op == Op::Phas || f.op == Op::ParallelCopy) {
+                        hit_end = false;
+                        break;
+                    }
+                    bool read_hit = false;
+                    PreciseReads(const_cast<Inst&>(f), r2, [&](const Reg& reg, uint8_t mask) {
+                        const Reg mr = Map(reg);
+                        if (mr.bank != tb) {
+                            return;
+                        }
+                        for (unsigned l = 0; l < 4; l++) {
+                            if ((alive >> l & 1) && tn + l >= mr.n && tn + l < mr.n + 4 &&
+                                (mask >> (tn + l - mr.n) & 1)) {
+                                read_hit = true;
+                            }
+                        }
+                    });
+                    if (read_hit) {
+                        hit_end = false;
+                        break;
+                    }
+                    if (f.pred == Pred::None) {
+                        if ((f.op == Op::Vec16 && f.u[1] != 0) ||
+                            (f.op == Op::PackF16 && f.dst.mask != 0xf)) {
+                            continue;
+                        }
+                        Refs(const_cast<Inst&>(f), r2);
+                        for (const Ref& x : r2) {
+                            if (!x.def) {
+                                continue;
+                            }
+                            const Reg mr = Map(*x.reg);
+                            if (mr.bank != tb) {
+                                continue;
+                            }
+                            const uint8_t wm = WriteLanes(f, Reg{tb, 0});
+                            for (unsigned l = 0; l < 4; l++) {
+                                if ((alive >> l & 1) && tn + l >= mr.n && tn + l < mr.n + 4 &&
+                                    (wm >> (tn + l - mr.n) & 1)) {
+                                    alive = static_cast<uint8_t>(alive & ~(1u << l));
+                                }
+                            }
+                        }
+                    }
+                }
+                (void)is_f16;
+                return hit_end || alive == 0;
+            };
+            bool chained_any = false;
+            for (std::size_t c = 2; c < insts.size(); c++) {
+                Inst& ci = insts[c];
+                if (is_sched_barrier(ci) || !emits_one_word(ci)) {
+                    continue;
+                }
+                DualOp dc;
+                if (!dual_of(ci, dc) || !is_retargetable_consumer(ci.op, dc.f16)) {
+                    continue;
+                }
+                const unsigned c_nsrc = op_nsrc(ci.op);
+                unsigned u_count = 0;
+                unsigned u_srcs[3]{};
+                bool bad = false;
+                for (unsigned k = 0; k < c_nsrc; k++) {
+                    const Reg sr = Map(ci.src[k].reg);
+                    if (!is_u_bank(sr.bank)) {
+                        continue;
+                    }
+                    if ((ci.op == Op::Mad2 || ci.op == Op::Mad16) && k == 0) {
+                        bad = true;
+                        break;
+                    }
+                    if (ci.src[k].mod == Mod::Abs || ci.src[k].mod == Mod::NegAbs) {
+                        bad = true;
+                        break;
+                    }
+                    u_srcs[u_count++] = k;
+                }
+                if (bad || u_count == 0 || u_count > 2) {
+                    continue;
+                }
+                // Group unified-store sources of `ci` by distinct (bank, n) so self-ops like
+                // `mul r2, r2` (Fresnel x^2, x^4) match one producer and rewrite all matching lanes.
+                struct UGroup {
+                    Bank bank = Bank::Const;
+                    uint16_t n = 0;
+                    uint8_t k_mask = 0;
+                    bool need_neg = false;
+                };
+                UGroup groups[3]{};
+                unsigned ngroups = 0;
+                for (unsigned ui = 0; ui < u_count; ui++) {
+                    const unsigned k = u_srcs[ui];
+                    const Reg sr = Map(ci.src[k].reg);
+                    bool merged = false;
+                    for (unsigned g = 0; g < ngroups; g++) {
+                        if (groups[g].bank == sr.bank && groups[g].n == sr.n) {
+                            groups[g].k_mask |= static_cast<uint8_t>(1u << k);
+                            groups[g].need_neg |= (ci.src[k].mod == Mod::Neg);
+                            merged = true;
+                            break;
+                        }
+                    }
+                    if (!merged) {
+                        groups[ngroups++] =
+                            UGroup{sr.bank, sr.n, static_cast<uint8_t>(1u << k),
+                                   ci.src[k].mod == Mod::Neg};
+                    }
+                }
+                struct Plan {
+                    std::size_t p = 0;
+                    uint8_t k_mask = 0;
+                    uint8_t ireg = 0xff;
+                    uint8_t tm_internal = 0;
+                };
+                Plan plans[2]{};
+                unsigned nplans = 0;
+                uint8_t used_iregs = 0;
+                bool matched_all = true;
+                if (ngroups > 2) {
+                    continue;
+                }
+                for (unsigned gi = 0; gi < ngroups; gi++) {
+                    const Reg sr{groups[gi].bank, groups[gi].n};
+                    const uint8_t k_mask = groups[gi].k_mask;
+                    const bool need_neg = groups[gi].need_neg;
+                    const std::size_t p_min = c > 4 ? c - 4 : 1;
+                    bool found = false;
+                    for (std::size_t p = c; p-- > p_min;) {
+                        if (is_sched_barrier(insts[p]) ||
+                            (skip_auto && skip[p] != skip[c])) {
+                            break;
+                        }
+                        if (!can_guard_prev(insts[p - 1])) {
+                            continue;
+                        }
+                        bool already_p = false;
+                        for (unsigned x = 0; x < nplans; x++) {
+                            if (plans[x].p == p) {
+                                already_p = true;
+                            }
+                        }
+                        if (already_p) {
+                            continue;
+                        }
+                        const Inst& pi = insts[p];
+                        DualOp dp;
+                        if (!is_retargetable_producer(pi) || !dual_of(pi, dp) ||
+                            dp.f16 != dc.f16 ||
+                            (dp.dst.reg.bank != Bank::Temp && dp.dst.reg.bank != Bank::PrimAttr) ||
+                            dp.dst.reg.bank != sr.bank || dp.dst.reg.n != sr.n) {
+                            // Stop if instruction p clobbers any word of sr.
+                            bool clobber = false;
+                            Refs(const_cast<Inst&>(pi), r2);
+                            for (const Ref& x : r2) {
+                                if (x.def) {
+                                    const Reg mr = Map(*x.reg);
+                                    if (mr.bank == sr.bank && mr.n < sr.n + 4 && sr.n < mr.n + 4) {
+                                        clobber = true;
+                                    }
+                                }
+                            }
+                            if (clobber) {
+                                break;
+                            }
+                            continue;
+                        }
+                        const uint8_t tm = dp.dst.mask & (dc.f16 ? 0x3u : 0xfu);
+                        if (tm == 0) {
+                            break;
+                        }
+                        uint8_t used_lanes = 0;
+                        for (unsigned k = 0; k < c_nsrc; k++) {
+                            if (!(k_mask & (1u << k))) {
+                                continue;
+                            }
+                            if (dc.f16) {
+                                const uint8_t c_f16_lanes =
+                                    (ci.op == Op::Vec16 && static_cast<VecOp>(ci.u[0]) == VecOp::Dp)
+                                        ? uint8_t{0xf}
+                                        : ((ci.op == Op::Vec16 && ci.u[1] != 0)
+                                               ? static_cast<uint8_t>(ci.u[1] & 0xfu)
+                                               : static_cast<uint8_t>(
+                                                     ((ci.dst.mask & 1) ? 0x3u : 0u) |
+                                                     ((ci.dst.mask & 2) ? 0xcu : 0u)));
+                                for (unsigned l = 0; l < 4; l++) {
+                                    if ((c_f16_lanes >> l & 1) && ci.src[k].swz[l] <= Ch::W) {
+                                        used_lanes |= static_cast<uint8_t>(
+                                            1u << (static_cast<unsigned>(ci.src[k].swz[l]) >> 1));
+                                    }
+                                }
+                            } else if (ci.op == Op::Comp) {
+                                used_lanes |= static_cast<uint8_t>(1u << (ci.u[1] & 3u));
+                            } else {
+                                const uint8_t cm =
+                                    ci.op == Op::Dot
+                                        ? (ci.b[0] ? uint8_t{0xf} : uint8_t{0x7})
+                                        : (ci.op == Op::Mad
+                                               ? static_cast<uint8_t>(ci.dst.mask &
+                                                                      (ci.b[0] ? 0xfu : 0x7u))
+                                               : static_cast<uint8_t>(ci.dst.mask & 0xfu));
+                                for (unsigned l = 0; l < 4; l++) {
+                                    if ((cm >> l & 1) && ci.src[k].swz[l] <= Ch::W) {
+                                        used_lanes |= static_cast<uint8_t>(
+                                            1u << static_cast<unsigned>(ci.src[k].swz[l]));
+                                    }
+                                }
+                            }
+                        }
+                        if (used_lanes == 0 || (used_lanes & ~tm) != 0) {
+                            break;
+                        }
+                        // Ensure no non-grouped source of ci overlaps sr, and no inst in (p..c) reads/writes sr.
+                        bool overlap = false;
+                        const unsigned span = dc.f16 ? 2u : 4u;
+                        for (unsigned ok_k = 0; ok_k < c_nsrc && !overlap; ok_k++) {
+                            if (k_mask & (1u << ok_k)) {
+                                continue;
+                            }
+                            const Reg osr = Map(ci.src[ok_k].reg);
+                            if (osr.bank == sr.bank && osr.n < sr.n + span && sr.n < osr.n + span) {
+                                overlap = true;
+                            }
+                        }
+                        for (std::size_t m = p + 1; m < c && !overlap; m++) {
+                            if (is_sched_barrier(insts[m]) || (skip_auto && skip[m] != skip[c])) {
+                                overlap = true;
+                                break;
+                            }
+                            PreciseReads(const_cast<Inst&>(insts[m]), r2,
+                                         [&](const Reg& reg, uint8_t mask) {
+                                             const Reg mr = Map(reg);
+                                             if (mr.bank != sr.bank) {
+                                                 return;
+                                             }
+                                             for (unsigned l = 0; l < 4; l++) {
+                                                 if ((tm >> l & 1) && sr.n + l >= mr.n &&
+                                                     sr.n + l < mr.n + 4 &&
+                                                     (mask >> (sr.n + l - mr.n) & 1)) {
+                                                     overlap = true;
+                                                 }
+                                             }
+                                         });
+                            Refs(const_cast<Inst&>(insts[m]), r2);
+                            for (const Ref& x : r2) {
+                                if (x.def) {
+                                    const Reg mr = Map(*x.reg);
+                                    if (mr.bank == sr.bank && mr.n < sr.n + span &&
+                                        sr.n < mr.n + span) {
+                                        overlap = true;
+                                    }
+                                }
+                            }
+                        }
+                        if (overlap || !is_dead_after(sr.bank, sr.n, tm, dc.f16, ci, c + 1)) {
+                            break;
+                        }
+                        // Pick a free internal register unused across [p..c] (i1 required for Neg).
+                        static constexpr uint8_t order_none[3] = {0, 1, 2};
+                        static constexpr uint8_t order_neg[3] = {1, 0xff, 0xff};
+                        const uint8_t* cand_list = need_neg ? order_neg : order_none;
+                        uint8_t free_i = 0xff;
+                        for (int idx_i = 0; idx_i < 3; idx_i++) {
+                            const uint8_t cand_i = cand_list[idx_i];
+                            if (cand_i == 0xff || (used_iregs & (1u << cand_i))) {
+                                continue;
+                            }
+                            bool busy = false;
+                            for (std::size_t m = p; m <= c && !busy; m++) {
+                                if (touches_ireg(insts[m], cand_i)) {
+                                    busy = true;
+                                }
+                                if (m < c && (internal_live_after[m] & (0xfu << (cand_i * 4)))) {
+                                    busy = true;
+                                }
+                            }
+                            if (!busy) {
+                                free_i = cand_i;
+                                break;
+                            }
+                        }
+                        if (free_i == 0xff) {
+                            break;
+                        }
+                        const uint8_t tm_internal =
+                            dc.f16 ? static_cast<uint8_t>(((tm & 1) ? 0x3u : 0u) |
+                                                          ((tm & 2) ? 0xcu : 0u))
+                                   : tm;
+                        plans[nplans++] = Plan{p, k_mask, free_i, tm_internal};
+                        used_iregs |= static_cast<uint8_t>(1u << free_i);
+                        found = true;
+                        break;
+                    }
+                    if (!found) {
+                        matched_all = false;
+                        break;
+                    }
+                }
+                if (!matched_all || nplans != ngroups) {
+                    continue;
+                }
+                for (unsigned x = 0; x < nplans; x++) {
+                    insts[plans[x].p].dst.reg = Reg::I(plans[x].ireg);
+                    for (unsigned k = 0; k < c_nsrc; k++) {
+                        if (plans[x].k_mask & (1u << k)) {
+                            ci.src[k].reg = Reg::I(plans[x].ireg);
+                        }
+                    }
+                    for (std::size_t m = plans[x].p; m < c; m++) {
+                        internal_live_after[m] = static_cast<uint16_t>(
+                            internal_live_after[m] |
+                            (plans[x].tm_internal << (plans[x].ireg * 4)));
+                    }
+                }
+                chained_any = true;
+            }
+            if (chained_any) {
+                compute_internal_live(internal_live_after);
+            }
+        }
         run_retarget_pass(nullptr);
         bool packed_any = false;
         std::vector<uint8_t> paired(insts.size(), 0);
@@ -9874,10 +10228,16 @@ void Lowering::Encode(Encoder& e, LowerResult& result) {
                     }
                     DualOp dj;
                     if (paired[j] || (skip_auto && skip[j] != skip[n]) ||
-                        touches_internal(insts[j]) ||
                         !dual_of(insts[j], dj) || dj.dst.reg.bank == Bank::Internal ||
                         !dual_apart(d0, dj) || !e.CanDual(d0, dj)) {
                         continue;
+                    }
+                    if (touches_internal(insts[j])) {
+                        // Allow pulling a 0-U-read consumer forward onto n+1 only if its
+                        // internal sources stay strictly dead after n+1 (safe for guarded(n)).
+                        if (internal_live_after[j] != 0) {
+                            continue;
+                        }
                     }
                     const RegSet rj = collect_regs(insts[j]);
                     bool indep = rj.ok;
@@ -9910,9 +10270,12 @@ void Lowering::Encode(Encoder& e, LowerResult& result) {
                     break;
                 }
                 n += moved ? 2 : 1;
-            } else if (!touches_internal(insts[n])) {
-                // Unified-store non-internal op at n: try moving n forward right before an
+            } else if (!touches_internal(insts[n]) ||
+                       (d0.dst.reg.bank != Bank::Internal && internal_live_after[n] == 0)) {
+                // Unified-store non-internal-writing op at n (including 0-U-read consumers
+                // that kill their internal inputs): try moving n forward right before an
                 // internal-writing op j whose consumer j+1 kills internal liveness.
+                const bool n_reads_internal = touches_internal(insts[n]);
                 const RegSet rn = collect_regs(insts[n]);
                 if (!rn.ok) {
                     n++;
@@ -9945,6 +10308,9 @@ void Lowering::Encode(Encoder& e, LowerResult& result) {
                                         paired.begin() + static_cast<std::ptrdiff_t>(n + 1),
                                         paired.begin() + static_cast<std::ptrdiff_t>(j));
                             paired[j - 1] = paired[j] = 1;
+                            if (n_reads_internal) {
+                                compute_internal_live(internal_live_after);
+                            }
                             packed_any = true;
                             rotated = true;
                         }
