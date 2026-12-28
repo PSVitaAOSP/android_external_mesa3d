@@ -2153,7 +2153,8 @@ Tx::TryAlu16(nir_alu_instr *alu)
       if (dn == 3) {
          /* Keep normalize() self-dots (fdot3(v, v) feeding frsq) in F32: unnormalized
           * world-space/inv_model varyings overflow FP16 (>255.9 -> +Inf) or flush below
-          * FP16 min normal (<0.0078 -> 0 -> frsq=Inf -> NaN), turning gl_trex foliage black. */
+          * FP16 min normal (<0.0078 -> 0 -> frsq=Inf -> NaN), turning gl_trex foliage black.
+          * Scoping this to load_input turned gl_trex black and hit a GPU timeout. */
          const bool is_self = alu->src[0].src.ssa == alu->src[1].src.ssa &&
                               alu->src[0].swizzle[0] == alu->src[1].swizzle[0] &&
                               alu->src[0].swizzle[1] == alu->src[1].swizzle[1] &&
@@ -6654,7 +6655,9 @@ Tx::Intrinsic(nir_intrinsic_instr *in)
 
       StoreOperand(copy.reg, static_cast<uint8_t>((1u << n) - 1),
                    Value(in->src[0].ssa));
-      r = Fresh(n);
+      /* temp_only keeps r out of PrimAttr so h=1 cannot overwrite copy's pa0..pa1
+       * while quad neighbors still read them in h=0 (non-divergent SYNCSTART hangs). */
+      r = Fresh(n, true);
       if (divergent)
          e.NopSyncEnd();
       for (unsigned h = 0; 2 * h < n; h++) {

@@ -1684,6 +1684,133 @@ hoist_sibling_if_alu(nir_shader *s)
    return any;
 }
 
+static bool
+dom_cond_minmax_match(const nir_alu_src *s, nir_def *x, uint8_t xswz)
+{
+   return s->src.ssa == x && s->swizzle[0] == xswz;
+}
+
+static bool
+dom_cond_is_const_val(const nir_alu_src *s, float val, unsigned bit_size)
+{
+   nir_const_value *cv = nir_src_as_const_value(s->src);
+
+   if (!cv)
+      return false;
+   const float v = (float)nir_const_value_as_float(cv[s->swizzle[0]], bit_size);
+
+   return isfinite(v) && v == val;
+}
+
+static bool
+dom_cond_rewrite_cf_list(struct exec_list *cf_list, nir_op rw_op,
+                         nir_def *x, uint8_t xswz, float c, unsigned bit_size)
+{
+   bool progress = false;
+
+   foreach_list_typed(nir_cf_node, node, node, cf_list) {
+      if (node->type == nir_cf_node_block) {
+         nir_block *blk = nir_cf_node_as_block(node);
+         nir_foreach_instr_safe(instr, blk) {
+            if (instr->type != nir_instr_type_alu)
+               continue;
+            nir_alu_instr *alu = nir_instr_as_alu(instr);
+            if (alu->op != rw_op || alu->def.num_components != 1 ||
+                alu->def.bit_size != bit_size)
+               continue;
+            int xi = -1;
+            if (dom_cond_minmax_match(&alu->src[0], x, xswz) &&
+                dom_cond_is_const_val(&alu->src[1], c, bit_size))
+               xi = 0;
+            else if (dom_cond_minmax_match(&alu->src[1], x, xswz) &&
+                     dom_cond_is_const_val(&alu->src[0], c, bit_size))
+               xi = 1;
+            if (xi < 0)
+               continue;
+            if (alu->src[xi].swizzle[0] != 0) {
+               nir_builder b = nir_builder_at(nir_before_instr(&alu->instr));
+               nir_def *swz = nir_channel(&b, alu->src[xi].src.ssa, alu->src[xi].swizzle[0]);
+               nir_def_rewrite_uses(&alu->def, swz);
+            } else {
+               nir_def_rewrite_uses(&alu->def, alu->src[xi].src.ssa);
+            }
+            nir_instr_remove(&alu->instr);
+            progress = true;
+         }
+      } else if (node->type == nir_cf_node_if) {
+         nir_if *nif = nir_cf_node_as_if(node);
+         progress |= dom_cond_rewrite_cf_list(&nif->then_list, rw_op, x, xswz, c, bit_size);
+         progress |= dom_cond_rewrite_cf_list(&nif->else_list, rw_op, x, xswz, c, bit_size);
+      } else if (node->type == nir_cf_node_loop) {
+         nir_loop *loop = nir_cf_node_as_loop(node);
+         progress |= dom_cond_rewrite_cf_list(&loop->body, rw_op, x, xswz, c, bit_size);
+      }
+   }
+   return progress;
+}
+
+static bool
+opt_dom_minmax_cf_list(struct exec_list *cf_list)
+{
+   bool progress = false;
+
+   foreach_list_typed(nir_cf_node, node, node, cf_list) {
+      if (node->type == nir_cf_node_if) {
+         nir_if *nif = nir_cf_node_as_if(node);
+         nir_instr *ci = nir_def_instr(nif->condition.ssa);
+         if (ci->type == nir_instr_type_alu) {
+            nir_alu_instr *calu = nir_instr_as_alu(ci);
+            if ((calu->op == nir_op_flt || calu->op == nir_op_fge) &&
+                calu->def.num_components == 1) {
+               const unsigned bs = calu->src[0].src.ssa->bit_size;
+               if (bs == 16 || bs == 32) {
+                  for (int side = 0; side < 2; side++) {
+                     nir_const_value *cv = nir_src_as_const_value(calu->src[side].src);
+                     if (!cv)
+                        continue;
+                     const float c = (float)nir_const_value_as_float(
+                        cv[calu->src[side].swizzle[0]], bs);
+                     if (!isfinite(c))
+                        continue;
+                     /* For fge with c == 0.0, skip to preserve -0.0 semantics. */
+                     if (calu->op == nir_op_fge && c == 0.0f)
+                        continue;
+                     const nir_alu_src *xs = &calu->src[1 - side];
+                     /* flt(c, x) or fge(x, c) => x > c (or >= c) => fmax(x, c) == x
+                      * flt(x, c) or fge(c, x) => x < c (or <= c) => fmin(x, c) == x */
+                     const bool is_lower_bound =
+                        (calu->op == nir_op_flt && side == 0) ||
+                        (calu->op == nir_op_fge && side == 1);
+                     const nir_op rw = is_lower_bound ? nir_op_fmax : nir_op_fmin;
+                     progress |= dom_cond_rewrite_cf_list(
+                        &nif->then_list, rw, xs->src.ssa, xs->swizzle[0], c, bs);
+                  }
+               }
+            }
+         }
+         progress |= opt_dom_minmax_cf_list(&nif->then_list);
+         progress |= opt_dom_minmax_cf_list(&nif->else_list);
+      } else if (node->type == nir_cf_node_loop) {
+         nir_loop *loop = nir_cf_node_as_loop(node);
+         progress |= opt_dom_minmax_cf_list(&loop->body);
+      }
+   }
+   return progress;
+}
+
+static bool
+opt_dom_minmax(nir_shader *s)
+{
+   bool any = false;
+
+   nir_foreach_function_impl(impl, s) {
+      bool p = opt_dom_minmax_cf_list(&impl->body);
+      nir_progress(p, impl, nir_metadata_control_flow);
+      any |= p;
+   }
+   return any;
+}
+
 static void
 optimize(nir_shader *s, bool gxp_mode)
 {
@@ -1722,6 +1849,7 @@ optimize(nir_shader *s, bool gxp_mode)
          mark_dont_flatten_many_phis(s);
       }
       NIR_PASS(progress, s, hoist_sibling_if_alu);
+      NIR_PASS(progress, s, opt_dom_minmax);
       NIR_PASS(progress, s, nir_opt_cse);
       NIR_PASS(progress, s, nir_opt_peephole_select, &select);
       NIR_PASS(progress, s, nir_opt_algebraic);
