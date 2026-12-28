@@ -2,8 +2,10 @@
  * Copyright © 2026 Willi Ye
  * SPDX-License-Identifier: MIT
  */
+#include <stdint.h>
 #include <stdio.h>
 #include <unistd.h>
+#include <xf86drm.h>
 #include "drm-uapi/drm.h"
 
 #include "indices/u_primconvert.h"
@@ -74,10 +76,15 @@ psp2sgx_flush(struct psp2sgx_context *ctx, struct pipe_fence_handle **fence)
             .flags = DRM_SYNCOBJ_HANDLE_TO_FD_FLAGS_EXPORT_SYNC_FILE,
             .fd = -1,
          };
-         if (!psp2sgx_ioctl(ctx->screen, DRM_IOCTL_SYNCOBJ_HANDLE_TO_FD, &exp) && exp.fd >= 0)
+         if (!psp2sgx_ioctl(ctx->screen, DRM_IOCTL_SYNCOBJ_HANDLE_TO_FD, &exp) && exp.fd >= 0) {
             psp2sgx_last_fence(ctx, exp.fd);
-         else
+         } else {
+            /* Do not return a prematurely-signalled fence for pending work. */
+            int64_t timeout_ns = INT64_MAX;
+            drmSyncobjWait(ctx->screen->fd, &ctx->last_syncobj, 1, timeout_ns,
+                           DRM_SYNCOBJ_WAIT_FLAGS_WAIT_ALL, NULL);
             ctx->last_syncobj_valid = false;
+         }
       }
       if (ctx->last_fence)
          ctx->base.screen->fence_reference(ctx->base.screen, fence,

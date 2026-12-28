@@ -97,7 +97,10 @@ sgxv_CreateDescriptorSetLayout(VkDevice _device, const VkDescriptorSetLayoutCrea
             _mesa_blake3_update(&hash, &c->state, sizeof(c->state));
       }
    }
-   assert(layout->vk.dynamic_descriptor_count <= SGXV_MAX_DYNAMIC_BUFFERS);
+   if (layout->vk.dynamic_descriptor_count > SGXV_MAX_DYNAMIC_BUFFERS) {
+      vk_descriptor_set_layout_unref(&dev->vk, &layout->vk);
+      return vk_error(dev, VK_ERROR_OUT_OF_DEVICE_MEMORY);
+   }
    _mesa_blake3_final(&hash, layout->vk.blake3);
 
    *pSetLayout = sgxv_descriptor_set_layout_to_handle(layout);
@@ -115,14 +118,18 @@ sgxv_CreateDescriptorPool(VkDevice _device, const VkDescriptorPoolCreateInfo *pC
    if (!pool)
       return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
    list_inithead(&pool->sets);
+   pool->max_sets = pCreateInfo->maxSets;
+   pool->set_count = 0;
    *pDescriptorPool = sgxv_descriptor_pool_to_handle(pool);
    return VK_SUCCESS;
 }
 
 static void
-set_free(struct sgxv_device *dev, struct sgxv_descriptor_set *set)
+set_free(struct sgxv_device *dev, struct sgxv_descriptor_pool *pool,
+         struct sgxv_descriptor_set *set)
 {
    list_del(&set->link);
+   pool->set_count--;
    vk_descriptor_set_layout_unref(&dev->vk, &set->layout->vk);
    vk_object_free(&dev->vk, NULL, set);
 }
@@ -131,7 +138,7 @@ static void
 pool_reset(struct sgxv_device *dev, struct sgxv_descriptor_pool *pool)
 {
    list_for_each_entry_safe(struct sgxv_descriptor_set, set, &pool->sets, link)
-      set_free(dev, set);
+      set_free(dev, pool, set);
 }
 
 VKAPI_ATTR void VKAPI_CALL
@@ -182,8 +189,14 @@ sgxv_AllocateDescriptorSets(VkDevice _device, const VkDescriptorSetAllocateInfo 
 {
    VK_FROM_HANDLE(sgxv_device, dev, _device);
    VK_FROM_HANDLE(sgxv_descriptor_pool, pool, pAllocateInfo->descriptorPool);
+   VkResult err = VK_ERROR_OUT_OF_HOST_MEMORY;
    uint32_t i;
 
+   if (pAllocateInfo->descriptorSetCount > pool->max_sets - pool->set_count) {
+      for (uint32_t j = 0; j < pAllocateInfo->descriptorSetCount; j++)
+         pDescriptorSets[j] = VK_NULL_HANDLE;
+      return vk_error(dev, VK_ERROR_OUT_OF_POOL_MEMORY);
+   }
    for (i = 0; i < pAllocateInfo->descriptorSetCount; i++) {
       VK_FROM_HANDLE(sgxv_descriptor_set_layout, layout, pAllocateInfo->pSetLayouts[i]);
       struct sgxv_descriptor_set *set;
@@ -196,16 +209,17 @@ sgxv_AllocateDescriptorSets(VkDevice _device, const VkDescriptorSetAllocateInfo 
       vk_descriptor_set_layout_ref(&layout->vk);
       sgxv_descriptor_set_init(set, layout);
       list_addtail(&set->link, &pool->sets);
+      pool->set_count++;
       pDescriptorSets[i] = sgxv_descriptor_set_to_handle(set);
    }
    if (i == pAllocateInfo->descriptorSetCount)
       return VK_SUCCESS;
 
    for (uint32_t j = 0; j < i; j++)
-      set_free(dev, sgxv_descriptor_set_from_handle(pDescriptorSets[j]));
+      set_free(dev, pool, sgxv_descriptor_set_from_handle(pDescriptorSets[j]));
    for (uint32_t j = 0; j < pAllocateInfo->descriptorSetCount; j++)
       pDescriptorSets[j] = VK_NULL_HANDLE;
-   return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
+   return vk_error(dev, err);
 }
 
 VKAPI_ATTR VkResult VKAPI_CALL
@@ -213,12 +227,13 @@ sgxv_FreeDescriptorSets(VkDevice _device, VkDescriptorPool descriptorPool, uint3
                         const VkDescriptorSet *pDescriptorSets)
 {
    VK_FROM_HANDLE(sgxv_device, dev, _device);
+   VK_FROM_HANDLE(sgxv_descriptor_pool, pool, descriptorPool);
 
    for (uint32_t i = 0; i < count; i++) {
       VK_FROM_HANDLE(sgxv_descriptor_set, set, pDescriptorSets[i]);
 
       if (set)
-         set_free(dev, set);
+         set_free(dev, pool, set);
    }
    return VK_SUCCESS;
 }

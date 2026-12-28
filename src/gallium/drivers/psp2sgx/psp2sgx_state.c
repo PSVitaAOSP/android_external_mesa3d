@@ -128,7 +128,8 @@ create_sampler_state(struct pipe_context *pctx,
                mip << 9 | min << 10 | mag << 12 | (unsigned)bias << 21;
    so->use_mips = cso->min_mip_filter != PIPE_TEX_MIPFILTER_NONE;
    so->same_filter = (min == mag);
-   so->has_lod_bias = (bias != GXM_LOD_BIAS_NONE);
+   so->lod_bias = cso->lod_bias;
+   so->has_lod_bias = (bias != GXM_LOD_BIAS_NONE || cso->lod_bias != 0.0f);
    so->lod_lo = lod_level(cso->min_lod, mip, false);
    so->lod_hi = lod_level(cso->max_lod, mip, true);
    so->max_lod_le_zero = !(cso->max_lod > 0.0f);
@@ -144,7 +145,8 @@ create_sampler_state(struct pipe_context *pctx,
                 cso->wrap_r == PIPE_TEX_WRAP_MIRROR_CLAMP_TO_EDGE ? SGX_TEX3D_WRAP_MIRROR_ONCE :
                 cso->wrap_r == PIPE_TEX_WRAP_CLAMP_TO_BORDER ? SGX_TEX3D_WRAP_BORDER : 0) |
                (cso->wrap_s == PIPE_TEX_WRAP_CLAMP_TO_BORDER ? SGX_TEX3D_S_BORDER : 0) |
-               (cso->wrap_t == PIPE_TEX_WRAP_CLAMP_TO_BORDER ? SGX_TEX3D_T_BORDER : 0);
+               (cso->wrap_t == PIPE_TEX_WRAP_CLAMP_TO_BORDER ? SGX_TEX3D_T_BORDER : 0) |
+               (so->has_lod_bias ? SGX_TEX3D_LOD_BIAS : 0);
    so->npot = (cso->wrap_s == PIPE_TEX_WRAP_REPEAT ? SGX_NPOT_S_REPEAT :
                cso->wrap_s == PIPE_TEX_WRAP_MIRROR_REPEAT ? SGX_NPOT_S_MIRROR : 0) |
               (cso->wrap_t == PIPE_TEX_WRAP_REPEAT ? SGX_NPOT_T_REPEAT :
@@ -156,7 +158,8 @@ create_sampler_state(struct pipe_context *pctx,
               (cso->wrap_s == PIPE_TEX_WRAP_CLAMP_TO_BORDER ? SGX_NPOT_S_BORDER : 0) |
               (cso->wrap_t == PIPE_TEX_WRAP_CLAMP_TO_BORDER ? SGX_NPOT_T_BORDER : 0) |
               (cso->wrap_s == PIPE_TEX_WRAP_MIRROR_CLAMP_TO_EDGE ? SGX_NPOT_S_MIRROR_ONCE : 0) |
-              (cso->wrap_t == PIPE_TEX_WRAP_MIRROR_CLAMP_TO_EDGE ? SGX_NPOT_T_MIRROR_ONCE : 0);
+              (cso->wrap_t == PIPE_TEX_WRAP_MIRROR_CLAMP_TO_EDGE ? SGX_NPOT_T_MIRROR_ONCE : 0) |
+              (so->has_lod_bias ? SGX_NPOT_LOD_BIAS : 0);
    so->border = cso->border_color;
    return so;
 }

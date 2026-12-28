@@ -103,9 +103,12 @@ blit(struct psp2sgx_context *ctx, unsigned format, uint32_t flags,
    struct drm_psp2sgx_submit submit;
 
    /* coordinates and sizes are 13 bits, strides 16, addresses words */
-   assert(dx + w <= 8192 && dy + h <= 8192 && sx + sw <= 8192 && sy + sh <= 8192);
-   assert(src->stride < 65536 && dst->stride < 65536);
-   assert(!((src->bo->gpu_va + src->offset) & 3) && !((dst->bo->gpu_va + dst->offset) & 3));
+   if (dx + w > 8192 || dy + h > 8192 || sx + sw > 8192 || sy + sh > 8192 ||
+       src->stride >= 65536 || dst->stride >= 65536 ||
+       ((src->bo->gpu_va + src->offset) & 3) || ((dst->bo->gpu_va + dst->offset) & 3)) {
+      mesa_loge("psp2sgx: invalid PTLA blit bounds/alignment");
+      return false;
+   }
 
    /* the pending render first when it uses what this writes or writes what
     * this reads: the kernel orders the jobs as they come */
@@ -202,15 +205,18 @@ psp2sgx_ptla_copy_batch(struct psp2sgx_context *ctx,
          };
          const unsigned fmt = ptla_format[b->cpp];
 
-         assert(psp2sgx_ptla_copies(b->cpp));
-         assert(twiddle_ok(&ds, b->cpp, b->dx, b->dy, b->w, b->h) &&
-                twiddle_ok(&ss, b->cpp, b->sx, b->sy, b->w, b->h));
-         assert(ds.layout == PSP2SGX_PTLA_STRIDED || ss.layout == PSP2SGX_PTLA_STRIDED);
-         assert(b->dx + b->w <= 8192 && b->dy + b->h <= 8192 &&
-                b->sx + b->w <= 8192 && b->sy + b->h <= 8192);
-         assert(b->src_stride < 65536 && b->dst_stride < 65536);
-         assert(!((src_bo->gpu_va + b->src_offset) & 3) &&
-                !((dst_bo->gpu_va + b->dst_offset) & 3));
+         if (!psp2sgx_ptla_copies(b->cpp) ||
+             !twiddle_ok(&ds, b->cpp, b->dx, b->dy, b->w, b->h) ||
+             !twiddle_ok(&ss, b->cpp, b->sx, b->sy, b->w, b->h) ||
+             (ds.layout != PSP2SGX_PTLA_STRIDED && ss.layout != PSP2SGX_PTLA_STRIDED) ||
+             b->dx + b->w > 8192 || b->dy + b->h > 8192 ||
+             b->sx + b->w > 8192 || b->sy + b->h > 8192 ||
+             b->src_stride >= 65536 || b->dst_stride >= 65536 ||
+             ((src_bo->gpu_va + b->src_offset) & 3) ||
+             ((dst_bo->gpu_va + b->dst_offset) & 3)) {
+            mesa_loge("psp2sgx: invalid batched PTLA blit bounds/alignment");
+            return false;
+         }
 
          words[nw++] = surf(PTLA_SRC_SURF, &ss, fmt);
          words[nw++] = src_bo->gpu_va + b->src_offset;

@@ -1919,6 +1919,31 @@ opt_dom_minmax(nir_shader *s)
    return any;
 }
 
+static bool
+cf_list_has_loops(const struct exec_list *list)
+{
+   foreach_list_typed(nir_cf_node, node, node, list) {
+      if (node->type == nir_cf_node_loop)
+         return true;
+      if (node->type == nir_cf_node_if) {
+         nir_if *nif = nir_cf_node_as_if(node);
+         if (cf_list_has_loops(&nif->then_list) || cf_list_has_loops(&nif->else_list))
+            return true;
+      }
+   }
+   return false;
+}
+
+static bool
+shader_has_loops(const nir_shader *s)
+{
+   nir_foreach_function_impl(impl, (nir_shader *)s) {
+      if (cf_list_has_loops(&impl->body))
+         return true;
+   }
+   return false;
+}
+
 static void
 optimize(nir_shader *s, bool gxp_mode)
 {
@@ -1941,10 +1966,11 @@ optimize(nir_shader *s, bool gxp_mode)
            .skip_dont_flatten = true,
         };
    bool progress;
+   bool has_loops = shader_has_loops(s);
 
+   NIR_PASS(_, s, nir_lower_vars_to_ssa);
    do {
       progress = false;
-      NIR_PASS(_, s, nir_lower_vars_to_ssa);
       NIR_PASS(progress, s, nir_lower_alu_to_scalar, scalarize, NULL);
       NIR_PASS(progress, s, nir_opt_copy_prop);
       NIR_PASS(progress, s, nir_opt_remove_phis);
@@ -1968,9 +1994,19 @@ optimize(nir_shader *s, bool gxp_mode)
          NIR_PASS(progress, s, fold_safe_affine_fma);
       }
       NIR_PASS(progress, s, fold_known_bits);
-      NIR_PASS(progress, s, nir_opt_constant_folding);
+      bool folded = false;
+      NIR_PASS(folded, s, nir_opt_constant_folding);
+      progress |= folded;
       NIR_PASS(progress, s, nir_opt_undef);
-      NIR_PASS(progress, s, nir_opt_loop_unroll);
+      if (has_loops) {
+         bool unrolled = false;
+         NIR_PASS(unrolled, s, nir_opt_loop_unroll);
+         progress |= unrolled;
+         if (unrolled)
+            has_loops = shader_has_loops(s);
+      }
+      if (folded)
+         NIR_PASS(_, s, nir_lower_vars_to_ssa);
    } while (progress);
 }
 
@@ -2770,7 +2806,7 @@ grad_to_lod(nir_builder *b, nir_tex_instr *tex, unsigned n)
  */
 static nir_def *tex_query(nir_builder *b, nir_tex_instr *tex, nir_texop op, unsigned comps);
 static nir_def *read_lambda(nir_builder *b, nir_tex_instr *tex, nir_def *coord, nir_def *size,
-                            unsigned comps, uint8_t lod);
+                            unsigned comps, uint8_t lod, bool has_lod_bias);
 
 static bool
 lower_offset_fetch(nir_builder *b, nir_tex_instr *tex, void *data)
@@ -2811,7 +2847,7 @@ lower_offset_fetch(nir_builder *b, nir_tex_instr *tex, void *data)
       nir_def *base = nir_imax(b, base_size(b, tex, n), nir_imm_int(b, 1));
       nir_def *max_lv = nir_fadd_imm(b, tex_query(b, tex, nir_texop_query_levels, 1), -1.0f);
       nir_def *lambda = read_lambda(b, tex, nir_trim_vector(b, coord, n),
-                                    nir_i2f32(b, base), n, 0);
+                                    nir_i2f32(b, base), n, 0, false);
       nir_def *near = nir_fadd_imm(b, nir_fneg(b, nir_ffloor(b, nir_fneg(b,
                                    nir_fadd_imm(b, lambda, 0.5f)))), -1.0f);
 
@@ -4116,8 +4152,24 @@ lerp(nir_builder *b, nir_def *a, nir_def *c, nir_def *f)
  * (lod: the lowest level in bits 3:0, 15 less the highest in 7:4)
  */
 static nir_def *
+tex_lod_bias(nir_builder *b, nir_tex_instr *tex)
+{
+   nir_tex_instr *q = nir_tex_instr_create(b->shader, 0);
+
+   q->op = nir_texop_custom_border_color_agx;
+   q->backend_flags = SGX_TEX_LOD_BIAS;
+   q->sampler_dim = tex->sampler_dim;
+   q->dest_type = nir_type_float32;
+   q->texture_index = tex->texture_index;
+   q->sampler_index = tex->sampler_index;
+   nir_def_init(&q->instr, &q->def, 4, 32);
+   nir_builder_instr_insert(b, &q->instr);
+   return nir_channel(b, &q->def, 0);
+}
+
+static nir_def *
 read_lambda(nir_builder *b, nir_tex_instr *tex, nir_def *coord, nir_def *size, unsigned comps,
-            uint8_t lod)
+            uint8_t lod, bool has_lod_bias)
 {
    const int li = nir_tex_instr_src_index(tex, nir_tex_src_lod);
    const int bi = nir_tex_instr_src_index(tex, nir_tex_src_bias);
@@ -4148,6 +4200,8 @@ read_lambda(nir_builder *b, nir_tex_instr *tex, nir_def *coord, nir_def *size, u
       lambda = nir_flog2(b, nir_fmax(b, rx, ry));
       if (bi >= 0)
          lambda = nir_fadd(b, lambda, tex->src[bi].src.ssa);
+      if (has_lod_bias)
+         lambda = nir_fadd(b, lambda, tex_lod_bias(b, tex));
    }
    if (lod & 0xf)
       lambda = nir_fmax(b, lambda, nir_imm_float(b, (float)(lod & 0xf)));
@@ -4310,7 +4364,7 @@ lower_query_lod(nir_builder *b, nir_tex_instr *tex, void *data)
    }
    size = nir_trim_vector(b, tex_query(b, tex, nir_texop_txs, comps + (tex->is_array ? 1 : 0)),
                           comps);
-   lambda = read_lambda(b, tex, nir_trim_vector(b, coord, comps), size, comps, 0);
+   lambda = read_lambda(b, tex, nir_trim_vector(b, coord, comps), size, comps, 0, false);
    levels = tex_query(b, tex, nir_texop_query_levels, 1);
    level = key->tex.mip_nearest >> tex->texture_index & 1 ?
            nir_fadd_imm(b, nir_fceil(b, nir_fadd_imm(b, lambda, 0.5f)), -1.0f) : lambda;
@@ -4525,7 +4579,8 @@ lower_tex3d_instr(nir_builder *b, nir_tex_instr *tex, void *data)
    coord = tex->src[ci].src.ssa;
    size = tex_query(b, tex, nir_texop_txs, 3);
    q = nir_fadd_imm(b, tex_query(b, tex, nir_texop_query_levels, 1), -1.0f);
-   lambda = read_lambda(b, tex, coord, size, 3, key->tex.tex3d_lod[tex->texture_index]);
+   lambda = read_lambda(b, tex, coord, size, 3, key->tex.tex3d_lod[tex->texture_index],
+                        (k & SGX_TEX3D_LOD_BIAS) != 0);
    if (k & (SGX_TEX3D_WRAP_BORDER | SGX_TEX3D_S_BORDER | SGX_TEX3D_T_BORDER))
       border = border_texel(b, key, tex, NULL);
    /* magnified at lambda <= 0, as the hardware's reads (ES 2.0's c of 0.5 is not ES 3.0's) */
@@ -5022,7 +5077,8 @@ lower_npot_wrap_instr(nir_builder *b, nir_tex_instr *tex, void *data)
    q = nir_fadd_imm(b, tex_query(b, tex, nir_texop_query_levels, 1), -1.0f);
    const uint8_t lod_lim = key->tex.tex3d_lod[tex->texture_index];
    nir_def *lambda_raw = read_lambda(
-      b, tex, coord, size, 2, (k & SGX_NPOT_MAX_LOD_POS) ? (uint8_t)(lod_lim & 0xf) : lod_lim);
+      b, tex, coord, size, 2, (k & SGX_NPOT_MAX_LOD_POS) ? (uint8_t)(lod_lim & 0xf) : lod_lim,
+      (k & SGX_NPOT_LOD_BIAS) != 0);
    lambda = (k & SGX_NPOT_MAX_LOD_POS) ? nir_fmin(b, lambda_raw, nir_imm_float(b, 0.0f)) : lambda_raw;
    border = k & (SGX_NPOT_S_BORDER | SGX_NPOT_T_BORDER) ? border_texel(b, key, tex, cmp) : NULL;
    /* magnified at lambda <= 0, as the hardware's reads (ES 2.0's c of 0.5 is not ES 3.0's) */
@@ -7310,6 +7366,10 @@ sgx_nir_prepare(nir_shader *s)
 {
    if (!has_control_flow(s)) {
       prepare(s, false, false);
+      return;
+   }
+   if (s->info.stage != MESA_SHADER_GEOMETRY) {
+      prepare(s, true, false);
       return;
    }
    nir_shader *again = nir_shader_clone(NULL, s);

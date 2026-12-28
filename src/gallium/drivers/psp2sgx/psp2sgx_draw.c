@@ -1196,6 +1196,14 @@ build_sa(struct psp2sgx_context *ctx, struct psp2sgx_job *job,
          v.u = border_lane(ctx->views[stage][unit], ctx->samplers[stage][unit], w->value & 3);
          break;
       }
+      case SGX_SA_TEX_BIAS: {
+         const unsigned unit = w->value >> 2;
+         const struct psp2sgx_sampler_state *so =
+            unit < SGX_MAX_SAMPLERS ? ctx->samplers[stage][unit] : NULL;
+
+         v.f = ((w->value & 3) == 0 && so) ? so->lod_bias : 0.0f;
+         break;
+      }
       case SGX_SA_TEX_SIZE: {
          const unsigned unit = w->value >> 2;
          struct pipe_sampler_view *view = unit < SGX_MAX_SAMPLERS ? ctx->views[stage][unit] : NULL;

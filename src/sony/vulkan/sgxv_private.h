@@ -307,6 +307,8 @@ void sgxv_write_template(struct sgxv_descriptor_set *set,
 struct sgxv_descriptor_pool {
    struct vk_object_base base;
    struct list_head sets;
+   uint32_t max_sets;
+   uint32_t set_count;
 };
 
 VK_DEFINE_NONDISP_HANDLE_CASTS(sgxv_descriptor_pool, base, VkDescriptorPool,

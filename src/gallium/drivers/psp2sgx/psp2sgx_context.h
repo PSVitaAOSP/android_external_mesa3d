@@ -193,6 +193,7 @@ struct psp2sgx_sampler_state {
    bool use_mips;
    bool same_filter;
    bool has_lod_bias;
+   float lod_bias;
    /* the levels min_lod and max_lod leave sampled: the lowest and highest,
     * from the base level (psp2sgx_texture_words clamps them to the view) */
    uint8_t lod_lo, lod_hi;

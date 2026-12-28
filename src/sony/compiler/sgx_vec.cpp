@@ -7129,12 +7129,13 @@ Tx::Tex(nir_tex_instr *tex)
       return;
    }
    if (tex->op == nir_texop_custom_border_color_agx) {
-      /* the four words of SGX_SA_TEX_BORDER (sgx_nir.c border_color) */
+      /* SGX_SA_TEX_BIAS (sampler lod_bias) or SGX_SA_TEX_BORDER (sgx_nir.c) */
       Operand r;
 
       if (tex->texture_index >= SGX_MAX_SAMPLERS)
          Refuse("sampler unit out of range");
-      r = TexWords(SGX_SA_TEX_BORDER, tex->texture_index, 2);
+      r = TexWords((tex->backend_flags & SGX_TEX_LOD_BIAS) ? SGX_SA_TEX_BIAS : SGX_SA_TEX_BORDER,
+                   tex->texture_index, 2);
       Define(&tex->def, r);
       return;
    }
@@ -13296,8 +13297,8 @@ sgx_compile(struct nir_shader *s, const struct sgx_key *key,
                                             "texarray", "texsize", "tex3d", "xfb", "texplane",
                                             "rt", "litbase", "attrib", "index", "ssbo",
                                             "scratch", "texborder", "gsprims", "texmem",
-                                            "uboword", "uniu8888", "unif16", "ubof16"};
-         static_assert(ARRAY_SIZE(kinds) == SGX_SA_UBO_F16 + 1, "a name for each kind");
+                                            "uboword", "uniu8888", "unif16", "ubof16", "texbias"};
+         static_assert(ARRAY_SIZE(kinds) == SGX_SA_TEX_BIAS + 1, "a name for each kind");
          size_t len = 0;
          FILE *f = open_memstream(&sh->disasm, &len);
 

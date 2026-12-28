@@ -201,6 +201,8 @@ enum sgx_sa_kind {
    /* 2 adjacent CPU-readable UBO float words packed to 2x F16 on CPU:
     * value = (slot << 12) | (first_word_idx & 0xfff) */
    SGX_SA_UBO_F16,
+   /* sampler lod_bias (exact F32) for lowered 3D/NPOT reads: value = (unit << 2) | lane */
+   SGX_SA_TEX_BIAS,
 };
 
 /* the pipes whose instances share a program's scratch: 4 a core (sgxfeaturedefs.h SGX543
@@ -229,6 +231,7 @@ enum sgx_color_fmt {
  * nir_tex_src_backend1 source is not 0 */
 #define SGX_TEX_SLICE          0x1
 #define SGX_TEX_SLICE_LINEAR   0x2
+#define SGX_TEX_LOD_BIAS       0x4
 /* an explicit-level (txl) read of one texel: the sampler's words with
  * point filters and no mip blend (the hardware's linear filter at a texel's
  * centre still mixes in a little of its neighbours) */
@@ -303,6 +306,7 @@ enum sgx_rt {
 #define SGX_TEX3D_WRAP_BORDER  0x100   /* CLAMP_TO_BORDER on r */
 #define SGX_TEX3D_S_BORDER     0x200   /* CLAMP_TO_BORDER on s */
 #define SGX_TEX3D_T_BORDER     0x400   /* CLAMP_TO_BORDER on t */
+#define SGX_TEX3D_LOD_BIAS     0x800   /* apply sampler lod_bias (SGX_SA_TEX_BIAS) */
 
 /* A filtered read of a 2D texture or array with a side that is no power of
  * two, repeated or mirrored: the hardware wraps a point read at the size
@@ -332,6 +336,7 @@ enum sgx_rt {
 /* 0 < max_lod <= 0.5 rounded lod_hi to 0: clamp mip level to 0, but test unclamped
  * lambda <= 0.0 for mag/min selection (Vulkan §15.6.3). */
 #define SGX_NPOT_MAX_LOD_POS   0x2000
+#define SGX_NPOT_LOD_BIAS      0x4000  /* apply sampler lod_bias (SGX_SA_TEX_BIAS) */
 
 struct sgx_key {
    enum sgx_stage stage;
