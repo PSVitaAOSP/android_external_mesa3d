@@ -6782,9 +6782,18 @@ Tx::Tex(nir_tex_instr *tex)
               (key->fs.nolod_tex_mask & (1u << tex->texture_index)) &&
               tex->sampler_dim == GLSL_SAMPLER_DIM_2D && !tex->is_array &&
               tex->op == nir_texop_tex) {
-      e.Sample2DPoint(r.reg, at,
-                      static_cast<uint8_t>(SaSampler(tex->texture_index, tex->backend_flags & SGX_TEX_FETCH)),
-                      0, fconv == 2 ? 2 : 4, fconv);
+      if (divergent) {
+         /* Per-instance shader: use LOD replace (l=2, 0.0f) so hardware never waits on 2x2 block. */
+         Operand lod = ExplicitLevel(tex);
+         e.Sample2D(r.reg, at,
+                    static_cast<uint8_t>(SaSampler(tex->texture_index, tex->backend_flags & SGX_TEX_FETCH)),
+                    &lod.reg, 0, false, fconv);
+         Unref(lod);
+      } else {
+         e.Sample2DPoint(r.reg, at,
+                         static_cast<uint8_t>(SaSampler(tex->texture_index, tex->backend_flags & SGX_TEX_FETCH)),
+                         0, fconv == 2 ? 2 : 4, fconv);
+      }
    } else if (divergent) {
       /* Instances that run on their own reach a read at different times,
        * and the hardware's own level waits for the 2x2 block (a read like

@@ -798,6 +798,8 @@ build_sa(struct psp2sgx_context *ctx, struct psp2sgx_job *job,
        job->last_sa_len[stage] == sh->num_sa)
       return job->last_sa_va[stage];
    uint32_t img_buf[128];
+   bool same = can_dedup && job->last_sa_va[stage] &&
+               job->last_sa_len[stage] == sh->num_sa;
    if (can_dedup) {
       img = img_buf;
       va = 0;
@@ -811,6 +813,12 @@ build_sa(struct psp2sgx_context *ctx, struct psp2sgx_job *job,
       if (!texmem)
          return 0;
    }
+   uint32_t cached_tex_words[4];
+   unsigned cached_tex_key = ~0u;
+   STATIC_ASSERT(SGX_MAX_UBOS <= 32);
+   const char *ubo_base[SGX_MAX_UBOS];
+   unsigned ubo_avail[SGX_MAX_UBOS];
+   uint32_t ubo_cached_mask = 0;
    uniforms_va = literals_va = 0;
    /* the textures' words in memory (SGX_SA_TEX_MEM's block) first, then the image, each word
     * as its kind's */
@@ -840,22 +848,28 @@ build_sa(struct psp2sgx_context *ctx, struct psp2sgx_job *job,
       case SGX_SA_UBO_WORD: {
          const unsigned slot = w->value >> 12;
          const unsigned byte_off = (w->value & 0xfffu) << 2;
-         const struct psp2sgx_constbuf *ucb =
-            slot < SGX_MAX_UBOS ? &ctx->constbuf[stage][slot] : NULL;
 
-         if (ucb && byte_off + 4u <= ucb->size) {
-            const char *base = NULL;
+         if (slot < SGX_MAX_UBOS) {
+            if (!(ubo_cached_mask & (1u << slot))) {
+               const struct psp2sgx_constbuf *ucb = &ctx->constbuf[stage][slot];
 
-            if (ucb->user) {
-               base = (const char *)ucb->user + ucb->offset;
-            } else if (ucb->buffer) {
-               char *map = psp2sgx_bo_map(psp2sgx_resource(ucb->buffer)->bo);
+               ubo_base[slot] = NULL;
+               ubo_avail[slot] = 0;
+               if (ucb->user) {
+                  ubo_base[slot] = (const char *)ucb->user + ucb->offset;
+                  ubo_avail[slot] = ucb->size;
+               } else if (ucb->buffer) {
+                  char *map = psp2sgx_bo_map(psp2sgx_resource(ucb->buffer)->bo);
 
-               if (map && ucb->offset + byte_off + 4u <= ucb->buffer->width0)
-                  base = map + ucb->offset;
+                  if (map && ucb->offset < ucb->buffer->width0) {
+                     ubo_base[slot] = map + ucb->offset;
+                     ubo_avail[slot] = MIN2(ucb->size, ucb->buffer->width0 - ucb->offset);
+                  }
+               }
+               ubo_cached_mask |= (1u << slot);
             }
-            if (base)
-               memcpy(&v.u, base + byte_off, 4);
+            if (ubo_base[slot] && byte_off + 4u <= ubo_avail[slot])
+               memcpy(&v.u, ubo_base[slot] + byte_off, 4);
          }
          break;
       }
@@ -898,30 +912,32 @@ build_sa(struct psp2sgx_context *ctx, struct psp2sgx_job *job,
       case SGX_SA_UBO_F16: {
          const unsigned slot = w->value >> 12;
          const unsigned byte_off = (w->value & 0xfffu) << 2;
-         const struct psp2sgx_constbuf *ucb =
-            slot < SGX_MAX_UBOS ? &ctx->constbuf[stage][slot] : NULL;
          float f0 = 0.0f, f1 = 0.0f;
 
-         if (ucb) {
-            const char *base = NULL;
-            unsigned avail = 0;
+         if (slot < SGX_MAX_UBOS) {
+            if (!(ubo_cached_mask & (1u << slot))) {
+               const struct psp2sgx_constbuf *ucb = &ctx->constbuf[stage][slot];
 
-            if (ucb->user) {
-               base = (const char *)ucb->user + ucb->offset;
-               avail = ucb->size;
-            } else if (ucb->buffer) {
-               char *map = psp2sgx_bo_map(psp2sgx_resource(ucb->buffer)->bo);
+               ubo_base[slot] = NULL;
+               ubo_avail[slot] = 0;
+               if (ucb->user) {
+                  ubo_base[slot] = (const char *)ucb->user + ucb->offset;
+                  ubo_avail[slot] = ucb->size;
+               } else if (ucb->buffer) {
+                  char *map = psp2sgx_bo_map(psp2sgx_resource(ucb->buffer)->bo);
 
-               if (map && ucb->offset < ucb->buffer->width0) {
-                  base = map + ucb->offset;
-                  avail = MIN2(ucb->size, ucb->buffer->width0 - ucb->offset);
+                  if (map && ucb->offset < ucb->buffer->width0) {
+                     ubo_base[slot] = map + ucb->offset;
+                     ubo_avail[slot] = MIN2(ucb->size, ucb->buffer->width0 - ucb->offset);
+                  }
                }
+               ubo_cached_mask |= (1u << slot);
             }
-            if (base) {
-               if (byte_off + 4u <= avail)
-                  memcpy(&f0, base + byte_off, 4);
-               if (byte_off + 8u <= avail)
-                  memcpy(&f1, base + byte_off + 4u, 4);
+            if (ubo_base[slot]) {
+               if (byte_off + 4u <= ubo_avail[slot])
+                  memcpy(&f0, ubo_base[slot] + byte_off, 4);
+               if (byte_off + 8u <= ubo_avail[slot])
+                  memcpy(&f1, ubo_base[slot] + byte_off + 4u, 4);
             }
          }
          v.u = (uint32_t)_mesa_float_to_half(f0) |
@@ -1082,12 +1098,16 @@ build_sa(struct psp2sgx_context *ctx, struct psp2sgx_job *job,
          v.u = texmem_va - 4;
          break;
       case SGX_SA_SAMPLER: {
-         uint32_t words[4];
+         const unsigned unit = (w->value & ~SGX_SA_FETCH) >> 2;
+         const bool fetch = (w->value & SGX_SA_FETCH) != 0;
+         const unsigned tkey = (unit << 1) | (fetch ? 1u : 0u);
 
-         if (!texture_state(ctx, job, stage, (w->value & ~SGX_SA_FETCH) >> 2, words,
-                            w->value & SGX_SA_FETCH))
-            return 0;
-         v.u = words[w->value & 3];
+         if (cached_tex_key != tkey) {
+            if (!texture_state(ctx, job, stage, unit, cached_tex_words, fetch))
+               return 0;
+            cached_tex_key = tkey;
+         }
+         v.u = cached_tex_words[w->value & 3];
          break;
       }
       case SGX_SA_RT: {
@@ -1116,14 +1136,20 @@ build_sa(struct psp2sgx_context *ctx, struct psp2sgx_job *job,
       case SGX_SA_TEX_PLANE: {
          /* the same words but for the address: the second plane's */
          const unsigned unit = (w->value & ~SGX_SA_FETCH) >> 2;
+         const bool fetch = (w->value & SGX_SA_FETCH) != 0;
+         const unsigned tkey = (unit << 1) | (fetch ? 1u : 0u);
          struct pipe_sampler_view *view = unit < SGX_MAX_SAMPLERS ? ctx->views[stage][unit] : NULL;
-         uint32_t words[4];
 
-         if (!view || psp2sgx_resource(view->texture)->planes != 2 ||
-             !texture_state(ctx, job, stage, unit, words, w->value & SGX_SA_FETCH))
+         if (!view || psp2sgx_resource(view->texture)->planes != 2)
             return 0;
-         words[2] += psp2sgx_resource(view->texture)->plane_size;
-         v.u = words[w->value & 3];
+         if (cached_tex_key != tkey) {
+            if (!texture_state(ctx, job, stage, unit, cached_tex_words, fetch))
+               return 0;
+            cached_tex_key = tkey;
+         }
+         v.u = cached_tex_words[w->value & 3];
+         if ((w->value & 3) == 2)
+            v.u += psp2sgx_resource(view->texture)->plane_size;
          break;
       }
       case SGX_SA_TEX_BORDER: {
@@ -1173,11 +1199,14 @@ build_sa(struct psp2sgx_context *ctx, struct psp2sgx_job *job,
       }
       case SGX_SA_TEX_3D: {
          const unsigned unit = w->value >> 2;
+         const unsigned tkey = unit << 1;
          struct pipe_sampler_view *view = unit < SGX_MAX_SAMPLERS ? ctx->views[stage][unit] : NULL;
-         uint32_t words[4];
 
-         if (!texture_state(ctx, job, stage, unit, words, false))
-            return 0;
+         if (cached_tex_key != tkey) {
+            if (!texture_state(ctx, job, stage, unit, cached_tex_words, false))
+               return 0;
+            cached_tex_key = tkey;
+         }
          if (!view || !view->texture) {
             v.u = 0;
             break;
@@ -1196,18 +1225,21 @@ build_sa(struct psp2sgx_context *ctx, struct psp2sgx_job *job,
             v.u = psp2sgx_slice_word0(ctx->samplers[stage][unit], (w->value & 3) == 2);
             break;
          default:
-            v.u = words[3];
+            v.u = cached_tex_words[3];
             break;
          }
          break;
       }
       case SGX_SA_TEX_ARRAY: {
          const unsigned unit = w->value >> 2;
+         const unsigned tkey = unit << 1;
          struct pipe_sampler_view *view = unit < SGX_MAX_SAMPLERS ? ctx->views[stage][unit] : NULL;
-         uint32_t words[4];
 
-         if (!texture_state(ctx, job, stage, unit, words, false))
-            return 0;
+         if (cached_tex_key != tkey) {
+            if (!texture_state(ctx, job, stage, unit, cached_tex_words, false))
+               return 0;
+            cached_tex_key = tkey;
+         }
          if (!view || !view->texture) {
             v.u = 0;
             break;
@@ -1220,10 +1252,10 @@ build_sa(struct psp2sgx_context *ctx, struct psp2sgx_job *job,
             v.u = psp2sgx_resource(view->texture)->face_size >> 12;
             break;
          case 2:
-            v.u = words[2] >> 12;
+            v.u = cached_tex_words[2] >> 12;
             break;
          default:
-            v.u = words[2] & 0xfff;
+            v.u = cached_tex_words[2] & 0xfff;
             break;
          }
          if (ctx->screen->debug & PSP2SGX_DEBUG_BO)
@@ -1233,14 +1265,18 @@ build_sa(struct psp2sgx_context *ctx, struct psp2sgx_job *job,
          break;
       }
       }
-      if (mem)
+      if (mem) {
          texmem[i] = v.u;
-      else
-         img[i - sh->num_mem_tex] = v.u;
+      } else {
+         const unsigned idx = i - sh->num_mem_tex;
+
+         img[idx] = v.u;
+         if (same && v.u != job->last_sa_img[stage][idx])
+            same = false;
+      }
    }
    if (can_dedup) {
-      if (job->last_sa_va[stage] && job->last_sa_len[stage] == sh->num_sa &&
-          memcmp(img_buf, job->last_sa_img[stage], sh->num_sa * 4) == 0) {
+      if (same) {
          job->last_sa_sh[stage] = sh;
          if (!per_draw && !sh->num_images)
             ctx->dirty_sa[stage] = false;
