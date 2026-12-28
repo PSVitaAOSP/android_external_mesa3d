@@ -152,6 +152,20 @@ __THREAD_INITIAL_EXEC struct _glapi_table *_mesa_glapi_tls_Dispatch
    = (struct _glapi_table *)table_noop_array;
 __THREAD_INITIAL_EXEC void *_mesa_glapi_tls_Context;
 
+#if DETECT_OS_ANDROID && defined(__arm__) && defined(ANDROID_API_LEVEL) && ANDROID_API_LEVEL < 29
+static __thread struct _mesa_glapi_android_tls _mesa_glapi_tls_slot;
+
+static inline void
+_mesa_glapi_update_android_tls(struct _glapi_table *dispatch, void *context)
+{
+   void **tls;
+   __asm__("mrc p15, 0, %0, c13, c0, 3" : "=r"(tls));
+   _mesa_glapi_tls_slot.dispatch = dispatch;
+   _mesa_glapi_tls_slot.context = context;
+   tls[4] = &_mesa_glapi_tls_slot; /* TLS_SLOT_OPENGL */
+}
+#endif
+
 static int
 stub_compare(const void *key, const void *elem)
 {
@@ -239,6 +253,9 @@ void
 _mesa_glapi_set_context(void *ptr)
 {
    _mesa_glapi_tls_Context = ptr;
+#if DETECT_OS_ANDROID && defined(__arm__) && defined(ANDROID_API_LEVEL) && ANDROID_API_LEVEL < 29
+   _mesa_glapi_update_android_tls(_mesa_glapi_tls_Dispatch, ptr);
+#endif
 }
 
 /**
@@ -261,10 +278,13 @@ void
 _mesa_glapi_set_dispatch(struct _glapi_table *tbl)
 {
    static once_flag flag = ONCE_FLAG_INIT;
+   struct _glapi_table *d = tbl ? tbl : (struct _glapi_table *)table_noop_array;
    call_once(&flag, entry_patch_public);
 
-   _mesa_glapi_tls_Dispatch =
-      tbl ? tbl : (struct _glapi_table *)table_noop_array;
+   _mesa_glapi_tls_Dispatch = d;
+#if DETECT_OS_ANDROID && defined(__arm__) && defined(ANDROID_API_LEVEL) && ANDROID_API_LEVEL < 29
+   _mesa_glapi_update_android_tls(d, _mesa_glapi_tls_Context);
+#endif
 }
 
 /**

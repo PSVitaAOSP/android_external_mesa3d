@@ -79,7 +79,37 @@ _GLAPI_EXPORT extern __THREAD_INITIAL_EXEC void * _mesa_glapi_tls_Context;
  * storages.  Outside shared-glapi (which lives in libgallium) go through the
  * exported accessors then, as on Windows.
  */
-#if (DETECT_OS_WINDOWS || \
+#if DETECT_OS_ANDROID && defined(__arm__) && defined(ANDROID_API_LEVEL) && ANDROID_API_LEVEL < 29
+/* Stored in Bionic's unused TLS_SLOT_OPENGL (slot 4) so dlopen'd GLESv2 and
+ * libgallium avoid dynamic-TLS __tls_get_addr@LIBC_Q and
+ * _mesa_glapi_get_dispatch@plt (Bionic in this tree has ELF TLS, but dlopen'd
+ * libraries still get global-dynamic TLS per linker_tls.cpp). */
+struct _mesa_glapi_android_tls {
+   struct _glapi_table *dispatch;
+   void *context;
+};
+
+static inline struct _mesa_glapi_android_tls *
+_mesa_glapi_get_android_tls(void)
+{
+   void **tls;
+   __asm__("mrc p15, 0, %0, c13, c0, 3" : "=r"(tls));
+   return (struct _mesa_glapi_android_tls *)tls[4];
+}
+#endif
+
+#if DETECT_OS_ANDROID && defined(__arm__) && defined(ANDROID_API_LEVEL) && \
+    ANDROID_API_LEVEL < 29 && !defined(MAPI_MODE_SHARED_GLAPI)
+# define GET_DISPATCH() ({ \
+   struct _mesa_glapi_android_tls *_t = _mesa_glapi_get_android_tls(); \
+   likely(_t) ? _t->dispatch : _mesa_glapi_get_dispatch(); \
+})
+# define GET_CURRENT_CONTEXT(C) \
+   struct gl_context *C = ({ \
+      struct _mesa_glapi_android_tls *_t = _mesa_glapi_get_android_tls(); \
+      likely(_t) ? (struct gl_context *)_t->context : (struct gl_context *)NULL; \
+   })
+#elif (DETECT_OS_WINDOWS || \
      (DETECT_OS_ANDROID && defined(ANDROID_API_LEVEL) && ANDROID_API_LEVEL < 29)) && \
     !defined(MAPI_MODE_SHARED_GLAPI)
 # define GET_DISPATCH() _mesa_glapi_get_dispatch()

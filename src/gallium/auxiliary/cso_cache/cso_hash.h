@@ -150,13 +150,20 @@ cso_hash_iter_data(struct cso_hash_iter iter)
 }
 
 
+static inline unsigned
+cso_hash_bucket(unsigned akey, int numBuckets)
+{
+   return (akey ^ (akey >> 16)) & (unsigned)(numBuckets - 1);
+}
+
+
 static inline struct cso_node **
 cso_hash_find_node(struct cso_hash *hash, unsigned akey)
 {
    struct cso_node **node;
 
    if (hash->numBuckets) {
-      node = &hash->buckets[akey % hash->numBuckets];
+      node = &hash->buckets[cso_hash_bucket(akey, hash->numBuckets)];
       assert(*node == hash->end || (*node)->next);
       while (*node != hash->end && (*node)->key != akey)
          node = &(*node)->next;

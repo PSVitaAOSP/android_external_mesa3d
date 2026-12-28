@@ -54,7 +54,16 @@ util_range_insert_remap(unsigned start, unsigned end,
                         bool allow_range_truncation);
 
 struct range_entry *
-util_range_remap(unsigned n, const struct range_remap *r_remap);
+util_range_remap_slow(unsigned n, const struct range_remap *r_remap);
+
+static inline struct range_entry *
+util_range_remap(unsigned n, const struct range_remap *r_remap)
+{
+   if (r_remap->sorted_array && n < r_remap->sorted_array_length &&
+       r_remap->sorted_array[n].start == n)
+      return &r_remap->sorted_array[n];
+   return util_range_remap_slow(n, r_remap);
+}
 
 struct range_remap *
 util_create_range_remap(void);

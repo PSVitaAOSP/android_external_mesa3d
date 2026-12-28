@@ -196,7 +196,7 @@ util_range_switch_to_sorted_array(struct range_remap *r_remap)
 
 /* Return the range entry that maps to n or NULL if no match found. */
 struct range_entry *
-util_range_remap(unsigned n, const struct range_remap *r_remap)
+util_range_remap_slow(unsigned n, const struct range_remap *r_remap)
 {
    return get_range_entry(n, r_remap);
 }

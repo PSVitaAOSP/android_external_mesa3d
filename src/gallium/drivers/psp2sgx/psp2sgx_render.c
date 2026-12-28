@@ -766,11 +766,30 @@ psp2sgx_job_draw(struct psp2sgx_job *job, const struct psp2sgx_draw *d)
    const unsigned num_pds_tex = fs->num_pds_tex;
    const uint32_t used_mask = fs->pds_varying_used_mask;
    const unsigned uses = util_bitcount(used_mask);
+   bool fs_link_eq = true;
+   bool pds_tex_eq = true;
+
+   for (i = 0; i < fs->num_varyings; i++) {
+      if (job->last_fs_link[i] != d->fs_link[i]) {
+         fs_link_eq = false;
+         break;
+      }
+   }
+   if (fs_link_eq && num_pds_tex) {
+      const uint32_t *a = &job->last_pds_tex[0][0];
+      const uint32_t *b = &d->pds_tex[0][0];
+      const unsigned words = num_pds_tex * 4u;
+
+      for (i = 0; i < words; i++) {
+         if (a[i] != b[i]) {
+            pds_tex_eq = false;
+            break;
+         }
+      }
+   }
 
    if (job->last_fs_variant == d->fs && job->last_fs_prim &&
-       (!fs->num_varyings || memcmp(job->last_fs_link, d->fs_link, fs->num_varyings) == 0) &&
-       (!num_pds_tex || memcmp(job->last_pds_tex, d->pds_tex,
-                               num_pds_tex * sizeof(d->pds_tex[0])) == 0)) {
+       fs_link_eq && pds_tex_eq) {
       fs_prim = job->last_fs_prim;
       fs_prim_units = job->last_fs_prim_units;
    } else {
@@ -942,8 +961,18 @@ psp2sgx_job_draw(struct psp2sgx_job *job, const struct psp2sgx_draw *d)
    const uint32_t clip0 = 2u << 30 | (l & 0xff) << 16 | (r & 0xff);
    const uint32_t clip1 = (t & 0xff) << 16 | (bt & 0xff);
    const uint32_t mte_ctrl = MTECTRL_WCLAMPEN | cull;
-   const uint32_t dms_word =
-      psp2sgx_pixel_dms(fs_pa, fs->pixel_temps, fs_sa_regs) | pds_msbs(fs_sec, fs_prim);
+   uint32_t pixel_dms;
+   if (d->fs->fs_dms_valid && d->fs->fs_dms_pa == fs_pa &&
+       d->fs->fs_dms_sa_regs == fs_sa_regs) {
+      pixel_dms = d->fs->fs_dms_word;
+   } else {
+      pixel_dms = psp2sgx_pixel_dms(fs_pa, fs->pixel_temps, fs_sa_regs);
+      d->fs->fs_dms_pa = fs_pa;
+      d->fs->fs_dms_sa_regs = fs_sa_regs;
+      d->fs->fs_dms_word = pixel_dms;
+      d->fs->fs_dms_valid = true;
+   }
+   const uint32_t dms_word = pixel_dms | pds_msbs(fs_sec, fs_prim);
    const uint32_t outselects =
       (4 + vs->num_varying_words + (vs->writes_psiz ? 1 : 0)) << 24 |
       OUTSELECTS_WPRESENT | (vs->writes_psiz ? OUTSELECTS_SIZE : 0);
@@ -1004,7 +1033,16 @@ psp2sgx_job_draw(struct psp2sgx_job *job, const struct psp2sgx_draw *d)
 
       /* ... and the program that loads it (b: the runtime state copy
        *    program; 32 bytes of data as Sony's (a)) */
-      if (job->has_last_state && memcmp(state_buf, job->last_state, sizeof(state_buf)) == 0) {
+      bool state_eq = job->has_last_state;
+      if (state_eq) {
+         for (i = 0; i < STATE_WORDS; i++) {
+            if (state_buf[i] != job->last_state[i]) {
+               state_eq = false;
+               break;
+            }
+         }
+      }
+      if (state_eq) {
          copy_pds = job->last_copy_pds;
          copy_units = job->last_copy_units;
       } else {
@@ -1080,15 +1118,27 @@ psp2sgx_job_draw(struct psp2sgx_job *job, const struct psp2sgx_draw *d)
       bool vs_pds_hit = false;
 
       for (unsigned c = 0; c < PSP2SGX_VS_PDS_CACHE; c++) {
+         bool fetch_eq = true;
+         if (d->num_fetch) {
+            STATIC_ASSERT(sizeof(d->fetch[0]) % 4 == 0);
+            const uint32_t *a = (const uint32_t *)job->vs_pds_cache[c].fetch;
+            const uint32_t *b = (const uint32_t *)d->fetch;
+            const unsigned words = d->num_fetch * (sizeof(d->fetch[0]) / 4u);
+
+            for (unsigned wi = 0; wi < words; wi++) {
+               if (a[wi] != b[wi]) {
+                  fetch_eq = false;
+                  break;
+               }
+            }
+         }
          if (job->vs_pds_cache[c].valid &&
              job->vs_pds_cache[c].code_va == d->vs->code_va &&
              job->vs_pds_cache[c].num_temps == (uint8_t)vs->num_temps &&
              job->vs_pds_cache[c].sysval_pa == vs->sysval_pa &&
              job->vs_pds_cache[c].flags == vs_pds_flags &&
              job->vs_pds_cache[c].num_fetch == (uint8_t)d->num_fetch &&
-             (d->num_fetch == 0 ||
-              memcmp(job->vs_pds_cache[c].fetch, d->fetch,
-                     d->num_fetch * sizeof(d->fetch[0])) == 0)) {
+             fetch_eq) {
             vs_pds = job->vs_pds_cache[c].vs_pds;
             vs_units = job->vs_pds_cache[c].vs_units;
             vs_pa = job->vs_pds_cache[c].vs_pa;
@@ -1228,9 +1278,28 @@ psp2sgx_job_draw(struct psp2sgx_job *job, const struct psp2sgx_draw *d)
          job->last_emitted_vs_sa_regs = vs_sa_regs;
       }
    }
-   psp2sgx_vertex_dms(vs_pa, vs->num_temps, vs_sa_regs,
-                      4 + vs->num_varying_words + (vs->writes_psiz ? 1 : 0), vs->atomics,
-                      &w2, &w4, &w5);
+   {
+      const uint32_t vs_out = 4 + vs->num_varying_words + (vs->writes_psiz ? 1 : 0);
+
+      if (d->vs->vs_dms_valid && d->vs->vs_dms_pa == vs_pa &&
+          d->vs->vs_dms_sa_regs == vs_sa_regs && d->vs->vs_dms_out == vs_out &&
+          d->vs->vs_dms_one == vs->atomics) {
+         w2 = d->vs->vs_dms_w2;
+         w4 = d->vs->vs_dms_w4;
+         w5 = d->vs->vs_dms_w5;
+      } else {
+         psp2sgx_vertex_dms(vs_pa, vs->num_temps, vs_sa_regs, vs_out, vs->atomics,
+                            &w2, &w4, &w5);
+         d->vs->vs_dms_pa = vs_pa;
+         d->vs->vs_dms_sa_regs = vs_sa_regs;
+         d->vs->vs_dms_out = vs_out;
+         d->vs->vs_dms_one = vs->atomics;
+         d->vs->vs_dms_w2 = w2;
+         d->vs->vs_dms_w4 = w4;
+         d->vs->vs_dms_w5 = w5;
+         d->vs->vs_dms_valid = true;
+      }
+   }
    /* an instanced draw's list holds one instance: the TA reads index n %
     * WRAPCOUNT at position n and gives the vertex PDS IR1 = n / WRAPCOUNT
     * (the SGX hardware notes).

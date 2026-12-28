@@ -211,6 +211,7 @@ define m-cpp-flags
   $(PRIVATE_DEBUG_CFLAGS) \
   $(PRIVATE_CFLAGS_NO_OVERRIDE) \
   $(PRIVATE_CPPFLAGS_NO_OVERRIDE) \
+  -fno-plt \
   -fprofile-use=$(AOSP_ABSOLUTE_PATH)/device/sony/vita/pgo/mesa.profdata
 endef
 
@@ -222,6 +223,7 @@ define m-c-flags
   $(PRIVATE_CONLYFLAGS) \
   $(PRIVATE_DEBUG_CFLAGS) \
   $(PRIVATE_CFLAGS_NO_OVERRIDE) \
+  -fno-plt \
   -fprofile-use=$(AOSP_ABSOLUTE_PATH)/device/sony/vita/pgo/mesa.profdata
 endef
 

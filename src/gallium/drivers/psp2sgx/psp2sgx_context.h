@@ -34,6 +34,12 @@ struct psp2sgx_variant {
    uint32_t sec_size;           /* uploaded secondary byte size (for free_code) */
    struct psp2sgx_bo *sec_bo;   /* the window's chunk holding sec_va */
    bool sa_per_draw;            /* SA contains per-draw dynamic values (first_vertex/index/xfb/etc.) */
+   /* Cached pixel/vertex DMS words (avoid per-draw integer division on Cortex-A9). */
+   bool fs_dms_valid;
+   uint32_t fs_dms_pa, fs_dms_sa_regs, fs_dms_word;
+   bool vs_dms_valid, vs_dms_one;
+   uint32_t vs_dms_pa, vs_dms_sa_regs, vs_dms_out;
+   uint32_t vs_dms_w2, vs_dms_w4, vs_dms_w5;
 };
 
 struct psp2sgx_program {

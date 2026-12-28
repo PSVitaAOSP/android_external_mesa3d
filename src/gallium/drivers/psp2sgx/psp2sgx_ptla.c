@@ -49,6 +49,8 @@ psp2sgx_ptla_format(enum pipe_format format)
       return 6;
    case PIPE_FORMAT_B5G6R5_UNORM:
       return 3;
+   case PIPE_FORMAT_B5G5R5A1_UNORM:
+      return 2;
    case PIPE_FORMAT_B4G4R4A4_UNORM:
       return 1;
    case PIPE_FORMAT_L8A8_UNORM:

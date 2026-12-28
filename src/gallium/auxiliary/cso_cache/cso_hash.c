@@ -42,33 +42,26 @@
 
 static const int MinNumBits = 4;
 
-static const unsigned char prime_deltas[] = {
-   0,  0,  1,  3,  1,  5,  3,  3,  1,  9,  7,  5,  3,  9, 25,  3,
-   1, 21,  3, 21,  7, 15,  9,  5,  3, 29, 15,  0,  0,  0,  0,  0
-};
-
-
 static int
 primeForNumBits(int numBits)
 {
-   return (1 << numBits) + prime_deltas[numBits];
+   if (numBits > 30)
+      numBits = 30;
+   return 1 << numBits;
 }
 
 
 /*
  * Returns the smallest integer n such that
- * primeForNumBits(n) >= hint.
+ * (1 << n) >= hint.
  */
 static int
 countBits(int hint)
 {
-   int numBits = util_bitcount(hint);
+   int numBits = MinNumBits;
 
-   if (numBits >= (int)sizeof(prime_deltas)) {
-      numBits = sizeof(prime_deltas) - 1;
-   } else if (primeForNumBits(numBits) < hint) {
+   while (numBits < 30 && primeForNumBits(numBits) < hint)
       ++numBits;
-   }
    return numBits;
 }
 
@@ -130,7 +123,7 @@ cso_data_rehash(struct cso_hash *hash, int hint)
                lastNode = lastNode->next;
 
             afterLastNode = lastNode->next;
-            beforeFirstNode = &hash->buckets[h % hash->numBuckets];
+            beforeFirstNode = &hash->buckets[cso_hash_bucket(h, hash->numBuckets)];
             while (*beforeFirstNode != e)
                beforeFirstNode = &(*beforeFirstNode)->next;
             lastNode->next = *beforeFirstNode;
@@ -253,7 +246,7 @@ cso_hash_data_next(struct cso_node *node)
    if (a.next->next)
       return a.next;
 
-   int start = (node->key % a.d->numBuckets) + 1;
+   int start = cso_hash_bucket(node->key, a.d->numBuckets) + 1;
    struct cso_node **bucket = a.d->buckets + start;
    int n = a.d->numBuckets - start;
    while (n--) {
@@ -309,7 +302,7 @@ cso_hash_erase(struct cso_hash *hash, struct cso_hash_iter iter)
       return iter;
 
    ret = cso_hash_iter_next(ret);
-   node_ptr = &hash->buckets[node->key % hash->numBuckets];
+   node_ptr = &hash->buckets[cso_hash_bucket(node->key, hash->numBuckets)];
    while (*node_ptr != node)
       node_ptr = &(*node_ptr)->next;
    *node_ptr = node->next;

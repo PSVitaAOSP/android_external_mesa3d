@@ -330,6 +330,10 @@ bind_sampler(struct gl_context *ctx, GLuint unit, GLuint sampler, bool no_error)
        */
       sampObj = NULL;
    } else {
+      struct gl_sampler_object *cur = ctx->Texture.Unit[unit].Sampler;
+      if (cur && cur->Name == sampler && !cur->DeletePending)
+         return;
+
       /* user-defined sampler object */
       sampObj = _mesa_lookup_samplerobj(ctx, sampler);
       if (!no_error && !sampObj) {
