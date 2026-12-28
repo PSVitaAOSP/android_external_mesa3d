@@ -1857,25 +1857,10 @@ psp2sgx_render_emit(struct psp2sgx_job *job, struct util_dynarray *ops)
    for (i = 1; i < NUM_CORES; i++)
       op_write(ops, R_MASTER_ISP_RGN_BASE(i), sc->rgn_va[i]);
    op_write(ops, R_MASTER_ISP_RGN, t.rgn_size);
-   /* PROCESSEMPTY (0x100) clear, as Sony's (a) and the DDK GLES2's (b),
-    * whose backgrounds load the surface. The DDK sets it only for its
-    * transfer queue's scenes, a background object and no geometry
-    * (sgxtransfer_queue.c), so without it the ISP most likely skips a tile
-    * whose region headers are all EMPTY, background and write-back
-    * included; the damage stayed within tiles that had geometry
-    * (c). That keeps a skipped tile as a load would, but a clear may not
-    * reach a tile without geometry: open until a DevKit probe renders a
-    * target where some tiles have none. */
-   {
-      static int pe_env = -1;
-      if (pe_env < 0) {
-         const char *e = getenv("SGX_PROCESSEMPTY");
-         pe_env = (e && e[0] == '1') ? 1 : 0;
-      }
-      const bool pe = pe_env != 0 && job->clear_color && !job->clear_draws &&
-                      job->cbuf.texture != NULL;
-      op_write(ops, R_ISP_IPFMISC, pe ? 0x100u : 0u);
-   }
+   /* PROCESSEMPTY (bit 8) invokes the background shader on tiles with no TA
+    * primitives, letting full-screen single-RT clears skip clear_quad(). */
+   const bool pe = job->clear_color && !job->clear_draws && job->cbuf.texture != NULL;
+   op_write(ops, R_ISP_IPFMISC, pe ? 0x100u : 0u);
    op_write(ops, R_ISP_OGL_MODE, 1);
    op_write(ops, R_ISP_PERPENDICULAR, 0x1e3ce508);      /* 1e-20 */
    op_write(ops, R_ISP_CULLVALUE, 0x1e3ce508);

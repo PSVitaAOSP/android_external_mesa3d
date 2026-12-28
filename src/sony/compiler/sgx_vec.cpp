@@ -7233,16 +7233,6 @@ Tx::SetupIo()
    } else if (key->stage == SGX_STAGE_FRAGMENT) {
       /* Emit all used varyings as USE iterators first, then all PDS-issued
        * texels in fs_pds[] order. */
-      static int douti_f16_mode = -1;
-      if (douti_f16_mode < 0) {
-         const char *env = getenv("SGX_DOUTI_F16");
-         if (!env || env[0] == '\0' || strcmp(env, "1") == 0)
-            douti_f16_mode = 1;
-         else if (strcmp(env, "2") == 0 || strcmp(env, "force") == 0)
-            douti_f16_mode = 2;
-         else
-            douti_f16_mode = 0;
-      }
       uint64_t read_locs = 0;
       bool loc_f16_ok[64];
       bool loc_store_out[64] = {};
@@ -7335,13 +7325,12 @@ Tx::SetupIo()
                                    glsl_type_is_float(glsl_get_scalar_type(var->type));
          const bool f16_prec = var->data.precision == GLSL_PRECISION_MEDIUM ||
                                var->data.precision == GLSL_PRECISION_LOW;
-         const bool f16_base = use && douti_f16_mode > 0 &&
+         const bool f16_base = use &&
                                slot != VARYING_SLOT_POS &&
                                var->data.location_frac == 0 && loc_var_count[loc] == 1 &&
                                is_float_vec && var->data.interpolation != INTERP_MODE_FLAT &&
                                (read_locs & (1ull << loc)) != 0 &&
-                               (douti_f16_mode == 2 ||
-                                (loc_f16_ok[loc] && (!loc_store_out[loc] || f16_prec)));
+                               loc_f16_ok[loc] && (!loc_store_out[loc] || f16_prec);
          const bool f16_4d = f16_base && words == 4;
          const bool f16_2d = f16_base && words == 2 && loc_max_comp[loc] <= 2;
          if (f16_2d)

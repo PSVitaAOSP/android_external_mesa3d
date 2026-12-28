@@ -215,17 +215,6 @@ tex_key(struct psp2sgx_context *ctx, const struct psp2sgx_program *prog, unsigne
    }
 }
 
-static bool
-sgx_processempty_enabled(void)
-{
-   static int cached = -1;
-   if (cached < 0) {
-      const char *e = getenv("SGX_PROCESSEMPTY");
-      cached = (e && e[0] == '1') ? 1 : 0;
-   }
-   return cached != 0;
-}
-
 static uint16_t
 ubo_cpu_mask(const struct psp2sgx_context *ctx, unsigned stage, uint8_t ubo_slots)
 {
@@ -3087,7 +3076,7 @@ clear(struct pipe_context *pctx, unsigned buffers, uint32_t color_clear_mask,
       /* the background's colour, for a target the PBE stores */
       job->clear_value = f && f->pbe ?
                          pack_clear(ctx->framebuffer.cbufs[0].format, color) : 0;
-      if (sgx_processempty_enabled() && f && f->pbe && colours == PIPE_CLEAR_COLOR0 &&
+      if (f && f->pbe && colours == PIPE_CLEAR_COLOR0 &&
           ctx->framebuffer.nr_cbufs == 1 && (color_clear_mask & 0xfu) == 0xfu)
          skip_clear_quad = true;
    }
